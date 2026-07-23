@@ -144,7 +144,8 @@ fn price_parses_boundaries_and_preserves_decimal_spelling() {
         assert_eq!(serde_json::from_str::<Price>(&json).unwrap(), price);
     }
 
-    assert_eq!(".48".parse::<Price>().unwrap().to_string(), "0.48");
+    assert_eq!(".48".parse::<Price>().unwrap().to_string(), ".48");
+    assert_eq!("00.50".parse::<Price>().unwrap().to_string(), "00.50");
     assert_eq!(Price::from_scaled(500_000).unwrap().to_string(), "0.5");
     assert_eq!("0.5".parse::<Price>().unwrap(), "0.50".parse().unwrap());
 }

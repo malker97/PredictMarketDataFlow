@@ -17,6 +17,7 @@ const POWERS_OF_TEN: [u64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
 struct FixedPoint {
     scaled: u64,
     decimal_places: u8,
+    integer_digits: usize,
 }
 
 /// Error returned when a decimal string cannot be represented by [`Price`] or [`Size`].
@@ -63,9 +64,9 @@ impl Error for ParseFixedPointError {}
 
 /// An exact non-negative CLOB price with six decimal places of fixed-point precision.
 ///
-/// Numeric comparison uses the value scaled by [`Price::SCALE`]. The number of decimal places
-/// seen on input is retained separately so serializing a canonical wire value such as `"0.50"`
-/// does not silently rewrite it to `"0.5"` before a future order-book hash calculation.
+/// Numeric comparison uses the value scaled by [`Price::SCALE`]. Decimal places and the spelling
+/// of the integer portion are retained separately so wire values such as `"0.50"`, `".50"`, and
+/// `"00.50"` are not rewritten before an order-book hash calculation.
 #[derive(Clone, Copy, Debug)]
 pub struct Price(FixedPoint);
 
@@ -77,12 +78,14 @@ impl Price {
     pub const ZERO: Self = Self(FixedPoint {
         scaled: 0,
         decimal_places: 0,
+        integer_digits: 1,
     });
 
     /// The maximum valid Polymarket price, one.
     pub const ONE: Self = Self(FixedPoint {
         scaled: SCALE,
         decimal_places: 0,
+        integer_digits: 1,
     });
 
     /// Builds a price from an integer already scaled by [`Price::SCALE`].
@@ -97,6 +100,7 @@ impl Price {
         Ok(Self(FixedPoint {
             scaled,
             decimal_places: canonical_decimal_places(scaled),
+            integer_digits: canonical_integer_digits(scaled),
         }))
     }
 
@@ -174,8 +178,8 @@ impl<'de> Deserialize<'de> for Price {
 
 /// An exact non-negative CLOB quantity with six decimal places of fixed-point precision.
 ///
-/// As with [`Price`], the input's fractional digit count is retained for exact wire-format
-/// serialization while equality and ordering use only the scaled numeric value.
+/// As with [`Price`], the input's decimal spelling is retained for exact wire-format serialization
+/// while equality and ordering use only the scaled numeric value.
 #[derive(Clone, Copy, Debug)]
 pub struct Size(FixedPoint);
 
@@ -187,6 +191,7 @@ impl Size {
     pub const ZERO: Self = Self(FixedPoint {
         scaled: 0,
         decimal_places: 0,
+        integer_digits: 1,
     });
 
     /// Builds a size from an integer already scaled by [`Size::SCALE`].
@@ -198,6 +203,7 @@ impl Size {
         Self(FixedPoint {
             scaled,
             decimal_places: canonical_decimal_places(scaled),
+            integer_digits: canonical_integer_digits(scaled),
         })
     }
 
@@ -361,6 +367,7 @@ fn parse_fixed_point(input: &str) -> Result<FixedPoint, ParseFixedPointError> {
     Ok(FixedPoint {
         scaled,
         decimal_places,
+        integer_digits: integer_digits.len(),
     })
 }
 
@@ -390,18 +397,37 @@ fn canonical_decimal_places(scaled: u64) -> u8 {
     decimal_places
 }
 
+fn canonical_integer_digits(scaled: u64) -> usize {
+    let mut integer = scaled / SCALE;
+    let mut digits = 1;
+    while integer >= 10 {
+        integer /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 fn format_fixed_point(value: FixedPoint, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     let integer = value.scaled / SCALE;
     if value.decimal_places == 0 {
-        return write!(formatter, "{integer}");
+        return write!(formatter, "{integer:0width$}", width = value.integer_digits);
     }
 
     let scaled_fraction = value.scaled % SCALE;
     let divisor = POWERS_OF_TEN[usize::from(MAX_FRACTIONAL_DIGITS - value.decimal_places)];
     let fraction = scaled_fraction / divisor;
-    write!(
-        formatter,
-        "{integer}.{fraction:0width$}",
-        width = usize::from(value.decimal_places)
-    )
+    if value.integer_digits == 0 {
+        write!(
+            formatter,
+            ".{fraction:0width$}",
+            width = usize::from(value.decimal_places)
+        )
+    } else {
+        write!(
+            formatter,
+            "{integer:0integer_width$}.{fraction:0fraction_width$}",
+            integer_width = value.integer_digits,
+            fraction_width = usize::from(value.decimal_places)
+        )
+    }
 }

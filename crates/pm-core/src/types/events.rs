@@ -31,6 +31,9 @@ pub enum MarketEvent {
 }
 
 /// One WebSocket data frame, which Polymarket may encode as one event or an event array.
+// A single event is the hot path; boxing it solely to match the uncommon Vec variant would add a
+// heap allocation to every ordinary frame.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MarketEventFrame {
@@ -53,8 +56,21 @@ pub struct BookEvent {
     pub asks: Vec<BookLevel>,
     /// Server timestamp as encoded on the wire.
     pub timestamp: String,
-    /// Server-provided order-book hash.
-    pub hash: String,
+    /// Server-provided order-book hash when the stream supplies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Minimum accepted order quantity when included in the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_order_size: Option<Size>,
+    /// Minimum price increment when included in the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_size: Option<Price>,
+    /// Whether the market uses negative-risk semantics when included in the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neg_risk: Option<bool>,
+    /// Most recent trade price when included in the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trade_price: Option<Price>,
 }
 
 /// A market-channel update containing one or more changed price levels.
@@ -79,8 +95,9 @@ pub struct PriceChange {
     pub size: Size,
     /// Side of the order book that changed.
     pub side: Side,
-    /// Server-provided hash after the change.
-    pub hash: String,
+    /// Server-provided hash after the change, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
     /// Best bid after applying the change.
     pub best_bid: Price,
     /// Best ask after applying the change.
