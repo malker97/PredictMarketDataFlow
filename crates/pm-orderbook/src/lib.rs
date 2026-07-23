@@ -1175,8 +1175,8 @@ mod tests {
                 size: size(size_value),
                 side,
                 hash: hash.map(str::to_owned),
-                best_bid: price("0"),
-                best_ask: price("1"),
+                best_bid: Some(price("0")),
+                best_ask: Some(price("1")),
             }],
             timestamp: timestamp.to_owned(),
         }
@@ -1580,8 +1580,8 @@ mod tests {
             size: size("31"),
             side: Side::Sell,
             hash: Some("hash-b".to_owned()),
-            best_bid: price("0.4"),
-            best_ask: price("0.6"),
+            best_bid: Some(price("0.4")),
+            best_ask: Some(price("0.6")),
         });
 
         assert_eq!(

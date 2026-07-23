@@ -68,8 +68,8 @@ fn change(
             size: size(size_value),
             side,
             hash: Some(hash.to_owned()),
-            best_bid: price(best_bid),
-            best_ask: price(best_ask),
+            best_bid: Some(price(best_bid)),
+            best_ask: Some(price(best_ask)),
         }],
         timestamp: timestamp.to_owned(),
     }

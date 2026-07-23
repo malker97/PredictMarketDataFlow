@@ -28,6 +28,10 @@ pub enum MarketEvent {
     BestBidAsk(BestBidAskEvent),
     /// The most recently matched trade price.
     LastTradePrice(LastTradePriceEvent),
+    /// A newly created market announced by the optional custom feature.
+    NewMarket(Box<NewMarketEvent>),
+    /// A market resolution announced by the optional custom feature.
+    MarketResolved(MarketResolvedEvent),
 }
 
 /// One WebSocket data frame, which Polymarket may encode as one event or an event array.
@@ -98,10 +102,12 @@ pub struct PriceChange {
     /// Server-provided hash after the change, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
-    /// Best bid after applying the change.
-    pub best_bid: Price,
-    /// Best ask after applying the change.
-    pub best_ask: Price,
+    /// Best bid after applying the change, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_bid: Option<Price>,
+    /// Best ask after applying the change, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_ask: Option<Price>,
 }
 
 /// Notification that a market's minimum price increment changed.
@@ -147,8 +153,9 @@ pub struct LastTradePriceEvent {
     pub price: Price,
     /// Execution quantity.
     pub size: Size,
-    /// Fee rate in basis points, preserved in its wire string form.
-    pub fee_rate_bps: String,
+    /// Fee rate in basis points, preserved in its wire string form when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate_bps: Option<String>,
     /// Aggressor side reported by the CLOB.
     pub side: Side,
     /// Server timestamp as encoded on the wire.
@@ -156,4 +163,99 @@ pub struct LastTradePriceEvent {
     /// Settlement transaction hash when supplied by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_hash: Option<String>,
+}
+
+/// Parent event metadata carried by market lifecycle notifications.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventMessage {
+    /// Parent event identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Parent event ticker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticker: Option<String>,
+    /// Parent event slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// Parent event display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Parent event description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// New-market notification emitted when custom market-channel features are enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewMarketEvent {
+    /// Market identifier.
+    pub id: String,
+    /// Human-readable market question.
+    pub question: String,
+    /// Market condition identifier.
+    pub market: String,
+    /// Market slug.
+    pub slug: String,
+    /// Optional market description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Outcome asset identifiers.
+    pub assets_ids: Vec<String>,
+    /// Outcome labels corresponding to `assets_ids`.
+    pub outcomes: Vec<String>,
+    /// Parent event metadata when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_message: Option<EventMessage>,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+    /// Market tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Condition identifier repeated by some server versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_id: Option<String>,
+    /// Whether the market is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// CLOB token identifiers repeated by some server versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clob_token_ids: Vec<String>,
+    /// Optional sports-market classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sports_market_type: Option<String>,
+    /// Optional sports betting line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// Optional game start time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_start_time: Option<String>,
+    /// Minimum order price increment preserved in its wire spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_price_min_tick_size: Option<String>,
+    /// Optional title of this item within a grouped market.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_item_title: Option<String>,
+}
+
+/// Market-resolution notification emitted when custom market-channel features are enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketResolvedEvent {
+    /// Market identifier.
+    pub id: String,
+    /// Market condition identifier.
+    pub market: String,
+    /// Outcome asset identifiers.
+    pub assets_ids: Vec<String>,
+    /// Winning outcome asset identifier.
+    pub winning_asset_id: String,
+    /// Human-readable winning outcome.
+    pub winning_outcome: String,
+    /// Parent event metadata when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_message: Option<EventMessage>,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+    /// Market tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }

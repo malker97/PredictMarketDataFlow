@@ -1,0 +1,718 @@
+use std::collections::VecDeque;
+use std::future::{pending, Future};
+use std::pin::Pin;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pm_core::types::events::{MarketEvent, PriceChange, PriceChangeEvent, Side};
+use pm_core::types::recording::{RecordingKind, RecordingLine, RECORDING_SCHEMA_VERSION};
+use pm_core::types::rest::OrderBookResponse;
+use pm_core::types::{BookLevel, Price, Size};
+use pm_marketdata::{
+    initial_subscription_message, subscription_update_message, BackoffPolicy, BookSet,
+    ConnectionBackoff, DiscoveredMarket, EventDisposition, InboundMessage, LatencyObservation,
+    LatencyObserver, MarketSource, MarketWsClient, MarketWsConfig, MarketWsProtocol,
+    NoopLatencyObserver, NoopRecordingHook, OutboundMessage, RecordingHook, ResyncTrigger,
+    SubscriptionOperation, SubscriptionOptions, SubscriptionSet, TransportError, WsCommand,
+    WsTransport,
+};
+use pm_orderbook::{
+    generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
+};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+const MARKET_A: &str = "market-a";
+const ASSET_A_YES: &str = "100";
+const ASSET_A_NO: &str = "101";
+
+fn price(value: &str) -> Price {
+    value.parse().expect("test price must be valid")
+}
+
+fn size(value: &str) -> Size {
+    value.parse().expect("test size must be valid")
+}
+
+fn level(price_value: &str, size_value: &str) -> BookLevel {
+    BookLevel {
+        price: price(price_value),
+        size: size(size_value),
+    }
+}
+
+fn market(condition_id: &str, yes_asset_id: &str, no_asset_id: &str) -> DiscoveredMarket {
+    DiscoveredMarket {
+        condition_id: condition_id.to_owned(),
+        yes_asset_id: yes_asset_id.to_owned(),
+        no_asset_id: no_asset_id.to_owned(),
+        slug: format!("bitcoin-up-or-down-{condition_id}"),
+        event_slug: format!("bitcoin-up-or-down-{condition_id}"),
+        source: MarketSource::CryptoHourly,
+        question: "Up or down?".to_owned(),
+        yes_label: "Up".to_owned(),
+        no_label: "Down".to_owned(),
+        tick_size: Some("0.01".to_owned()),
+        neg_risk: Some(false),
+        accepting_orders: true,
+        end_time: None,
+        settled_at: None,
+    }
+}
+
+fn signed_snapshot(
+    condition_id: &str,
+    asset_id: &str,
+    timestamp: &str,
+    bids: Vec<BookLevel>,
+    asks: Vec<BookLevel>,
+) -> OrderBookResponse {
+    let mut snapshot = OrderBookResponse {
+        market: condition_id.to_owned(),
+        asset_id: asset_id.to_owned(),
+        timestamp: timestamp.to_owned(),
+        hash: String::new(),
+        bids,
+        asks,
+        min_order_size: size("100"),
+        tick_size: price("0.01"),
+        neg_risk: false,
+        last_trade_price: price("0.5"),
+    };
+    snapshot.hash =
+        generate_orderbook_summary_hash(&snapshot).expect("test snapshot must be hashable");
+    snapshot
+}
+
+fn book_event_value(snapshot: &OrderBookResponse) -> Value {
+    let mut value = serde_json::to_value(snapshot).expect("snapshot must serialize");
+    value
+        .as_object_mut()
+        .expect("snapshot must be an object")
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    value
+}
+
+fn protocol_with_market() -> MarketWsProtocol {
+    let books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)])
+        .expect("market must build");
+    MarketWsProtocol::new(
+        books,
+        BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(64)),
+        Duration::from_secs(30),
+    )
+}
+
+fn install_initial_books(protocol: &mut MarketWsProtocol) {
+    for asset_id in [ASSET_A_YES, ASSET_A_NO] {
+        let snapshot = signed_snapshot(
+            MARKET_A,
+            asset_id,
+            "1000",
+            vec![level("0.4", "100"), level("0.3", "100")],
+            vec![level("0.6", "100"), level("0.7", "100")],
+        );
+        let report = protocol.handle_json_value(book_event_value(&snapshot));
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::Book {
+                outcome: ApplyOutcome::Applied { verified: true, .. },
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn builds_initial_and_dynamic_subscription_messages_from_sorted_assets() {
+    let options = SubscriptionOptions::default();
+    let initial =
+        initial_subscription_message(["200", "100", "100"], options).expect("valid subscribe");
+    let initial: Value = serde_json::from_str(&initial).unwrap();
+    assert_eq!(initial["assets_ids"], json!(["100", "200"]));
+    assert_eq!(initial["type"], "market");
+    assert_eq!(initial["initial_dump"], true);
+    assert_eq!(initial["level"], 2);
+    assert_eq!(initial["custom_feature_enabled"], true);
+
+    let subscribe =
+        subscription_update_message(SubscriptionOperation::Subscribe, ["300"], options).unwrap();
+    let subscribe: Value = serde_json::from_str(&subscribe).unwrap();
+    assert_eq!(subscribe["operation"], "subscribe");
+    assert_eq!(subscribe["initial_dump"], true);
+    assert_eq!(subscribe["level"], 2);
+
+    let unsubscribe =
+        subscription_update_message(SubscriptionOperation::Unsubscribe, ["300"], options).unwrap();
+    let unsubscribe: Value = serde_json::from_str(&unsubscribe).unwrap();
+    assert_eq!(
+        unsubscribe,
+        json!({"operation": "unsubscribe", "assets_ids": ["300"]})
+    );
+}
+
+#[test]
+fn book_set_manages_multiple_books_and_consumes_t21_diff() {
+    let first = market("condition-1", "10", "11");
+    let second = market("condition-2", "20", "21");
+    let third = market("condition-3", "30", "31");
+    let mut subscriptions = SubscriptionSet::new();
+    let initial_diff = subscriptions.replace([first.clone(), second.clone()]);
+    assert_eq!(initial_diff.added.len(), 2);
+
+    let mut books = BookSet::from_subscriptions(&subscriptions).unwrap();
+    assert_eq!(books.len(), 4);
+    assert_eq!(books.asset_ids(), vec!["10", "11", "20", "21"]);
+
+    let diff = subscriptions.replace([second, third]);
+    let update = books.apply_subscription_diff(&diff).unwrap();
+    assert_eq!(update.removed_assets, vec!["10", "11"]);
+    assert_eq!(update.added_assets, vec!["30", "31"]);
+    assert_eq!(books.asset_ids(), vec!["20", "21", "30", "31"]);
+    assert_eq!(
+        books.get("30").unwrap().sync_state().kind(),
+        SyncStateKind::Resyncing
+    );
+}
+
+#[test]
+fn hot_reload_consumes_t21_changed_event_and_replaces_asset_ids() {
+    let initial = market("condition-1", "10", "11");
+    let mut changed = initial.clone();
+    changed.yes_asset_id = "12".to_owned();
+    changed.no_asset_id = "13".to_owned();
+    changed.tick_size = Some("0.001".to_owned());
+
+    let mut subscriptions = SubscriptionSet::new();
+    subscriptions.replace([initial]);
+    let mut books = BookSet::from_subscriptions(&subscriptions).unwrap();
+    let diff = subscriptions.replace([changed.clone()]);
+    assert_eq!(diff.changed.len(), 1);
+
+    let update = books.apply_subscription_diff(&diff).unwrap();
+    assert_eq!(update.removed_assets, vec!["10", "11"]);
+    assert_eq!(update.added_assets, vec!["12", "13"]);
+    assert_eq!(books.asset_ids(), vec!["12", "13"]);
+    assert_eq!(books.markets()["condition-1"], changed);
+}
+
+#[test]
+fn incident_994_reconnect_storm_resubscribe_success_does_not_reset_backoff() {
+    let mut backoff = ConnectionBackoff::new(
+        BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(64)),
+        Duration::from_secs(30),
+    );
+
+    for round in 0..994_u64 {
+        let connected_at = Duration::from_secs(round * 2);
+        backoff.on_connected(connected_at);
+        backoff.on_subscribe_success(connected_at);
+        let delay = backoff.on_failure(connected_at + Duration::from_secs(1));
+        assert_eq!(
+            backoff.health().consecutive_failures,
+            u32::try_from(round + 1).unwrap()
+        );
+        assert_eq!(delay, Duration::from_secs((1_u64 << round.min(6)).min(64)));
+    }
+
+    assert_eq!(backoff.health().consecutive_failures, 994);
+    assert_eq!(
+        backoff.health().last_retry_delay,
+        Some(Duration::from_secs(64))
+    );
+
+    let stable_start = Duration::from_secs(3_000);
+    backoff.on_connected(stable_start);
+    backoff.on_subscribe_success(stable_start);
+    assert!(!backoff.observe_alive(stable_start + Duration::from_secs(29)));
+    assert_eq!(backoff.health().consecutive_failures, 994);
+    assert!(backoff.observe_alive(stable_start + Duration::from_secs(30)));
+    assert_eq!(backoff.health().consecutive_failures, 0);
+    assert_eq!(
+        backoff.on_failure(stable_start + Duration::from_secs(31)),
+        Duration::from_secs(1)
+    );
+}
+
+#[test]
+fn disconnect_marks_all_affected_books_dirty_and_queues_resync() {
+    let first = market("condition-1", "10", "11");
+    let second = market("condition-2", "20", "21");
+    let books = BookSet::from_markets([first, second]).unwrap();
+    let mut protocol =
+        MarketWsProtocol::new(books, BackoffPolicy::default(), Duration::from_secs(30));
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+
+    let retry = protocol.on_disconnected(Duration::from_secs(1));
+    assert_eq!(retry, Duration::from_secs(1));
+    for (_, book) in protocol.books().iter() {
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::Disconnected,
+                ..
+            }
+        ));
+    }
+    let requests = protocol.drain_resync_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.asset_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["10", "11", "20", "21"]
+    );
+}
+
+#[test]
+fn every_documented_event_type_has_an_explicit_disposition() {
+    let mut protocol = protocol_with_market();
+    install_initial_books(&mut protocol);
+
+    let final_snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.5", "80"), level("0.4", "100"), level("0.3", "100")],
+        vec![level("0.6", "100"), level("0.7", "100")],
+    );
+    let price_change = MarketEvent::PriceChange(PriceChangeEvent {
+        market: MARKET_A.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: ASSET_A_YES.to_owned(),
+            price: price("0.5"),
+            size: size("80"),
+            side: Side::Buy,
+            hash: Some(final_snapshot.hash),
+            best_bid: Some(price("0.5")),
+            best_ask: Some(price("0.6")),
+        }],
+        timestamp: "1001".to_owned(),
+    });
+    let price_report = protocol.handle_json_value(serde_json::to_value(price_change).unwrap());
+    assert!(matches!(
+        price_report.dispositions.as_slice(),
+        [EventDisposition::PriceChange {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+
+    let tick_report = protocol.handle_json_value(json!({
+        "event_type": "tick_size_change",
+        "asset_id": ASSET_A_YES,
+        "market": MARKET_A,
+        "old_tick_size": "0.01",
+        "new_tick_size": "0.001",
+        "timestamp": "1002"
+    }));
+    assert!(matches!(
+        tick_report.dispositions.as_slice(),
+        [EventDisposition::TickSizeChange { applied: true, .. }]
+    ));
+
+    let best_report = protocol.handle_json_value(json!({
+        "event_type": "best_bid_ask",
+        "asset_id": ASSET_A_NO,
+        "market": MARKET_A,
+        "best_bid": "0.4",
+        "best_ask": "0.6",
+        "spread": "0.2",
+        "timestamp": "1002"
+    }));
+    assert!(matches!(
+        best_report.dispositions.as_slice(),
+        [EventDisposition::IgnoredKnown {
+            event_type: "best_bid_ask",
+            ..
+        }]
+    ));
+
+    let trade_report = protocol.handle_json_value(json!({
+        "event_type": "last_trade_price",
+        "asset_id": ASSET_A_NO,
+        "market": MARKET_A,
+        "price": "0.5",
+        "size": "2",
+        "fee_rate_bps": "0",
+        "side": "BUY",
+        "timestamp": "1002"
+    }));
+    assert!(matches!(
+        trade_report.dispositions.as_slice(),
+        [EventDisposition::IgnoredKnown {
+            event_type: "last_trade_price",
+            ..
+        }]
+    ));
+
+    let new_market_report = protocol.handle_json_value(json!({
+        "event_type": "new_market",
+        "id": "new-id",
+        "question": "New?",
+        "market": "new-condition",
+        "slug": "new-market",
+        "assets_ids": ["900", "901"],
+        "outcomes": ["Yes", "No"],
+        "timestamp": "1002"
+    }));
+    assert!(matches!(
+        new_market_report.dispositions.as_slice(),
+        [EventDisposition::IgnoredKnown {
+            event_type: "new_market",
+            ..
+        }]
+    ));
+
+    let resolved_report = protocol.handle_json_value(json!({
+        "event_type": "market_resolved",
+        "id": "resolved-id",
+        "market": MARKET_A,
+        "assets_ids": [ASSET_A_YES, ASSET_A_NO],
+        "winning_asset_id": ASSET_A_YES,
+        "winning_outcome": "Up",
+        "timestamp": "1003"
+    }));
+    assert!(matches!(
+        resolved_report.dispositions.as_slice(),
+        [EventDisposition::MarketResolved { affected_assets }]
+            if affected_assets == &vec![ASSET_A_YES.to_owned(), ASSET_A_NO.to_owned()]
+    ));
+
+    let counters = protocol.counters();
+    assert_eq!(counters.book_events, 2);
+    assert_eq!(counters.price_change_events, 1);
+    assert_eq!(counters.tick_size_change_events, 1);
+    assert_eq!(counters.best_bid_ask_ignored, 1);
+    assert_eq!(counters.last_trade_price_ignored, 1);
+    assert_eq!(counters.new_market_ignored, 1);
+    assert_eq!(counters.market_resolved_events, 1);
+}
+
+#[test]
+fn unknown_parse_failure_and_mapping_miss_are_counted_and_never_silent() {
+    let mut protocol = protocol_with_market();
+
+    let unknown = protocol.handle_json_value(json!({
+        "event_type": "future_increment",
+        "asset_id": ASSET_A_YES,
+        "market": MARKET_A,
+        "price": "0.5"
+    }));
+    assert!(matches!(
+        unknown.dispositions.as_slice(),
+        [EventDisposition::Unknown {
+            event_type,
+            affected_assets,
+        }] if event_type == "future_increment" && affected_assets == &vec![ASSET_A_YES.to_owned()]
+    ));
+    assert_eq!(
+        protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .sync_state()
+            .kind(),
+        SyncStateKind::Dirty
+    );
+
+    let malformed = protocol.handle_json_value(json!({
+        "event_type": "price_change",
+        "market": MARKET_A,
+        "price_changes": [{"asset_id": ASSET_A_NO}]
+    }));
+    assert!(matches!(
+        malformed.dispositions.as_slice(),
+        [EventDisposition::ParseFailed {
+            event_type: Some(event_type),
+            affected_assets,
+        }] if event_type == "price_change" && affected_assets == &vec![ASSET_A_NO.to_owned()]
+    ));
+
+    let missing = protocol.handle_json_value(json!({
+        "event_type": "best_bid_ask",
+        "asset_id": "not-subscribed",
+        "market": "other",
+        "best_bid": "0.4",
+        "best_ask": "0.6",
+        "spread": "0.2",
+        "timestamp": "1000"
+    }));
+    assert!(matches!(
+        missing.dispositions.as_slice(),
+        [EventDisposition::MappingMissing {
+            event_type,
+            asset_id: Some(asset_id),
+        }] if event_type == "best_bid_ask" && asset_id == "not-subscribed"
+    ));
+
+    assert_eq!(protocol.counters().unknown_events, 1);
+    assert_eq!(protocol.counters().parse_failures, 1);
+    assert_eq!(protocol.counters().mapping_misses, 1);
+}
+
+#[test]
+fn extreme_latency_is_observed_but_cannot_disconnect() {
+    let mut protocol = protocol_with_market();
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(1));
+    let before = protocol.connection_health();
+
+    protocol.observe_latency(&LatencyObservation {
+        recv_ts_us: 10_000_000,
+        exchange_ts_us: Some(1),
+        socket_receive_mono_us: 1,
+        decode_complete_mono_us: 9_000_000,
+        apply_complete_mono_us: 10_000_000,
+        dispositions: 1,
+    });
+
+    assert_eq!(protocol.connection_health(), before);
+    assert_eq!(protocol.counters().latency_observations, 1);
+    assert_eq!(protocol.counters().disconnects, 0);
+}
+
+#[derive(Debug, Default)]
+struct InMemoryTransport {
+    connected: usize,
+    sent: Vec<OutboundMessage>,
+    incoming: VecDeque<InboundMessage>,
+}
+
+impl WsTransport for InMemoryTransport {
+    fn connect<'a>(
+        &'a mut self,
+        _endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.connected += 1;
+            Ok(())
+        })
+    }
+
+    fn send<'a>(
+        &'a mut self,
+        message: OutboundMessage,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.sent.push(message);
+            Ok(())
+        })
+    }
+
+    fn receive(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
+    {
+        if let Some(message) = self.incoming.pop_front() {
+            Box::pin(async move { Ok(Some(message)) })
+        } else {
+            Box::pin(pending())
+        }
+    }
+}
+
+#[tokio::test]
+async fn in_memory_transport_hot_reload_sends_t21_unsubscribe_and_subscribe_diff() {
+    let first = market("condition-1", "10", "11");
+    let second = market("condition-2", "20", "21");
+    let mut subscriptions = SubscriptionSet::new();
+    subscriptions.replace([first]);
+    let books = BookSet::from_subscriptions(&subscriptions).unwrap();
+    let diff = subscriptions.replace([second]);
+
+    let config = MarketWsConfig {
+        stable_connection_period: Duration::from_secs(30),
+        ping_interval: Duration::from_secs(30),
+        ..MarketWsConfig::default()
+    };
+    let mut client = MarketWsClient::new(
+        InMemoryTransport::default(),
+        books,
+        config,
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap();
+    let (commands, mut receiver) = mpsc::channel(4);
+    commands
+        .send(WsCommand::ApplySubscriptionDiff(diff))
+        .await
+        .unwrap();
+    commands.send(WsCommand::Shutdown).await.unwrap();
+
+    client.run(&mut receiver).await.unwrap();
+    let (protocol, transport, _, _) = client.into_parts();
+    assert_eq!(transport.connected, 1);
+    assert_eq!(protocol.books().asset_ids(), vec!["20", "21"]);
+    assert_eq!(protocol.counters().subscription_successes, 1);
+    assert_eq!(protocol.counters().subscription_updates, 2);
+
+    let text_messages = transport
+        .sent
+        .iter()
+        .filter_map(|message| match message {
+            OutboundMessage::Text(text) => serde_json::from_str::<Value>(text).ok(),
+            OutboundMessage::Ping(_) | OutboundMessage::Pong(_) | OutboundMessage::Close => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(text_messages.len(), 3);
+    assert_eq!(text_messages[0]["assets_ids"], json!(["10", "11"]));
+    assert_eq!(text_messages[1]["operation"], "unsubscribe");
+    assert_eq!(text_messages[1]["assets_ids"], json!(["10", "11"]));
+    assert_eq!(text_messages[2]["operation"], "subscribe");
+    assert_eq!(text_messages[2]["assets_ids"], json!(["20", "21"]));
+    assert!(matches!(
+        transport.sent.last(),
+        Some(OutboundMessage::Close)
+    ));
+}
+
+#[tokio::test]
+async fn in_memory_transport_exports_unknown_event_resync_hook_without_real_websocket() {
+    let books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]).unwrap();
+    let transport = InMemoryTransport {
+        incoming: VecDeque::from([InboundMessage::Text(
+            json!({
+                "event_type": "future_increment",
+                "asset_id": ASSET_A_YES,
+                "market": MARKET_A
+            })
+            .to_string(),
+        )]),
+        ..InMemoryTransport::default()
+    };
+    let config = MarketWsConfig {
+        stable_connection_period: Duration::from_secs(30),
+        ping_interval: Duration::from_secs(30),
+        ..MarketWsConfig::default()
+    };
+    let (resync_sender, mut resync_receiver) = mpsc::unbounded_channel();
+    let mut client = MarketWsClient::new(
+        transport,
+        books,
+        config,
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap()
+    .with_resync_sender(resync_sender);
+    let (commands, mut receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        commands.send(WsCommand::Shutdown).await.unwrap();
+    });
+
+    client.run(&mut receiver).await.unwrap();
+    let request = resync_receiver.try_recv().unwrap();
+    assert_eq!(request.asset_id, ASSET_A_YES);
+    assert_eq!(request.market, MARKET_A);
+    assert_eq!(
+        request.trigger,
+        ResyncTrigger::UnknownEvent("future_increment".to_owned())
+    );
+}
+
+#[derive(Debug, Default)]
+struct MemoryLatencyObserver {
+    observations: Vec<LatencyObservation>,
+}
+
+impl LatencyObserver for MemoryLatencyObserver {
+    fn observe(&mut self, observation: LatencyObservation) {
+        self.observations.push(observation);
+    }
+}
+
+#[derive(Debug, Default)]
+struct MemoryRecordingHook {
+    lines: Vec<RecordingLine>,
+}
+
+impl RecordingHook for MemoryRecordingHook {
+    fn try_record(&mut self, line: RecordingLine) -> Result<(), pm_marketdata::RecordingHookError> {
+        self.lines.push(line);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn in_memory_transport_records_v1_jsonl_payload_and_segmented_latency() {
+    let books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]).unwrap();
+    let snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let transport = InMemoryTransport {
+        incoming: VecDeque::from([InboundMessage::Text(
+            book_event_value(&snapshot).to_string(),
+        )]),
+        ..InMemoryTransport::default()
+    };
+    let config = MarketWsConfig {
+        backoff: BackoffPolicy::new(Duration::ZERO, Duration::ZERO),
+        stable_connection_period: Duration::from_secs(30),
+        ping_interval: Duration::from_secs(30),
+        ..MarketWsConfig::default()
+    };
+    let mut client = MarketWsClient::new(
+        transport,
+        books,
+        config,
+        MemoryRecordingHook::default(),
+        MemoryLatencyObserver::default(),
+    )
+    .unwrap();
+    let (commands, mut receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        commands.send(WsCommand::Shutdown).await.unwrap();
+    });
+    client.run(&mut receiver).await.unwrap();
+    let (_protocol, _transport, recording, latency) = client.into_parts();
+
+    assert_eq!(recording.lines.len(), 1);
+    assert_eq!(recording.lines[0].v, RECORDING_SCHEMA_VERSION);
+    assert_eq!(recording.lines[0].kind, RecordingKind::WsEvent);
+    assert_eq!(recording.lines[0].payload["event_type"], "book");
+    assert_eq!(latency.observations.len(), 1);
+    assert!(
+        latency.observations[0].apply_complete_mono_us
+            >= latency.observations[0].decode_complete_mono_us
+    );
+}
+
+#[tokio::test]
+async fn async_jsonl_recorder_writes_t14_v1_without_blocking_the_caller() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "pm-marketdata-ws-recorder-{}-{unique}.jsonl",
+        std::process::id()
+    ));
+    let (mut recorder, writer) = pm_marketdata::AsyncJsonlRecorder::create(&path, 4)
+        .await
+        .unwrap();
+    recorder
+        .try_record(RecordingLine::new(
+            123,
+            RecordingKind::WsEvent,
+            json!({"event_type": "best_bid_ask"}),
+        ))
+        .unwrap();
+    drop(recorder);
+    writer.await.unwrap().unwrap();
+
+    let contents = tokio::fs::read_to_string(&path).await.unwrap();
+    let line: RecordingLine = serde_json::from_str(contents.trim()).unwrap();
+    assert_eq!(line.v, RECORDING_SCHEMA_VERSION);
+    assert_eq!(line.recv_ts_us, 123);
+    assert_eq!(line.kind, RecordingKind::WsEvent);
+    tokio::fs::remove_file(path).await.unwrap();
+}

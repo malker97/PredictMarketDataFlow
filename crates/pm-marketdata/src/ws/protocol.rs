@@ -1,0 +1,1123 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use pm_core::types::events::{MarketEvent, PriceChangeEvent};
+use pm_orderbook::{ApplyOutcome, DirtyReason, SyncState, SyncStateKind};
+use serde::Serialize;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::discovery::{BackoffPolicy, SubscriptionDiff};
+
+use super::book_set::{BookSet, BookSetError, BookSetUpdate};
+
+/// Production public market-channel endpoint from the local Polymarket protocol reference.
+pub const DEFAULT_MARKET_WS_ENDPOINT: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+
+/// Initial market-channel subscription settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptionOptions {
+    /// Request an initial full order-book snapshot.
+    pub initial_dump: bool,
+    /// Market-channel detail level (officially 1, 2, or 3).
+    pub level: u8,
+    /// Enable best-bid/ask and lifecycle notifications.
+    pub custom_feature_enabled: bool,
+}
+
+impl Default for SubscriptionOptions {
+    fn default() -> Self {
+        Self {
+            initial_dump: true,
+            level: 2,
+            custom_feature_enabled: true,
+        }
+    }
+}
+
+/// Dynamic market-channel subscription operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionOperation {
+    /// Add asset ids to the live connection.
+    Subscribe,
+    /// Remove asset ids from the live connection.
+    Unsubscribe,
+}
+
+/// A market-channel subscription message could not be constructed.
+#[derive(Debug, Error)]
+pub enum SubscriptionMessageError {
+    /// At least one asset id is required.
+    #[error("market WebSocket subscription requires at least one asset id")]
+    EmptyAssets,
+    /// Only the levels in the local AsyncAPI contract are accepted.
+    #[error("market WebSocket level must be 1, 2, or 3; found {0}")]
+    InvalidLevel(u8),
+    /// JSON encoding failed.
+    #[error("failed to encode market WebSocket subscription: {0}")]
+    Encode(#[from] serde_json::Error),
+}
+
+#[derive(Serialize)]
+struct InitialSubscription<'a> {
+    assets_ids: &'a [String],
+    r#type: &'static str,
+    initial_dump: bool,
+    level: u8,
+    custom_feature_enabled: bool,
+}
+
+#[derive(Serialize)]
+struct SubscriptionUpdate<'a> {
+    operation: SubscriptionOperation,
+    assets_ids: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_dump: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_feature_enabled: Option<bool>,
+}
+
+fn normalized_assets<I, S>(asset_ids: I) -> Result<Vec<String>, SubscriptionMessageError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let assets = asset_ids
+        .into_iter()
+        .map(Into::into)
+        .filter(|asset_id: &String| !asset_id.trim().is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if assets.is_empty() {
+        Err(SubscriptionMessageError::EmptyAssets)
+    } else {
+        Ok(assets)
+    }
+}
+
+fn validate_subscription_options(
+    options: SubscriptionOptions,
+) -> Result<(), SubscriptionMessageError> {
+    if matches!(options.level, 1..=3) {
+        Ok(())
+    } else {
+        Err(SubscriptionMessageError::InvalidLevel(options.level))
+    }
+}
+
+/// Builds the initial `type=market` subscription JSON.
+pub fn initial_subscription_message<I, S>(
+    asset_ids: I,
+    options: SubscriptionOptions,
+) -> Result<String, SubscriptionMessageError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    validate_subscription_options(options)?;
+    let assets_ids = normalized_assets(asset_ids)?;
+    Ok(serde_json::to_string(&InitialSubscription {
+        assets_ids: &assets_ids,
+        r#type: "market",
+        initial_dump: options.initial_dump,
+        level: options.level,
+        custom_feature_enabled: options.custom_feature_enabled,
+    })?)
+}
+
+/// Builds an AsyncAPI dynamic subscribe or unsubscribe JSON message.
+pub fn subscription_update_message<I, S>(
+    operation: SubscriptionOperation,
+    asset_ids: I,
+    options: SubscriptionOptions,
+) -> Result<String, SubscriptionMessageError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    validate_subscription_options(options)?;
+    let assets_ids = normalized_assets(asset_ids)?;
+    let is_subscribe = operation == SubscriptionOperation::Subscribe;
+    Ok(serde_json::to_string(&SubscriptionUpdate {
+        operation,
+        assets_ids: &assets_ids,
+        initial_dump: is_subscribe.then_some(options.initial_dump),
+        level: is_subscribe.then_some(options.level),
+        custom_feature_enabled: is_subscribe.then_some(options.custom_feature_enabled),
+    })?)
+}
+
+/// Observable connection/backoff state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionHealth {
+    /// Whether a transport connection is currently open.
+    pub connected: bool,
+    /// Whether the current connection's initial subscription send succeeded.
+    pub subscribed: bool,
+    /// Whether the current connection survived the configured stable period.
+    pub stable: bool,
+    /// Failure count used to calculate the next retry.
+    pub consecutive_failures: u32,
+    /// Most recently calculated retry delay.
+    pub last_retry_delay: Option<Duration>,
+}
+
+/// Pure reconnect state machine that cannot be reset by subscription success.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionBackoff {
+    policy: BackoffPolicy,
+    stable_period: Duration,
+    connected_since: Option<Duration>,
+    subscribed_since: Option<Duration>,
+    subscribed: bool,
+    stable: bool,
+    consecutive_failures: u32,
+    last_retry_delay: Option<Duration>,
+}
+
+impl ConnectionBackoff {
+    /// Creates a backoff state machine.
+    #[must_use]
+    pub const fn new(policy: BackoffPolicy, stable_period: Duration) -> Self {
+        Self {
+            policy,
+            stable_period,
+            connected_since: None,
+            subscribed_since: None,
+            subscribed: false,
+            stable: false,
+            consecutive_failures: 0,
+            last_retry_delay: None,
+        }
+    }
+
+    /// Records a successfully opened transport without changing the failure counter.
+    pub fn on_connected(&mut self, now: Duration) {
+        self.connected_since = Some(now);
+        self.subscribed_since = None;
+        self.subscribed = false;
+        self.stable = false;
+    }
+
+    /// Records a successful subscription send.
+    ///
+    /// This intentionally does not reset `consecutive_failures`; the incident regression test
+    /// pins that only [`observe_alive`](Self::observe_alive) may do so.
+    pub fn on_subscribe_success(&mut self, now: Duration) {
+        if self.connected_since.is_some() {
+            self.subscribed_since = Some(now);
+            self.subscribed = true;
+        }
+    }
+
+    /// Resets accumulated failures only after a subscribed connection survives the stable period.
+    ///
+    /// Returns true exactly once for each connection that reaches stability.
+    pub fn observe_alive(&mut self, now: Duration) -> bool {
+        if self.stable || !self.subscribed {
+            return false;
+        }
+        let Some(subscribed_since) = self.subscribed_since else {
+            return false;
+        };
+        let alive_for = now.checked_sub(subscribed_since).unwrap_or_default();
+        if alive_for < self.stable_period {
+            return false;
+        }
+
+        self.consecutive_failures = 0;
+        self.last_retry_delay = None;
+        self.stable = true;
+        true
+    }
+
+    /// Records a failed connect or a disconnected live connection and returns its retry delay.
+    pub fn on_failure(&mut self, now: Duration) -> Duration {
+        let _ = self.observe_alive(now);
+        self.connected_since = None;
+        self.subscribed_since = None;
+        self.subscribed = false;
+        self.stable = false;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = self.policy.delay_for_failure(self.consecutive_failures);
+        self.last_retry_delay = Some(delay);
+        delay
+    }
+
+    /// Clears live-connection flags for an intentional stop without recording a failure.
+    pub fn on_intentional_disconnect(&mut self, now: Duration) {
+        let _ = self.observe_alive(now);
+        self.connected_since = None;
+        self.subscribed_since = None;
+        self.subscribed = false;
+        self.stable = false;
+    }
+
+    /// Current state for health reporting and deterministic tests.
+    #[must_use]
+    pub const fn health(&self) -> ConnectionHealth {
+        ConnectionHealth {
+            connected: self.connected_since.is_some(),
+            subscribed: self.subscribed,
+            stable: self.stable,
+            consecutive_failures: self.consecutive_failures,
+            last_retry_delay: self.last_retry_delay,
+        }
+    }
+}
+
+/// Explicit handling of a non-data control message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlMessage {
+    /// Server heartbeat response.
+    Pong,
+    /// Server heartbeat request.
+    Ping,
+    /// Empty JSON event array.
+    EmptyBatch,
+}
+
+/// Why T2.3 should obtain a controlled snapshot for an asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResyncTrigger {
+    /// The transport disconnected.
+    Disconnected,
+    /// A hash, timestamp, or local order-book rule made the book dirty.
+    IntegrityFault(DirtyReason),
+    /// An unrecognized event targeted a subscribed asset.
+    UnknownEvent(String),
+    /// A malformed message may have contained state-changing data.
+    MalformedEvent(Option<String>),
+    /// The market was resolved and must no longer be treated as tradable.
+    MarketResolved,
+}
+
+/// One deduplicated resync request exported to the later T2.3 worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResyncRequest {
+    /// Outcome asset id.
+    pub asset_id: String,
+    /// Condition id associated with the asset.
+    pub market: String,
+    /// Fault that requested resynchronization.
+    pub trigger: ResyncTrigger,
+}
+
+/// Explicit disposition for every decoded market-channel event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventDisposition {
+    /// A full book event reached its mapped order book.
+    Book {
+        /// Target asset.
+        asset_id: String,
+        /// Order-book state-machine result.
+        outcome: ApplyOutcome,
+    },
+    /// A price-change event reached one mapped order book.
+    PriceChange {
+        /// Target asset.
+        asset_id: String,
+        /// Order-book state-machine result.
+        outcome: ApplyOutcome,
+    },
+    /// A tick-size event was applied or explicitly rejected.
+    TickSizeChange {
+        /// Target asset.
+        asset_id: String,
+        /// Whether the order-book API accepted the update.
+        applied: bool,
+    },
+    /// A documented event was intentionally observed but did not mutate depth.
+    IgnoredKnown {
+        /// Stable event type.
+        event_type: &'static str,
+        /// Asset when the event is asset-scoped.
+        asset_id: Option<String>,
+    },
+    /// A resolution event invalidated mapped books.
+    MarketResolved {
+        /// Subscribed assets made dirty by the resolution.
+        affected_assets: Vec<String>,
+    },
+    /// A known event referenced no subscribed mapping.
+    MappingMissing {
+        /// Stable event type.
+        event_type: String,
+        /// Asset id, when present.
+        asset_id: Option<String>,
+    },
+    /// A mapped asset was paired with a different condition.
+    MappingMismatch {
+        /// Stable event type.
+        event_type: String,
+        /// Target asset.
+        asset_id: String,
+        /// Condition expected by the current mapping.
+        expected_market: String,
+        /// Condition supplied by the message.
+        actual_market: String,
+    },
+    /// A documented event could not be decoded into its typed model.
+    ParseFailed {
+        /// Event type found in the JSON, if any.
+        event_type: Option<String>,
+        /// Mapped assets conservatively made dirty.
+        affected_assets: Vec<String>,
+    },
+    /// An undocumented event type was observed.
+    Unknown {
+        /// Event type string, or a stable missing marker.
+        event_type: String,
+        /// Mapped assets made dirty because they were explicitly targeted.
+        affected_assets: Vec<String>,
+    },
+    /// A WebSocket control path was explicitly handled.
+    Control(ControlMessage),
+    /// An impossible local resync transition was surfaced rather than dropped.
+    StateTransitionFailed {
+        /// Target asset.
+        asset_id: String,
+        /// Transition error.
+        detail: String,
+    },
+}
+
+/// Result of processing one raw text or JSON data frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameReport {
+    /// Per-event dispositions in wire order.
+    pub dispositions: Vec<EventDisposition>,
+}
+
+/// Monotonic protocol counters ready for a later T2.5 exporter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtocolCounters {
+    /// JSON market-data frames processed.
+    pub json_frames: u64,
+    /// Individual event objects seen, including malformed and unknown objects.
+    pub events_seen: u64,
+    /// Full book events.
+    pub book_events: u64,
+    /// Price-change events.
+    pub price_change_events: u64,
+    /// Tick-size events.
+    pub tick_size_change_events: u64,
+    /// Known top-of-book events intentionally ignored.
+    pub best_bid_ask_ignored: u64,
+    /// Known trade events intentionally ignored.
+    pub last_trade_price_ignored: u64,
+    /// New-market notifications delegated to discovery.
+    pub new_market_ignored: u64,
+    /// Market-resolution notifications.
+    pub market_resolved_events: u64,
+    /// Unknown event types.
+    pub unknown_events: u64,
+    /// JSON or typed-event parsing failures.
+    pub parse_failures: u64,
+    /// Events referencing no current asset mapping.
+    pub mapping_misses: u64,
+    /// Asset/condition mapping mismatches.
+    pub mapping_mismatches: u64,
+    /// Applied book operations.
+    pub applied_book_updates: u64,
+    /// Rejected book operations.
+    pub rejected_book_updates: u64,
+    /// Applied operations that ended unverified.
+    pub unverified_book_updates: u64,
+    /// WebSocket disconnects or connect failures.
+    pub disconnects: u64,
+    /// Successful initial subscription sends.
+    pub subscription_successes: u64,
+    /// Successful dynamic subscription messages.
+    pub subscription_updates: u64,
+    /// Heartbeat/control messages.
+    pub control_messages: u64,
+    /// Segmented latency observations.
+    pub latency_observations: u64,
+    /// Recording hook failures.
+    pub recording_failures: u64,
+    /// Binary frames received.
+    pub binary_frames: u64,
+    /// Unsupported low-level WebSocket messages.
+    pub unsupported_transport_messages: u64,
+    /// T2.3 resync requests that could not be delivered because the hook receiver was closed.
+    pub resync_delivery_failures: u64,
+}
+
+/// Pure market-channel protocol and book-routing state.
+#[derive(Clone, Debug)]
+pub struct MarketWsProtocol {
+    books: BookSet,
+    connection: ConnectionBackoff,
+    counters: ProtocolCounters,
+    resync_requests: VecDeque<ResyncRequest>,
+    pending_resync_assets: BTreeSet<String>,
+    diagnostic_sample_every: u64,
+}
+
+impl MarketWsProtocol {
+    /// Creates protocol state around a validated multi-book collection.
+    #[must_use]
+    pub fn new(books: BookSet, backoff: BackoffPolicy, stable_connection_period: Duration) -> Self {
+        Self {
+            books,
+            connection: ConnectionBackoff::new(backoff, stable_connection_period),
+            counters: ProtocolCounters::default(),
+            resync_requests: VecDeque::new(),
+            pending_resync_assets: BTreeSet::new(),
+            diagnostic_sample_every: 100,
+        }
+    }
+
+    /// Sets the interval used for sampled parse/mapping/unknown-event logs.
+    pub fn set_diagnostic_sample_every(&mut self, every: u64) {
+        self.diagnostic_sample_every = every.max(1);
+    }
+
+    /// Current multi-book state.
+    #[must_use]
+    pub const fn books(&self) -> &BookSet {
+        &self.books
+    }
+
+    /// Mutable book access for the later controlled T2.3 resync worker.
+    pub fn books_mut(&mut self) -> &mut BookSet {
+        &mut self.books
+    }
+
+    /// Connection state.
+    #[must_use]
+    pub const fn connection_health(&self) -> ConnectionHealth {
+        self.connection.health()
+    }
+
+    /// Protocol counters.
+    #[must_use]
+    pub const fn counters(&self) -> &ProtocolCounters {
+        &self.counters
+    }
+
+    /// Applies the exact T2.1 diff type and returns its wire-level asset change.
+    pub fn apply_subscription_diff(
+        &mut self,
+        diff: &SubscriptionDiff,
+    ) -> Result<BookSetUpdate, BookSetError> {
+        self.books.apply_subscription_diff(diff)
+    }
+
+    /// Records an opened transport.
+    pub fn on_connected(&mut self, now: Duration) {
+        self.connection.on_connected(now);
+    }
+
+    /// Records a successful initial subscription send without resetting backoff.
+    pub fn on_subscribe_success(&mut self, now: Duration) {
+        self.counters.subscription_successes =
+            self.counters.subscription_successes.saturating_add(1);
+        self.connection.on_subscribe_success(now);
+    }
+
+    /// Records a successful dynamic subscription message.
+    pub fn on_subscription_update_success(&mut self) {
+        self.counters.subscription_updates = self.counters.subscription_updates.saturating_add(1);
+    }
+
+    /// Gives the backoff state machine an explicit stable-alive observation.
+    pub fn observe_connection_alive(&mut self, now: Duration) -> bool {
+        self.connection.observe_alive(now)
+    }
+
+    /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
+    pub fn on_disconnected(&mut self, now: Duration) -> Duration {
+        self.counters.disconnects = self.counters.disconnects.saturating_add(1);
+        let affected = self.books.mark_all_dirty(DirtyReason::Disconnected);
+        self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
+        self.connection.on_failure(now)
+    }
+
+    /// Records an intentional shutdown without changing the retry counter.
+    pub fn on_intentional_disconnect(&mut self, now: Duration) {
+        self.connection.on_intentional_disconnect(now);
+    }
+
+    /// Records one latency sample. It deliberately returns no control action.
+    pub fn observe_latency(&mut self, _observation: &super::io::LatencyObservation) {
+        self.counters.latency_observations = self.counters.latency_observations.saturating_add(1);
+    }
+
+    /// Accounts for a recording hook failure without changing connection state.
+    pub fn record_recording_failure(&mut self) {
+        self.counters.recording_failures = self.counters.recording_failures.saturating_add(1);
+    }
+
+    /// Accounts for a closed T2.3 resync hook without changing book or connection state.
+    pub fn record_resync_delivery_failure(&mut self) {
+        self.counters.resync_delivery_failures =
+            self.counters.resync_delivery_failures.saturating_add(1);
+    }
+
+    /// Accounts for a binary transport frame.
+    pub fn record_binary_frame(&mut self) {
+        self.counters.binary_frames = self.counters.binary_frames.saturating_add(1);
+    }
+
+    /// Explicitly handles a heartbeat or empty batch.
+    pub fn handle_control(&mut self, control: ControlMessage) -> FrameReport {
+        self.counters.control_messages = self.counters.control_messages.saturating_add(1);
+        FrameReport {
+            dispositions: vec![EventDisposition::Control(control)],
+        }
+    }
+
+    /// Handles invalid JSON conservatively and without disconnecting.
+    pub fn handle_json_parse_failure(&mut self, raw: &str) -> FrameReport {
+        self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
+        let affected = self.books.mark_all_dirty(DirtyReason::ExternalMark);
+        self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
+        if self.should_sample(self.counters.parse_failures) {
+            tracing::warn!(
+                sample = %sample_text(raw),
+                affected_books = affected.len(),
+                "failed to parse market WebSocket JSON; books marked dirty"
+            );
+        }
+        FrameReport {
+            dispositions: vec![EventDisposition::ParseFailed {
+                event_type: None,
+                affected_assets: affected,
+            }],
+        }
+    }
+
+    /// Routes one parsed JSON event object or array and accounts for every element.
+    pub fn handle_json_value(&mut self, payload: Value) -> FrameReport {
+        self.counters.json_frames = self.counters.json_frames.saturating_add(1);
+        let events = match payload {
+            Value::Array(events) if events.is_empty() => {
+                return self.handle_control(ControlMessage::EmptyBatch);
+            }
+            Value::Array(events) => events,
+            event => vec![event],
+        };
+
+        let mut report = FrameReport::default();
+        for event in events {
+            self.counters.events_seen = self.counters.events_seen.saturating_add(1);
+            self.handle_event_value(event, &mut report.dispositions);
+        }
+        report
+    }
+
+    /// Marks all books dirty for a non-decodable binary or unsupported transport message.
+    pub fn handle_unsupported_transport_message(&mut self, label: &str) -> FrameReport {
+        self.counters.unsupported_transport_messages = self
+            .counters
+            .unsupported_transport_messages
+            .saturating_add(1);
+        let affected = self.books.mark_all_dirty(DirtyReason::ExternalMark);
+        self.enqueue_resync_assets(
+            affected.clone(),
+            ResyncTrigger::UnknownEvent(label.to_owned()),
+        );
+        if self.should_sample(self.counters.unsupported_transport_messages) {
+            tracing::warn!(
+                message_kind = label,
+                affected_books = affected.len(),
+                "unsupported WebSocket message; books marked dirty"
+            );
+        }
+        FrameReport {
+            dispositions: vec![EventDisposition::Unknown {
+                event_type: label.to_owned(),
+                affected_assets: affected,
+            }],
+        }
+    }
+
+    /// Drains deduplicated controlled-resync requests.
+    pub fn drain_resync_requests(&mut self) -> Vec<ResyncRequest> {
+        let requests = self.resync_requests.drain(..).collect::<Vec<_>>();
+        for request in &requests {
+            self.pending_resync_assets.remove(&request.asset_id);
+        }
+        requests
+    }
+
+    fn handle_event_value(&mut self, value: Value, dispositions: &mut Vec<EventDisposition>) {
+        let event_type = value
+            .get("event_type")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let Some(event_type_name) = event_type.as_deref() else {
+            self.handle_unknown_or_malformed(value, None, dispositions);
+            return;
+        };
+
+        if !matches!(
+            event_type_name,
+            "book"
+                | "price_change"
+                | "tick_size_change"
+                | "best_bid_ask"
+                | "last_trade_price"
+                | "new_market"
+                | "market_resolved"
+        ) {
+            self.handle_unknown_or_malformed(value, event_type, dispositions);
+            return;
+        }
+
+        let parsed = serde_json::from_value::<MarketEvent>(value.clone());
+        let event = match parsed {
+            Ok(event) => event,
+            Err(error) => {
+                self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
+                let targets = target_assets(&value);
+                self.count_unmapped_targets(event_type_name, &targets);
+                let affected = self.mark_targets_dirty(&value, DirtyReason::ExternalMark);
+                self.enqueue_resync_assets(
+                    affected.clone(),
+                    ResyncTrigger::MalformedEvent(Some(event_type_name.to_owned())),
+                );
+                if self.should_sample(self.counters.parse_failures) {
+                    tracing::warn!(
+                        event_type = event_type_name,
+                        error = %error,
+                        affected_books = affected.len(),
+                        "failed to decode typed market WebSocket event"
+                    );
+                }
+                dispositions.push(EventDisposition::ParseFailed {
+                    event_type: Some(event_type_name.to_owned()),
+                    affected_assets: affected,
+                });
+                return;
+            }
+        };
+
+        match event {
+            MarketEvent::Book(snapshot) => self.handle_book(snapshot, dispositions),
+            MarketEvent::PriceChange(event) => self.handle_price_change(event, dispositions),
+            MarketEvent::TickSizeChange(event) => {
+                self.counters.tick_size_change_events =
+                    self.counters.tick_size_change_events.saturating_add(1);
+                let asset_id = event.asset_id.clone();
+                if !self.mapping_matches("tick_size_change", &asset_id, &event.market, dispositions)
+                {
+                    return;
+                }
+
+                let (applied, dirty_reason) = {
+                    let book = self
+                        .books
+                        .get_mut(&asset_id)
+                        .expect("mapping was checked immediately above");
+                    let before = book.sync_state().kind();
+                    let applied = book.apply_tick_size_change(&event);
+                    let dirty_reason = newly_dirty_reason(book, before);
+                    (applied, dirty_reason)
+                };
+                if applied {
+                    self.counters.applied_book_updates =
+                        self.counters.applied_book_updates.saturating_add(1);
+                    self.counters.unverified_book_updates =
+                        self.counters.unverified_book_updates.saturating_add(1);
+                } else {
+                    self.counters.rejected_book_updates =
+                        self.counters.rejected_book_updates.saturating_add(1);
+                }
+                if let Some(reason) = dirty_reason {
+                    self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
+                }
+                dispositions.push(EventDisposition::TickSizeChange { asset_id, applied });
+            }
+            MarketEvent::BestBidAsk(event) => {
+                self.counters.best_bid_ask_ignored =
+                    self.counters.best_bid_ask_ignored.saturating_add(1);
+                self.record_ignored_asset(
+                    "best_bid_ask",
+                    event.asset_id,
+                    event.market,
+                    dispositions,
+                );
+            }
+            MarketEvent::LastTradePrice(event) => {
+                self.counters.last_trade_price_ignored =
+                    self.counters.last_trade_price_ignored.saturating_add(1);
+                self.record_ignored_asset(
+                    "last_trade_price",
+                    event.asset_id,
+                    event.market,
+                    dispositions,
+                );
+            }
+            MarketEvent::NewMarket(_) => {
+                self.counters.new_market_ignored =
+                    self.counters.new_market_ignored.saturating_add(1);
+                dispositions.push(EventDisposition::IgnoredKnown {
+                    event_type: "new_market",
+                    asset_id: None,
+                });
+            }
+            MarketEvent::MarketResolved(event) => {
+                self.counters.market_resolved_events =
+                    self.counters.market_resolved_events.saturating_add(1);
+                let mut targets = event.assets_ids;
+                if targets.is_empty() {
+                    targets = self.books.assets_for_market(&event.market);
+                }
+                let affected = self
+                    .books
+                    .mark_assets_dirty(&targets, DirtyReason::ExternalMark);
+                for asset_id in &targets {
+                    if self.books.get(asset_id).is_none() {
+                        self.record_mapping_miss(
+                            "market_resolved",
+                            Some(asset_id.clone()),
+                            dispositions,
+                        );
+                    }
+                }
+                self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MarketResolved);
+                dispositions.push(EventDisposition::MarketResolved {
+                    affected_assets: affected,
+                });
+            }
+        }
+    }
+
+    fn handle_book(
+        &mut self,
+        snapshot: pm_core::types::events::BookEvent,
+        dispositions: &mut Vec<EventDisposition>,
+    ) {
+        self.counters.book_events = self.counters.book_events.saturating_add(1);
+        let asset_id = snapshot.asset_id.clone();
+        if !self.mapping_matches("book", &asset_id, &snapshot.market, dispositions) {
+            return;
+        }
+
+        let (outcome, dirty_reason, transition_error) = {
+            let book = self
+                .books
+                .get_mut(&asset_id)
+                .expect("mapping was checked immediately above");
+            let before = book.sync_state().kind();
+            let result = if before == SyncStateKind::Resyncing {
+                book.complete_resync(&snapshot)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(book.apply_book_snapshot_checked(&snapshot))
+            };
+            match result {
+                Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
+                Err(error) => {
+                    book.mark_dirty(DirtyReason::ExternalMark);
+                    (None, dirty_reason(book), Some(error))
+                }
+            }
+        };
+
+        if let Some(reason) = dirty_reason {
+            self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
+        }
+        if let Some(detail) = transition_error {
+            self.counters.rejected_book_updates =
+                self.counters.rejected_book_updates.saturating_add(1);
+            dispositions.push(EventDisposition::StateTransitionFailed { asset_id, detail });
+            return;
+        }
+
+        let outcome = outcome.expect("successful branch always supplies an outcome");
+        self.record_apply_outcome(&outcome);
+        dispositions.push(EventDisposition::Book { asset_id, outcome });
+    }
+
+    fn handle_price_change(
+        &mut self,
+        event: PriceChangeEvent,
+        dispositions: &mut Vec<EventDisposition>,
+    ) {
+        self.counters.price_change_events = self.counters.price_change_events.saturating_add(1);
+        let target_assets = event
+            .price_changes
+            .iter()
+            .map(|change| change.asset_id.clone())
+            .collect::<BTreeSet<_>>();
+
+        if target_assets.is_empty() {
+            self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
+            let affected = self.books.mark_assets_dirty(
+                self.books.assets_for_market(&event.market),
+                DirtyReason::ExternalMark,
+            );
+            self.enqueue_resync_assets(
+                affected.clone(),
+                ResyncTrigger::MalformedEvent(Some("price_change".to_owned())),
+            );
+            dispositions.push(EventDisposition::ParseFailed {
+                event_type: Some("price_change".to_owned()),
+                affected_assets: affected,
+            });
+            return;
+        }
+
+        for asset_id in target_assets {
+            if !self.mapping_matches("price_change", &asset_id, &event.market, dispositions) {
+                continue;
+            }
+
+            let (outcome, dirty_reason) = {
+                let book = self
+                    .books
+                    .get_mut(&asset_id)
+                    .expect("mapping was checked immediately above");
+                let before = book.sync_state().kind();
+                let outcome = book.apply_price_change_checked(&event);
+                let dirty_reason = newly_dirty_reason(book, before);
+                (outcome, dirty_reason)
+            };
+            if let Some(reason) = dirty_reason {
+                self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
+            }
+            self.record_apply_outcome(&outcome);
+            dispositions.push(EventDisposition::PriceChange { asset_id, outcome });
+        }
+    }
+
+    fn record_apply_outcome(&mut self, outcome: &ApplyOutcome) {
+        match outcome {
+            ApplyOutcome::Applied { verified, .. } => {
+                self.counters.applied_book_updates =
+                    self.counters.applied_book_updates.saturating_add(1);
+                if !verified {
+                    self.counters.unverified_book_updates =
+                        self.counters.unverified_book_updates.saturating_add(1);
+                }
+            }
+            ApplyOutcome::Rejected { .. } => {
+                self.counters.rejected_book_updates =
+                    self.counters.rejected_book_updates.saturating_add(1);
+            }
+            ApplyOutcome::Ignored => {
+                self.counters.mapping_mismatches =
+                    self.counters.mapping_mismatches.saturating_add(1);
+            }
+        }
+    }
+
+    fn mapping_matches(
+        &mut self,
+        event_type: &str,
+        asset_id: &str,
+        market: &str,
+        dispositions: &mut Vec<EventDisposition>,
+    ) -> bool {
+        let Some(book) = self.books.get(asset_id) else {
+            self.record_mapping_miss(event_type, Some(asset_id.to_owned()), dispositions);
+            return false;
+        };
+        if book.market() == market {
+            return true;
+        }
+
+        let expected_market = book.market().to_owned();
+        self.counters.mapping_mismatches = self.counters.mapping_mismatches.saturating_add(1);
+        self.books
+            .mark_assets_dirty([asset_id], DirtyReason::ExternalMark);
+        self.enqueue_resync_asset(
+            asset_id,
+            ResyncTrigger::MalformedEvent(Some(event_type.to_owned())),
+        );
+        if self.should_sample(self.counters.mapping_mismatches) {
+            tracing::warn!(
+                event_type,
+                asset_id,
+                expected_market,
+                actual_market = market,
+                "market WebSocket asset/condition mapping mismatch"
+            );
+        }
+        dispositions.push(EventDisposition::MappingMismatch {
+            event_type: event_type.to_owned(),
+            asset_id: asset_id.to_owned(),
+            expected_market,
+            actual_market: market.to_owned(),
+        });
+        false
+    }
+
+    fn record_ignored_asset(
+        &mut self,
+        event_type: &'static str,
+        asset_id: String,
+        market: String,
+        dispositions: &mut Vec<EventDisposition>,
+    ) {
+        if self.mapping_matches(event_type, &asset_id, &market, dispositions) {
+            dispositions.push(EventDisposition::IgnoredKnown {
+                event_type,
+                asset_id: Some(asset_id),
+            });
+        }
+    }
+
+    fn record_mapping_miss(
+        &mut self,
+        event_type: &str,
+        asset_id: Option<String>,
+        dispositions: &mut Vec<EventDisposition>,
+    ) {
+        self.counters.mapping_misses = self.counters.mapping_misses.saturating_add(1);
+        if self.should_sample(self.counters.mapping_misses) {
+            tracing::warn!(
+                event_type,
+                asset_id = asset_id.as_deref().unwrap_or(""),
+                "market WebSocket event had no subscription mapping"
+            );
+        }
+        dispositions.push(EventDisposition::MappingMissing {
+            event_type: event_type.to_owned(),
+            asset_id,
+        });
+    }
+
+    fn handle_unknown_or_malformed(
+        &mut self,
+        value: Value,
+        event_type: Option<String>,
+        dispositions: &mut Vec<EventDisposition>,
+    ) {
+        self.counters.unknown_events = self.counters.unknown_events.saturating_add(1);
+        let label = event_type
+            .clone()
+            .unwrap_or_else(|| "<missing-event-type>".to_owned());
+        let targets = target_assets(&value);
+        self.count_unmapped_targets(&label, &targets);
+        let affected = self.mark_targets_dirty(&value, DirtyReason::ExternalMark);
+        self.enqueue_resync_assets(affected.clone(), ResyncTrigger::UnknownEvent(label.clone()));
+        if self.should_sample(self.counters.unknown_events) {
+            tracing::warn!(
+                event_type = label,
+                affected_books = affected.len(),
+                sample = %sample_text(&value.to_string()),
+                "unknown market WebSocket event"
+            );
+        }
+        dispositions.push(EventDisposition::Unknown {
+            event_type: label,
+            affected_assets: affected,
+        });
+    }
+
+    fn mark_targets_dirty(&mut self, value: &Value, reason: DirtyReason) -> Vec<String> {
+        let mut targets = target_assets(value);
+        if targets.is_empty() {
+            if let Some(market) = value.get("market").and_then(Value::as_str) {
+                targets.extend(self.books.assets_for_market(market));
+            }
+        }
+        self.books.mark_assets_dirty(targets, reason)
+    }
+
+    fn count_unmapped_targets(&mut self, event_type: &str, targets: &BTreeSet<String>) {
+        for asset_id in targets {
+            if self.books.get(asset_id).is_some() {
+                continue;
+            }
+            self.counters.mapping_misses = self.counters.mapping_misses.saturating_add(1);
+            if self.should_sample(self.counters.mapping_misses) {
+                tracing::warn!(
+                    event_type,
+                    asset_id,
+                    "market WebSocket event target had no subscription mapping"
+                );
+            }
+        }
+    }
+
+    fn enqueue_resync_assets<I>(&mut self, asset_ids: I, trigger: ResyncTrigger)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        for asset_id in asset_ids {
+            self.enqueue_resync_asset(&asset_id, trigger.clone());
+        }
+    }
+
+    fn enqueue_resync_asset(&mut self, asset_id: &str, trigger: ResyncTrigger) {
+        if self.pending_resync_assets.contains(asset_id) {
+            return;
+        }
+        let Some(book) = self.books.get(asset_id) else {
+            return;
+        };
+        self.pending_resync_assets.insert(asset_id.to_owned());
+        self.resync_requests.push_back(ResyncRequest {
+            asset_id: asset_id.to_owned(),
+            market: book.market().to_owned(),
+            trigger,
+        });
+    }
+
+    fn should_sample(&self, count: u64) -> bool {
+        count == 1 || count.is_multiple_of(self.diagnostic_sample_every)
+    }
+}
+
+fn newly_dirty_reason(
+    book: &pm_orderbook::OrderBook,
+    before: SyncStateKind,
+) -> Option<DirtyReason> {
+    (before != SyncStateKind::Dirty)
+        .then(|| dirty_reason(book))
+        .flatten()
+}
+
+fn dirty_reason(book: &pm_orderbook::OrderBook) -> Option<DirtyReason> {
+    match book.sync_state() {
+        SyncState::Dirty { reason, .. } => Some(reason.clone()),
+        SyncState::Synced { .. } | SyncState::Resyncing { .. } => None,
+    }
+}
+
+fn target_assets(value: &Value) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    if let Some(asset_id) = value.get("asset_id").and_then(Value::as_str) {
+        targets.insert(asset_id.to_owned());
+    }
+    for key in ["assets_ids", "clob_token_ids"] {
+        if let Some(asset_ids) = value.get(key).and_then(Value::as_array) {
+            targets.extend(
+                asset_ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    if let Some(changes) = value.get("price_changes").and_then(Value::as_array) {
+        targets.extend(changes.iter().filter_map(|change| {
+            change
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }));
+    }
+    targets
+}
+
+fn sample_text(raw: &str) -> String {
+    const LIMIT: usize = 256;
+    let mut chars = raw.chars();
+    let sample = chars.by_ref().take(LIMIT).collect::<String>();
+    if chars.next().is_some() {
+        format!("{sample}…")
+    } else {
+        sample
+    }
+}

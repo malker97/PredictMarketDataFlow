@@ -563,7 +563,10 @@ impl OrderBookReplayer {
                 }
                 builder.record_transition(before, self.book.sync_state(), line_number);
             }
-            MarketEvent::BestBidAsk(_) | MarketEvent::LastTradePrice(_) => {
+            MarketEvent::BestBidAsk(_)
+            | MarketEvent::LastTradePrice(_)
+            | MarketEvent::NewMarket(_)
+            | MarketEvent::MarketResolved(_) => {
                 builder.ignored_updates += 1;
             }
         }

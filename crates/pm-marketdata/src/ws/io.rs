@@ -1,0 +1,848 @@
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::pin::Pin;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use pm_core::types::recording::{RecordingKind, RecordingLine};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::{interval, sleep, MissedTickBehavior};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+use crate::discovery::{BackoffPolicy, SubscriptionDiff};
+
+use super::book_set::{BookSet, BookSetError, BookSetUpdate};
+use super::protocol::{
+    initial_subscription_message, subscription_update_message, ControlMessage, MarketWsProtocol,
+    ResyncRequest, SubscriptionMessageError, SubscriptionOperation, SubscriptionOptions,
+    DEFAULT_MARKET_WS_ENDPOINT,
+};
+
+/// Error returned by a non-blocking recording hook.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum RecordingHookError {
+    /// The bounded writer queue is full; the caller must account for the unrecorded event.
+    #[error("JSONL recording queue is full")]
+    QueueFull,
+    /// The writer task has stopped.
+    #[error("JSONL recording writer is closed")]
+    WriterClosed,
+}
+
+/// Optional, non-blocking sink for T1.4 v1 recording lines.
+pub trait RecordingHook: Send {
+    /// Attempts to enqueue one already parsed event frame without waiting for disk I/O.
+    fn try_record(&mut self, line: RecordingLine) -> Result<(), RecordingHookError>;
+}
+
+/// Recording hook that deliberately does nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopRecordingHook;
+
+impl RecordingHook for NoopRecordingHook {
+    fn try_record(&mut self, _line: RecordingLine) -> Result<(), RecordingHookError> {
+        Ok(())
+    }
+}
+
+/// Bounded, non-blocking JSONL producer backed by one asynchronous file-writer task.
+#[derive(Debug)]
+pub struct AsyncJsonlRecorder {
+    sender: mpsc::Sender<RecordingLine>,
+}
+
+impl AsyncJsonlRecorder {
+    /// Opens a file in append mode and starts its single writer task.
+    ///
+    /// The returned handle completes after every sender clone is dropped. Awaiting it surfaces
+    /// serialization, write, and final flush errors.
+    pub async fn create(
+        path: impl AsRef<Path>,
+        capacity: usize,
+    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+        if capacity == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "JSONL recorder capacity must be greater than zero",
+            ));
+        }
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        let (sender, mut receiver) = mpsc::channel::<RecordingLine>(capacity);
+        let writer = tokio::spawn(async move {
+            let mut file = file;
+            while let Some(line) = receiver.recv().await {
+                let encoded = serde_json::to_vec(&line)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                file.write_all(&encoded).await?;
+                file.write_all(b"\n").await?;
+            }
+            file.flush().await
+        });
+        Ok((Self { sender }, writer))
+    }
+}
+
+impl RecordingHook for AsyncJsonlRecorder {
+    fn try_record(&mut self, line: RecordingLine) -> Result<(), RecordingHookError> {
+        self.sender.try_send(line).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => RecordingHookError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => RecordingHookError::WriterClosed,
+        })
+    }
+}
+
+/// Segmented timestamps for one received market-data frame.
+///
+/// All monotonic fields share one process-local origin, so subtracting adjacent fields yields
+/// socket-to-decode and decode-to-apply latency. `recv_ts_us` is the same monotonic-anchored system
+/// timestamp written to JSONL. Exchange age is informational and never controls the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatencyObservation {
+    /// Monotonic-anchored Unix receive time in microseconds.
+    pub recv_ts_us: u64,
+    /// First exchange timestamp found in the frame, converted from milliseconds when numeric.
+    pub exchange_ts_us: Option<u64>,
+    /// Process-monotonic socket-receive timestamp.
+    pub socket_receive_mono_us: u64,
+    /// Process-monotonic timestamp after JSON decoding.
+    pub decode_complete_mono_us: u64,
+    /// Process-monotonic timestamp after order-book routing/application.
+    pub apply_complete_mono_us: u64,
+    /// Number of explicit event/control dispositions produced.
+    pub dispositions: usize,
+}
+
+impl LatencyObservation {
+    /// Exchange-to-local receive age in signed microseconds, when an exchange timestamp exists.
+    #[must_use]
+    pub fn exchange_to_receive_us(&self) -> Option<i128> {
+        self.exchange_ts_us
+            .map(|exchange| i128::from(self.recv_ts_us) - i128::from(exchange))
+    }
+
+    /// Local socket receive to JSON decode duration.
+    #[must_use]
+    pub fn socket_to_decode_us(&self) -> u64 {
+        self.decode_complete_mono_us
+            .saturating_sub(self.socket_receive_mono_us)
+    }
+
+    /// Typed routing and order-book apply duration after JSON decode.
+    #[must_use]
+    pub fn decode_to_apply_us(&self) -> u64 {
+        self.apply_complete_mono_us
+            .saturating_sub(self.decode_complete_mono_us)
+    }
+}
+
+/// Observer for segmented latency records.
+pub trait LatencyObserver: Send {
+    /// Records one sample. The observer has no connection-control return value by design.
+    fn observe(&mut self, observation: LatencyObservation);
+}
+
+/// Latency observer that deliberately discards samples.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopLatencyObserver;
+
+impl LatencyObserver for NoopLatencyObserver {
+    fn observe(&mut self, _observation: LatencyObservation) {}
+}
+
+/// A message sent through the injectable WebSocket transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboundMessage {
+    /// UTF-8 text.
+    Text(String),
+    /// WebSocket ping control frame.
+    Ping(Vec<u8>),
+    /// WebSocket pong control frame.
+    Pong(Vec<u8>),
+    /// Graceful close request.
+    Close,
+}
+
+/// A message received from the injectable WebSocket transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboundMessage {
+    /// UTF-8 text.
+    Text(String),
+    /// Binary data.
+    Binary(Vec<u8>),
+    /// WebSocket ping control frame.
+    Ping(Vec<u8>),
+    /// WebSocket pong control frame.
+    Pong(Vec<u8>),
+    /// Peer close frame.
+    Close,
+    /// A low-level message that has no supported semantic representation.
+    Other(String),
+}
+
+/// Transport error independent of tokio-tungstenite's concrete error type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportError {
+    message: String,
+}
+
+impl TransportError {
+    /// Wraps a transport-specific error message.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for TransportError {}
+
+/// Injectable async transport boundary used by [`MarketWsClient`].
+///
+/// Tests implement this trait with in-memory queues. All subscription, routing, backoff, dirty,
+/// recording, and latency semantics live above this boundary.
+pub trait WsTransport: Send {
+    /// Opens a connection to the configured endpoint.
+    fn connect<'a>(
+        &'a mut self,
+        endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>>;
+
+    /// Sends one message.
+    fn send<'a>(
+        &'a mut self,
+        message: OutboundMessage,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>>;
+
+    /// Waits for the next message; `None` is an EOF-style disconnect.
+    fn receive(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>;
+}
+
+type TungsteniteStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Production tokio-tungstenite transport adapter.
+#[derive(Debug, Default)]
+pub struct TungsteniteTransport {
+    stream: Option<TungsteniteStream>,
+}
+
+impl TungsteniteTransport {
+    /// Creates a disconnected adapter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { stream: None }
+    }
+}
+
+impl WsTransport for TungsteniteTransport {
+    fn connect<'a>(
+        &'a mut self,
+        endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (stream, _response) = connect_async(endpoint)
+                .await
+                .map_err(|error| TransportError::new(error.to_string()))?;
+            self.stream = Some(stream);
+            Ok(())
+        })
+    }
+
+    fn send<'a>(
+        &'a mut self,
+        message: OutboundMessage,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(stream) = self.stream.as_mut() else {
+                return Err(TransportError::new("WebSocket transport is not connected"));
+            };
+            let message = match message {
+                OutboundMessage::Text(text) => Message::Text(text),
+                OutboundMessage::Ping(payload) => Message::Ping(payload),
+                OutboundMessage::Pong(payload) => Message::Pong(payload),
+                OutboundMessage::Close => Message::Close(None),
+            };
+            stream
+                .send(message)
+                .await
+                .map_err(|error| TransportError::new(error.to_string()))
+        })
+    }
+
+    fn receive(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let Some(stream) = self.stream.as_mut() else {
+                return Err(TransportError::new("WebSocket transport is not connected"));
+            };
+            match stream.next().await {
+                Some(Ok(Message::Text(text))) => Ok(Some(InboundMessage::Text(text))),
+                Some(Ok(Message::Binary(bytes))) => Ok(Some(InboundMessage::Binary(bytes))),
+                Some(Ok(Message::Ping(payload))) => Ok(Some(InboundMessage::Ping(payload))),
+                Some(Ok(Message::Pong(payload))) => Ok(Some(InboundMessage::Pong(payload))),
+                Some(Ok(Message::Close(_))) => Ok(Some(InboundMessage::Close)),
+                Some(Ok(Message::Frame(frame))) => {
+                    Ok(Some(InboundMessage::Other(format!("{frame:?}"))))
+                }
+                Some(Err(error)) => Err(TransportError::new(error.to_string())),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+/// Runtime settings for the reconnecting client.
+#[derive(Clone, Debug)]
+pub struct MarketWsConfig {
+    /// Configurable market-channel endpoint.
+    pub endpoint: String,
+    /// Exponential reconnect policy.
+    pub backoff: BackoffPolicy,
+    /// Continuous subscribed lifetime required before the backoff counter resets.
+    pub stable_connection_period: Duration,
+    /// Text `PING` interval required by the market channel.
+    pub ping_interval: Duration,
+    /// Initial and dynamic subscription options.
+    pub subscription: SubscriptionOptions,
+}
+
+impl Default for MarketWsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: DEFAULT_MARKET_WS_ENDPOINT.to_owned(),
+            backoff: BackoffPolicy::default(),
+            stable_connection_period: Duration::from_secs(60),
+            ping_interval: Duration::from_secs(10),
+            subscription: SubscriptionOptions::default(),
+        }
+    }
+}
+
+impl MarketWsConfig {
+    fn validate(&self) -> Result<(), WsRunError> {
+        if self.endpoint.trim().is_empty() {
+            return Err(WsRunError::InvalidConfig("WebSocket endpoint is empty"));
+        }
+        if self.stable_connection_period.is_zero() {
+            return Err(WsRunError::InvalidConfig(
+                "stable connection period must be greater than zero",
+            ));
+        }
+        if self.ping_interval.is_zero() {
+            return Err(WsRunError::InvalidConfig(
+                "ping interval must be greater than zero",
+            ));
+        }
+        // Exercise the same validation used by message construction without requiring assets.
+        if !matches!(self.subscription.level, 1..=3) {
+            return Err(WsRunError::Subscription(
+                SubscriptionMessageError::InvalidLevel(self.subscription.level),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Commands accepted by a running client.
+#[derive(Clone, Debug)]
+pub enum WsCommand {
+    /// Apply one exact T2.1 hot-reload diff.
+    ApplySubscriptionDiff(SubscriptionDiff),
+    /// Stop after a best-effort graceful close.
+    Shutdown,
+}
+
+/// Terminal client setup or command error.
+#[derive(Debug, Error)]
+pub enum WsRunError {
+    /// Invalid runtime setting.
+    #[error("invalid market WebSocket config: {0}")]
+    InvalidConfig(&'static str),
+    /// Subscription JSON construction failed.
+    #[error(transparent)]
+    Subscription(#[from] SubscriptionMessageError),
+    /// A discovery diff was inconsistent with the current book set.
+    #[error(transparent)]
+    BookSet(#[from] BookSetError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectedExit {
+    Disconnected,
+    NoSubscriptions,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryWait {
+    Retry,
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct ReceiveClock {
+    origin: Instant,
+    origin_unix_us: u64,
+}
+
+impl ReceiveClock {
+    fn new() -> Self {
+        let origin_unix_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        Self {
+            origin: Instant::now(),
+            origin_unix_us,
+        }
+    }
+
+    fn monotonic_us(&self) -> u64 {
+        self.origin
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    fn monotonic_duration(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn capture_receive(&self) -> (u64, u64) {
+        let monotonic_us = self.monotonic_us();
+        (
+            monotonic_us,
+            self.origin_unix_us.saturating_add(monotonic_us),
+        )
+    }
+}
+
+/// Reconnecting market WebSocket client generic over transport, recording, and metrics sinks.
+pub struct MarketWsClient<T, R = NoopRecordingHook, L = NoopLatencyObserver>
+where
+    T: WsTransport,
+    R: RecordingHook,
+    L: LatencyObserver,
+{
+    config: MarketWsConfig,
+    protocol: MarketWsProtocol,
+    transport: T,
+    recording: R,
+    latency: L,
+    resync_sender: Option<mpsc::UnboundedSender<ResyncRequest>>,
+    clock: ReceiveClock,
+}
+
+impl<T, R, L> fmt::Debug for MarketWsClient<T, R, L>
+where
+    T: WsTransport + fmt::Debug,
+    R: RecordingHook + fmt::Debug,
+    L: LatencyObserver + fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MarketWsClient")
+            .field("config", &self.config)
+            .field("protocol", &self.protocol)
+            .field("transport", &self.transport)
+            .field("recording", &self.recording)
+            .field("latency", &self.latency)
+            .field("resync_hook_enabled", &self.resync_sender.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, R, L> MarketWsClient<T, R, L>
+where
+    T: WsTransport,
+    R: RecordingHook,
+    L: LatencyObserver,
+{
+    /// Creates a client without opening a network connection.
+    pub fn new(
+        transport: T,
+        books: BookSet,
+        config: MarketWsConfig,
+        recording: R,
+        latency: L,
+    ) -> Result<Self, WsRunError> {
+        config.validate()?;
+        let protocol =
+            MarketWsProtocol::new(books, config.backoff, config.stable_connection_period);
+        Ok(Self {
+            config,
+            protocol,
+            transport,
+            recording,
+            latency,
+            resync_sender: None,
+            clock: ReceiveClock::new(),
+        })
+    }
+
+    /// Installs a non-blocking T2.3 resync-request hook.
+    #[must_use]
+    pub fn with_resync_sender(mut self, sender: mpsc::UnboundedSender<ResyncRequest>) -> Self {
+        self.resync_sender = Some(sender);
+        self
+    }
+
+    /// Pure protocol/book state owned by the client.
+    #[must_use]
+    pub const fn protocol(&self) -> &MarketWsProtocol {
+        &self.protocol
+    }
+
+    /// Mutable protocol access, including the T2.3 resync queue and book collection.
+    pub fn protocol_mut(&mut self) -> &mut MarketWsProtocol {
+        &mut self.protocol
+    }
+
+    /// Returns the transport, recorder, and observer for deterministic post-run assertions.
+    pub fn into_parts(self) -> (MarketWsProtocol, T, R, L) {
+        (self.protocol, self.transport, self.recording, self.latency)
+    }
+
+    /// Runs until [`WsCommand::Shutdown`] or command-channel closure.
+    ///
+    /// Transport failures are non-terminal: all books are dirtied, a T2.3 request is queued, and
+    /// the next attempt uses exponential backoff. A successful subscription send never resets it.
+    pub async fn run(
+        &mut self,
+        commands: &mut mpsc::Receiver<WsCommand>,
+    ) -> Result<(), WsRunError> {
+        loop {
+            if self.protocol.books().is_empty() {
+                match commands.recv().await {
+                    Some(WsCommand::ApplySubscriptionDiff(diff)) => {
+                        self.protocol.apply_subscription_diff(&diff)?;
+                        continue;
+                    }
+                    Some(WsCommand::Shutdown) | None => return Ok(()),
+                }
+            }
+
+            let endpoint = self.config.endpoint.clone();
+            if let Err(error) = self.transport.connect(&endpoint).await {
+                let delay = self
+                    .protocol
+                    .on_disconnected(self.clock.monotonic_duration());
+                self.flush_resync_requests();
+                tracing::warn!(
+                    error = %error,
+                    retry_after_ms = delay.as_millis(),
+                    "market WebSocket connect failed"
+                );
+                if self.wait_for_retry(delay, commands).await? == RetryWait::Shutdown {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.protocol.on_connected(self.clock.monotonic_duration());
+
+            let subscription = initial_subscription_message(
+                self.protocol.books().asset_ids(),
+                self.config.subscription,
+            )?;
+            if let Err(error) = self
+                .transport
+                .send(OutboundMessage::Text(subscription))
+                .await
+            {
+                let delay = self
+                    .protocol
+                    .on_disconnected(self.clock.monotonic_duration());
+                self.flush_resync_requests();
+                tracing::warn!(
+                    error = %error,
+                    retry_after_ms = delay.as_millis(),
+                    "market WebSocket initial subscription send failed"
+                );
+                if self.wait_for_retry(delay, commands).await? == RetryWait::Shutdown {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.protocol
+                .on_subscribe_success(self.clock.monotonic_duration());
+
+            match self.run_connected(commands).await? {
+                ConnectedExit::Disconnected => {
+                    let delay = self
+                        .protocol
+                        .on_disconnected(self.clock.monotonic_duration());
+                    self.flush_resync_requests();
+                    if self.wait_for_retry(delay, commands).await? == RetryWait::Shutdown {
+                        return Ok(());
+                    }
+                }
+                ConnectedExit::NoSubscriptions => {
+                    self.protocol
+                        .on_intentional_disconnect(self.clock.monotonic_duration());
+                }
+                ConnectedExit::Shutdown => {
+                    self.protocol
+                        .on_intentional_disconnect(self.clock.monotonic_duration());
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    async fn run_connected(
+        &mut self,
+        commands: &mut mpsc::Receiver<WsCommand>,
+    ) -> Result<ConnectedExit, WsRunError> {
+        let mut heartbeat = interval(self.config.ping_interval);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        heartbeat.tick().await;
+        let stable_timer = sleep(self.config.stable_connection_period);
+        tokio::pin!(stable_timer);
+        let mut stability_observed = false;
+
+        loop {
+            tokio::select! {
+                _ = &mut stable_timer, if !stability_observed => {
+                    stability_observed = true;
+                    let _ = self
+                        .protocol
+                        .observe_connection_alive(self.clock.monotonic_duration());
+                }
+                command = commands.recv() => {
+                    match command {
+                        Some(WsCommand::ApplySubscriptionDiff(diff)) => {
+                            let update = self.protocol.apply_subscription_diff(&diff)?;
+                            if self.send_subscription_update(update).await.is_err() {
+                                return Ok(ConnectedExit::Disconnected);
+                            }
+                            if self.protocol.books().is_empty() {
+                                let _ = self.transport.send(OutboundMessage::Close).await;
+                                return Ok(ConnectedExit::NoSubscriptions);
+                            }
+                        }
+                        Some(WsCommand::Shutdown) | None => {
+                            let _ = self.transport.send(OutboundMessage::Close).await;
+                            return Ok(ConnectedExit::Shutdown);
+                        }
+                    }
+                }
+                message = self.transport.receive() => {
+                    match message {
+                        Ok(Some(message)) => {
+                            if self.handle_inbound(message).await? {
+                                return Ok(ConnectedExit::Disconnected);
+                            }
+                        }
+                        Ok(None) => return Ok(ConnectedExit::Disconnected),
+                        Err(error) => {
+                            tracing::warn!(error = %error, "market WebSocket receive failed");
+                            return Ok(ConnectedExit::Disconnected);
+                        }
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if let Err(error) = self
+                        .transport
+                        .send(OutboundMessage::Text("PING".to_owned()))
+                        .await
+                    {
+                        tracing::warn!(error = %error, "market WebSocket heartbeat send failed");
+                        return Ok(ConnectedExit::Disconnected);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_subscription_update(
+        &mut self,
+        update: BookSetUpdate,
+    ) -> Result<(), TransportError> {
+        if !update.removed_assets.is_empty() {
+            let message = subscription_update_message(
+                SubscriptionOperation::Unsubscribe,
+                update.removed_assets,
+                self.config.subscription,
+            )
+            .map_err(|error| TransportError::new(error.to_string()))?;
+            self.transport.send(OutboundMessage::Text(message)).await?;
+            self.protocol.on_subscription_update_success();
+        }
+        if !update.added_assets.is_empty() {
+            let message = subscription_update_message(
+                SubscriptionOperation::Subscribe,
+                update.added_assets,
+                self.config.subscription,
+            )
+            .map_err(|error| TransportError::new(error.to_string()))?;
+            self.transport.send(OutboundMessage::Text(message)).await?;
+            self.protocol.on_subscription_update_success();
+        }
+        Ok(())
+    }
+
+    /// Returns true when the message closes the connection.
+    async fn handle_inbound(&mut self, message: InboundMessage) -> Result<bool, WsRunError> {
+        match message {
+            InboundMessage::Text(text) => {
+                match text.trim() {
+                    "PONG" => {
+                        let _ = self.protocol.handle_control(ControlMessage::Pong);
+                    }
+                    "PING" => {
+                        let _ = self.protocol.handle_control(ControlMessage::Ping);
+                        if self
+                            .transport
+                            .send(OutboundMessage::Text("PONG".to_owned()))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    _ => {
+                        self.process_market_text(&text);
+                    }
+                }
+                Ok(false)
+            }
+            InboundMessage::Binary(bytes) => {
+                self.protocol.record_binary_frame();
+                match String::from_utf8(bytes) {
+                    Ok(text) => self.process_market_text(&text),
+                    Err(_) => {
+                        let _ = self
+                            .protocol
+                            .handle_unsupported_transport_message("non_utf8_binary");
+                        self.flush_resync_requests();
+                    }
+                }
+                Ok(false)
+            }
+            InboundMessage::Ping(payload) => {
+                let _ = self.protocol.handle_control(ControlMessage::Ping);
+                Ok(self
+                    .transport
+                    .send(OutboundMessage::Pong(payload))
+                    .await
+                    .is_err())
+            }
+            InboundMessage::Pong(_) => {
+                let _ = self.protocol.handle_control(ControlMessage::Pong);
+                Ok(false)
+            }
+            InboundMessage::Close => Ok(true),
+            InboundMessage::Other(label) => {
+                let _ = self.protocol.handle_unsupported_transport_message(&label);
+                self.flush_resync_requests();
+                Ok(false)
+            }
+        }
+    }
+
+    fn process_market_text(&mut self, raw: &str) {
+        let (socket_receive_mono_us, recv_ts_us) = self.clock.capture_receive();
+        let parsed = serde_json::from_str::<Value>(raw);
+        let decode_complete_mono_us = self.clock.monotonic_us();
+
+        let (report, exchange_ts_us) = match parsed {
+            Ok(payload) => {
+                let exchange_ts_us = first_exchange_timestamp_us(&payload);
+                let line = RecordingLine::new(recv_ts_us, RecordingKind::WsEvent, payload.clone());
+                if let Err(error) = self.recording.try_record(line) {
+                    self.protocol.record_recording_failure();
+                    tracing::warn!(error = %error, "market WebSocket recording hook failed");
+                }
+                (self.protocol.handle_json_value(payload), exchange_ts_us)
+            }
+            Err(_) => (self.protocol.handle_json_parse_failure(raw), None),
+        };
+
+        let observation = LatencyObservation {
+            recv_ts_us,
+            exchange_ts_us,
+            socket_receive_mono_us,
+            decode_complete_mono_us,
+            apply_complete_mono_us: self.clock.monotonic_us(),
+            dispositions: report.dispositions.len(),
+        };
+        self.flush_resync_requests();
+        self.protocol.observe_latency(&observation);
+        self.latency.observe(observation);
+    }
+
+    fn flush_resync_requests(&mut self) {
+        let Some(sender) = self.resync_sender.as_ref() else {
+            return;
+        };
+        for request in self.protocol.drain_resync_requests() {
+            if let Err(error) = sender.send(request) {
+                self.protocol.record_resync_delivery_failure();
+                tracing::warn!(
+                    asset_id = %error.0.asset_id,
+                    market = %error.0.market,
+                    "T2.3 resync request receiver is closed"
+                );
+            }
+        }
+    }
+
+    async fn wait_for_retry(
+        &mut self,
+        delay: Duration,
+        commands: &mut mpsc::Receiver<WsCommand>,
+    ) -> Result<RetryWait, WsRunError> {
+        let retry = sleep(delay);
+        tokio::pin!(retry);
+        loop {
+            tokio::select! {
+                _ = &mut retry => return Ok(RetryWait::Retry),
+                command = commands.recv() => {
+                    match command {
+                        Some(WsCommand::ApplySubscriptionDiff(diff)) => {
+                            self.protocol.apply_subscription_diff(&diff)?;
+                        }
+                        Some(WsCommand::Shutdown) | None => return Ok(RetryWait::Shutdown),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn first_exchange_timestamp_us(payload: &Value) -> Option<u64> {
+    let event = match payload {
+        Value::Array(events) => events.first()?,
+        event => event,
+    };
+    event
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|timestamp| timestamp.parse::<u64>().ok())
+        .and_then(|milliseconds| milliseconds.checked_mul(1_000))
+}
