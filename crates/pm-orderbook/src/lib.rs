@@ -15,6 +15,8 @@ use pm_core::types::{BookLevel, Price, Size};
 use serde::Serialize;
 use sha1::{Digest, Sha1};
 
+pub mod replay;
+
 /// Common read-only view over a complete WebSocket or REST book snapshot.
 ///
 /// WebSocket snapshots may omit metadata needed by the official summary hash. Implementations

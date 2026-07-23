@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod events;
 pub mod price;
+pub mod recording;
 pub mod rest;
 
 pub use price::{ParseFixedPointError, Price, Size};
