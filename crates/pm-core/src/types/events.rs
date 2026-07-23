@@ -1,0 +1,142 @@
+//! Serde models for the Polymarket CLOB market WebSocket channel.
+
+use serde::{Deserialize, Serialize};
+
+use super::{BookLevel, Price, Size};
+
+/// The order side carried by market-channel price and trade events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Side {
+    /// A buy order or buyer-side trade.
+    Buy,
+    /// A sell order or seller-side trade.
+    Sell,
+}
+
+/// A supported event received from the public market WebSocket channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub enum MarketEvent {
+    /// A complete order-book snapshot.
+    Book(BookEvent),
+    /// One or more changed price levels.
+    PriceChange(PriceChangeEvent),
+    /// A change to a market's minimum price increment.
+    TickSizeChange(TickSizeChangeEvent),
+    /// A change to the current top of book.
+    BestBidAsk(BestBidAskEvent),
+    /// The most recently matched trade price.
+    LastTradePrice(LastTradePriceEvent),
+}
+
+/// One WebSocket data frame, which Polymarket may encode as one event or an event array.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MarketEventFrame {
+    /// A frame containing one JSON event object.
+    Single(MarketEvent),
+    /// A frame containing an array of event objects.
+    Batch(Vec<MarketEvent>),
+}
+
+/// Full aggregated order-book state for one asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookEvent {
+    /// Token identifier whose order book is represented.
+    pub asset_id: String,
+    /// Market condition identifier.
+    pub market: String,
+    /// Aggregated bid levels.
+    pub bids: Vec<BookLevel>,
+    /// Aggregated ask levels.
+    pub asks: Vec<BookLevel>,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+    /// Server-provided order-book hash.
+    pub hash: String,
+}
+
+/// A market-channel update containing one or more changed price levels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceChangeEvent {
+    /// Market condition identifier.
+    pub market: String,
+    /// Changed price levels, potentially for both outcome assets.
+    pub price_changes: Vec<PriceChange>,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+}
+
+/// One entry inside a [`PriceChangeEvent`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceChange {
+    /// Token identifier whose price level changed.
+    pub asset_id: String,
+    /// Price level that changed.
+    pub price: Price,
+    /// New aggregate quantity at the level; zero removes the level.
+    pub size: Size,
+    /// Side of the order book that changed.
+    pub side: Side,
+    /// Server-provided hash after the change.
+    pub hash: String,
+    /// Best bid after applying the change.
+    pub best_bid: Price,
+    /// Best ask after applying the change.
+    pub best_ask: Price,
+}
+
+/// Notification that a market's minimum price increment changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickSizeChangeEvent {
+    /// Token identifier affected by the new tick size.
+    pub asset_id: String,
+    /// Market condition identifier.
+    pub market: String,
+    /// Previous minimum price increment.
+    pub old_tick_size: Price,
+    /// New minimum price increment.
+    pub new_tick_size: Price,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+}
+
+/// Top-of-book update emitted when the custom market-channel feature is enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BestBidAskEvent {
+    /// Market condition identifier.
+    pub market: String,
+    /// Token identifier whose top of book changed.
+    pub asset_id: String,
+    /// Current best bid.
+    pub best_bid: Price,
+    /// Current best ask.
+    pub best_ask: Price,
+    /// Difference between the best ask and best bid.
+    pub spread: Price,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+}
+
+/// Market-channel notification for the most recently matched trade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastTradePriceEvent {
+    /// Token identifier that traded.
+    pub asset_id: String,
+    /// Market condition identifier.
+    pub market: String,
+    /// Execution price.
+    pub price: Price,
+    /// Execution quantity.
+    pub size: Size,
+    /// Fee rate in basis points, preserved in its wire string form.
+    pub fee_rate_bps: String,
+    /// Aggressor side reported by the CLOB.
+    pub side: Side,
+    /// Server timestamp as encoded on the wire.
+    pub timestamp: String,
+    /// Settlement transaction hash when supplied by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_hash: Option<String>,
+}
