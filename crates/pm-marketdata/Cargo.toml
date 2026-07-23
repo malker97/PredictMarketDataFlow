@@ -1,0 +1,12 @@
+[package]
+name = "pm-marketdata"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pm-marketdata"
+path = "src/main.rs"
+
+[dependencies]
+pm-core = { path = "../pm-core" }
+pm-orderbook = { path = "../pm-orderbook" }

@@ -1,0 +1,13 @@
+target/
+
+reference/*
+!reference/.gitkeep
+
+.env
+.env.*
+
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+data/

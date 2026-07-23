@@ -1,0 +1,10 @@
+[package]
+name = "pm-orderbook"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+pm-core = { path = "../pm-core" }
