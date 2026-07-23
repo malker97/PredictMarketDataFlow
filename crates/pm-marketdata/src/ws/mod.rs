@@ -8,11 +8,12 @@ mod book_set;
 mod io;
 mod protocol;
 
-pub use book_set::{BookSet, BookSetError, BookSetUpdate};
+pub use book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
 pub use io::{
     AsyncJsonlRecorder, InboundMessage, LatencyObservation, LatencyObserver, MarketWsClient,
     MarketWsConfig, NoopLatencyObserver, NoopRecordingHook, OutboundMessage, RecordingHook,
     RecordingHookError, TransportError, TungsteniteTransport, WsCommand, WsRunError, WsTransport,
+    DEFAULT_RECORDING_ROTATION_BYTES,
 };
 pub use protocol::{
     initial_subscription_message, subscription_update_message, ConnectionBackoff, ConnectionHealth,

@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,13 +54,16 @@ impl RecordingHook for NoopRecordingHook {
 }
 
 /// Bounded, non-blocking JSONL producer backed by one asynchronous file-writer task.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AsyncJsonlRecorder {
     sender: mpsc::Sender<RecordingLine>,
 }
 
+/// Default maximum size of one JSONL recording segment (256 MiB).
+pub const DEFAULT_RECORDING_ROTATION_BYTES: u64 = 256 * 1024 * 1024;
+
 impl AsyncJsonlRecorder {
-    /// Opens a file in append mode and starts its single writer task.
+    /// Opens an append-only stream with the default 256 MiB segment limit.
     ///
     /// The returned handle completes after every sender clone is dropped. Awaiting it surfaces
     /// serialization, write, and final flush errors.
@@ -68,30 +71,97 @@ impl AsyncJsonlRecorder {
         path: impl AsRef<Path>,
         capacity: usize,
     ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+        Self::create_rotating(path, capacity, DEFAULT_RECORDING_ROTATION_BYTES).await
+    }
+
+    /// Opens an append-only stream with deterministic size-based log rotation.
+    ///
+    /// The supplied path is segment zero. Later segments append `.000001`, `.000002`, and so on
+    /// to its file name. Reopening continues the highest contiguous segment, preserving replay
+    /// order across process restarts. A single oversized line is never split across files.
+    pub async fn create_rotating(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        max_segment_bytes: u64,
+    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
         if capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "JSONL recorder capacity must be greater than zero",
             ));
         }
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .await?;
+        if max_segment_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "JSONL recorder segment size must be greater than zero",
+            ));
+        }
+
+        let base_path = path.as_ref().to_path_buf();
+        let (mut segment, segment_path) = latest_recording_segment(&base_path).await?;
+        let mut file = open_recording_segment(&segment_path).await?;
+        let mut segment_bytes = file.metadata().await?.len();
         let (sender, mut receiver) = mpsc::channel::<RecordingLine>(capacity);
         let writer = tokio::spawn(async move {
-            let mut file = file;
             while let Some(line) = receiver.recv().await {
                 let encoded = serde_json::to_vec(&line)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let line_bytes = u64::try_from(encoded.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                if segment_bytes > 0 && segment_bytes.saturating_add(line_bytes) > max_segment_bytes
+                {
+                    file.flush().await?;
+                    segment = segment.saturating_add(1);
+                    let next_path = recording_segment_path(&base_path, segment)?;
+                    file = open_recording_segment(&next_path).await?;
+                    segment_bytes = file.metadata().await?.len();
+                }
                 file.write_all(&encoded).await?;
                 file.write_all(b"\n").await?;
+                segment_bytes = segment_bytes.saturating_add(line_bytes);
             }
             file.flush().await
         });
         Ok((Self { sender }, writer))
     }
+}
+
+fn recording_segment_path(base_path: &Path, segment: u64) -> io::Result<PathBuf> {
+    if segment == 0 {
+        return Ok(base_path.to_path_buf());
+    }
+    let Some(file_name) = base_path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSONL recorder path must name a file",
+        ));
+    };
+    let mut rotated_name = file_name.to_os_string();
+    rotated_name.push(format!(".{segment:06}"));
+    Ok(base_path.with_file_name(rotated_name))
+}
+
+async fn latest_recording_segment(base_path: &Path) -> io::Result<(u64, PathBuf)> {
+    let mut segment = 0_u64;
+    loop {
+        let next_segment = segment.saturating_add(1);
+        let next_path = recording_segment_path(base_path, next_segment)?;
+        match tokio::fs::metadata(&next_path).await {
+            Ok(_) => segment = next_segment,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((segment, recording_segment_path(base_path, segment)?))
+}
+
+async fn open_recording_segment(path: &Path) -> io::Result<tokio::fs::File> {
+    tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
 }
 
 impl RecordingHook for AsyncJsonlRecorder {

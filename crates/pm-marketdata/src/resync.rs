@@ -1,0 +1,726 @@
+//! Bounded REST order-book recovery for T2.2 resync requests.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use pm_core::types::recording::{RecordingKind, RecordingLine};
+use pm_core::types::rest::OrderBookResponse;
+use pm_orderbook::{ApplyOutcome, DirtyReason, SyncState, SyncStateKind};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::{sleep, sleep_until, Instant};
+
+use crate::ws::{NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet};
+
+/// Public CLOB API origin used by [`ClobRestClient`] by default.
+pub const DEFAULT_CLOB_REST_BASE_URL: &str = "https://clob.polymarket.com";
+
+/// A decoded `GET /book` response plus its original JSON value for lossless recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestBookPayload {
+    /// Typed snapshot passed to the T1.3 state machine.
+    pub snapshot: OrderBookResponse,
+    /// Original response JSON written to the v1 recording stream.
+    pub raw: Value,
+}
+
+impl RestBookPayload {
+    /// Builds a mock or adapter response from a typed snapshot.
+    pub fn from_snapshot(snapshot: OrderBookResponse) -> Result<Self, RestClientError> {
+        let raw = serde_json::to_value(&snapshot)
+            .map_err(|error| RestClientError::Decode(error.to_string()))?;
+        Ok(Self { snapshot, raw })
+    }
+}
+
+/// Mockable failures at the CLOB REST boundary.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum RestClientError {
+    /// Request construction or transport failed.
+    #[error("CLOB REST transport failed: {0}")]
+    Transport(String),
+    /// The endpoint returned a non-success status.
+    #[error("CLOB REST returned HTTP status {0}")]
+    HttpStatus(u16),
+    /// The response body did not decode as the expected book schema.
+    #[error("CLOB REST book response was invalid: {0}")]
+    Decode(String),
+}
+
+/// Injectable asynchronous boundary for `GET /book?token_id=...`.
+pub trait RestBookClient: Send + Sync {
+    /// Fetches and decodes one complete book without mutating local state.
+    fn get_book<'a>(
+        &'a self,
+        asset_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<RestBookPayload, RestClientError>> + Send + 'a>>;
+}
+
+/// HTTP settings for the production [`ClobRestClient`].
+#[derive(Clone, Debug)]
+pub struct ClobRestClientConfig {
+    /// CLOB API origin.
+    pub base_url: String,
+    /// User-Agent attached to requests.
+    pub user_agent: String,
+    /// Per-request timeout.
+    pub request_timeout: Duration,
+}
+
+impl Default for ClobRestClientConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_CLOB_REST_BASE_URL.to_owned(),
+            user_agent: "pm-marketdata/0.1".to_owned(),
+            request_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Reqwest-backed implementation of the injectable REST boundary.
+#[derive(Clone, Debug)]
+pub struct ClobRestClient {
+    http: reqwest::Client,
+    endpoint: reqwest::Url,
+}
+
+impl ClobRestClient {
+    /// Builds a client without making a network request.
+    pub fn new(config: ClobRestClientConfig) -> Result<Self, RestClientError> {
+        if config.request_timeout.is_zero() {
+            return Err(RestClientError::Transport(
+                "request_timeout must be greater than zero".to_owned(),
+            ));
+        }
+        let base_url = config.base_url.trim().trim_end_matches('/');
+        if base_url.is_empty() {
+            return Err(RestClientError::Transport(
+                "base_url must not be empty".to_owned(),
+            ));
+        }
+        let endpoint = reqwest::Url::parse(&format!("{base_url}/book"))
+            .map_err(|error| RestClientError::Transport(error.to_string()))?;
+        let http = reqwest::Client::builder()
+            .user_agent(config.user_agent)
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(|error| RestClientError::Transport(error.to_string()))?;
+        Ok(Self { http, endpoint })
+    }
+}
+
+impl RestBookClient for ClobRestClient {
+    fn get_book<'a>(
+        &'a self,
+        asset_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<RestBookPayload, RestClientError>> + Send + 'a>> {
+        Box::pin(async move {
+            let response = self
+                .http
+                .get(self.endpoint.clone())
+                .query(&[("token_id", asset_id)])
+                .send()
+                .await
+                .map_err(|error| RestClientError::Transport(error.to_string()))?;
+            if !response.status().is_success() {
+                return Err(RestClientError::HttpStatus(response.status().as_u16()));
+            }
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| RestClientError::Transport(error.to_string()))?;
+            let raw = serde_json::from_slice::<Value>(&body)
+                .map_err(|error| RestClientError::Decode(error.to_string()))?;
+            let snapshot = serde_json::from_value::<OrderBookResponse>(raw.clone())
+                .map_err(|error| RestClientError::Decode(error.to_string()))?;
+            Ok(RestBookPayload { snapshot, raw })
+        })
+    }
+}
+
+/// A paced global rate limit shared by every worker job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestRateLimit {
+    /// Maximum evenly paced starts within `period`.
+    pub requests: u32,
+    /// Time window for `requests`.
+    pub period: Duration,
+}
+
+impl Default for RestRateLimit {
+    fn default() -> Self {
+        // The KB documents 1,500 `/book` requests per 10 seconds. Pacing at 100/s consumes at
+        // most 1,000/10s, leaving one third of the published endpoint budget for other callers.
+        Self {
+            requests: 100,
+            period: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Retry, concurrency, and global pacing settings for [`ResyncWorker`].
+#[derive(Clone, Debug)]
+pub struct ResyncWorkerConfig {
+    /// Maximum number of distinct assets with active REST attempts.
+    pub max_concurrency: usize,
+    /// Total attempts per request, including the initial attempt.
+    pub max_attempts: u32,
+    /// Delay after the first failed attempt.
+    pub initial_backoff: Duration,
+    /// Upper bound for exponential retry delay.
+    pub max_backoff: Duration,
+    /// Global paced request-start budget.
+    pub rate_limit: RestRateLimit,
+}
+
+impl Default for ResyncWorkerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 8,
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(2),
+            rate_limit: RestRateLimit::default(),
+        }
+    }
+}
+
+/// Invalid worker settings that would remove a safety bound.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ResyncConfigError {
+    /// No job could make progress.
+    #[error("resync max_concurrency must be greater than zero")]
+    ZeroConcurrency,
+    /// Requests would never reach REST.
+    #[error("resync max_attempts must be greater than zero")]
+    ZeroAttempts,
+    /// Exponential retry would spin without yielding.
+    #[error("resync initial_backoff must be greater than zero")]
+    ZeroInitialBackoff,
+    /// The configured cap is below the first delay.
+    #[error("resync max_backoff must be at least initial_backoff")]
+    BackoffCapTooSmall,
+    /// The rate limit cannot admit any requests.
+    #[error("resync rate-limit requests and period must be greater than zero")]
+    InvalidRateLimit,
+    /// Even pacing cannot be represented at nanosecond resolution.
+    #[error("resync rate-limit spacing is below one nanosecond")]
+    RateLimitTooFine,
+}
+
+impl ResyncWorkerConfig {
+    fn validate(&self) -> Result<Duration, ResyncConfigError> {
+        if self.max_concurrency == 0 {
+            return Err(ResyncConfigError::ZeroConcurrency);
+        }
+        if self.max_attempts == 0 {
+            return Err(ResyncConfigError::ZeroAttempts);
+        }
+        if self.initial_backoff.is_zero() {
+            return Err(ResyncConfigError::ZeroInitialBackoff);
+        }
+        if self.max_backoff < self.initial_backoff {
+            return Err(ResyncConfigError::BackoffCapTooSmall);
+        }
+        if self.rate_limit.requests == 0 || self.rate_limit.period.is_zero() {
+            return Err(ResyncConfigError::InvalidRateLimit);
+        }
+        let spacing = self.rate_limit.period / self.rate_limit.requests;
+        if spacing.is_zero() {
+            return Err(ResyncConfigError::RateLimitTooFine);
+        }
+        Ok(spacing)
+    }
+}
+
+/// Terminal result for one deduplicated asset request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResyncAssetOutcome {
+    /// A T1.3 hash check returned the book to `Synced`.
+    Synced {
+        /// Asset recovered.
+        asset_id: String,
+        /// Attempts consumed.
+        attempts: u32,
+    },
+    /// The request became obsolete before REST began.
+    AlreadySynced {
+        /// Asset already healthy.
+        asset_id: String,
+    },
+    /// Discovery removed the requested asset.
+    MissingAsset {
+        /// Asset absent from the live set.
+        asset_id: String,
+    },
+    /// The asset now belongs to different discovery metadata.
+    StaleRequest {
+        /// Asset whose queued market no longer matched.
+        asset_id: String,
+    },
+    /// Bounded attempts ended without a verified snapshot.
+    Exhausted {
+        /// Asset left non-Synced.
+        asset_id: String,
+        /// Attempts consumed.
+        attempts: u32,
+        /// Last structured failure rendered for operators.
+        last_error: String,
+    },
+}
+
+impl ResyncAssetOutcome {
+    fn asset_id(&self) -> &str {
+        match self {
+            Self::Synced { asset_id, .. }
+            | Self::AlreadySynced { asset_id }
+            | Self::MissingAsset { asset_id }
+            | Self::StaleRequest { asset_id }
+            | Self::Exhausted { asset_id, .. } => asset_id,
+        }
+    }
+}
+
+/// Aggregate evidence returned after the request channel closes and all jobs drain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResyncRunReport {
+    /// Items consumed from the T2.2 unbounded channel.
+    pub requests_received: u64,
+    /// Same-asset items coalesced while an item was queued or active.
+    pub requests_deduplicated: u64,
+    /// Actual REST calls, including retries.
+    pub rest_attempts: u64,
+    /// REST transport, status, or decode failures.
+    pub rest_failures: u64,
+    /// Snapshots that reached `complete_resync` but did not pass T1.3 verification.
+    pub verification_failures: u64,
+    /// `rest_book` lines dropped by the non-blocking recording hook.
+    pub recording_failures: u64,
+    /// One terminal outcome per distinct queued request.
+    pub outcomes: Vec<ResyncAssetOutcome>,
+}
+
+#[derive(Debug)]
+struct AssetRunResult {
+    outcome: ResyncAssetOutcome,
+    rest_attempts: u64,
+    rest_failures: u64,
+    verification_failures: u64,
+    recording_failures: u64,
+}
+
+impl ResyncRunReport {
+    fn record(&mut self, result: AssetRunResult) {
+        self.rest_attempts = self.rest_attempts.saturating_add(result.rest_attempts);
+        self.rest_failures = self.rest_failures.saturating_add(result.rest_failures);
+        self.verification_failures = self
+            .verification_failures
+            .saturating_add(result.verification_failures);
+        self.recording_failures = self
+            .recording_failures
+            .saturating_add(result.recording_failures);
+        self.outcomes.push(result.outcome);
+    }
+}
+
+#[derive(Debug)]
+struct GlobalPacer {
+    spacing: Duration,
+    next_start: Mutex<Instant>,
+}
+
+impl GlobalPacer {
+    fn new(spacing: Duration) -> Self {
+        Self {
+            spacing,
+            next_start: Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn acquire(&self) {
+        let now = Instant::now();
+        let start = {
+            let mut next_start = self.next_start.lock().await;
+            let start = (*next_start).max(now);
+            *next_start = start.checked_add(self.spacing).unwrap_or(start);
+            start
+        };
+        if start > now {
+            sleep_until(start).await;
+        }
+    }
+}
+
+struct WorkerContext<C, R> {
+    client: Arc<C>,
+    books: SharedBookSet,
+    recording: R,
+    config: ResyncWorkerConfig,
+    pacer: Arc<GlobalPacer>,
+}
+
+impl<C, R> Clone for WorkerContext<C, R>
+where
+    R: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            client: Arc::clone(&self.client),
+            books: self.books.clone(),
+            recording: self.recording.clone(),
+            config: self.config.clone(),
+            pacer: Arc::clone(&self.pacer),
+        }
+    }
+}
+
+/// Concurrent, deduplicating consumer for T2.2 [`ResyncRequest`] items.
+pub struct ResyncWorker<C, R = NoopRecordingHook> {
+    context: WorkerContext<C, R>,
+}
+
+impl<C, R> ResyncWorker<C, R>
+where
+    C: RestBookClient,
+    R: RecordingHook + Clone + Sync,
+{
+    /// Creates a worker attached to the same live books and recording stream as WebSocket ingest.
+    pub fn new(
+        client: C,
+        books: SharedBookSet,
+        recording: R,
+        config: ResyncWorkerConfig,
+    ) -> Result<Self, ResyncConfigError> {
+        let spacing = config.validate()?;
+        Ok(Self {
+            context: WorkerContext {
+                client: Arc::new(client),
+                books,
+                recording,
+                config,
+                pacer: Arc::new(GlobalPacer::new(spacing)),
+            },
+        })
+    }
+
+    /// Drains a T2.2 unbounded channel with per-asset coalescing and global safety bounds.
+    pub async fn run(self, mut requests: mpsc::UnboundedReceiver<ResyncRequest>) -> ResyncRunReport
+    where
+        C: 'static,
+        R: 'static,
+    {
+        type Job = Pin<Box<dyn Future<Output = AssetRunResult> + Send>>;
+
+        let mut report = ResyncRunReport::default();
+        let mut channel_open = true;
+        let mut pending = VecDeque::new();
+        let mut tracked_assets = BTreeSet::new();
+        let mut jobs = FuturesUnordered::<Job>::new();
+
+        loop {
+            while jobs.len() < self.context.config.max_concurrency {
+                let Some(request) = pending.pop_front() else {
+                    break;
+                };
+                let context = self.context.clone();
+                jobs.push(Box::pin(
+                    async move { context.process_request(request).await },
+                ));
+            }
+
+            if !channel_open && pending.is_empty() && jobs.is_empty() {
+                break;
+            }
+
+            tokio::select! {
+                request = requests.recv(), if channel_open => {
+                    match request {
+                        Some(request) => {
+                            report.requests_received =
+                                report.requests_received.saturating_add(1);
+                            if tracked_assets.insert(request.asset_id.clone()) {
+                                pending.push_back(request);
+                            } else {
+                                report.requests_deduplicated =
+                                    report.requests_deduplicated.saturating_add(1);
+                            }
+                        }
+                        None => channel_open = false,
+                    }
+                }
+                Some(result) = jobs.next(), if !jobs.is_empty() => {
+                    tracked_assets.remove(result.outcome.asset_id());
+                    report.record(result);
+                }
+            }
+        }
+
+        report
+    }
+}
+
+impl<C, R> WorkerContext<C, R>
+where
+    C: RestBookClient,
+    R: RecordingHook + Clone + Sync,
+{
+    async fn process_request(&self, request: ResyncRequest) -> AssetRunResult {
+        let mut result = AssetRunResult {
+            outcome: ResyncAssetOutcome::Exhausted {
+                asset_id: request.asset_id.clone(),
+                attempts: 0,
+                last_error: "no REST attempt completed".to_owned(),
+            },
+            rest_attempts: 0,
+            rest_failures: 0,
+            verification_failures: 0,
+            recording_failures: 0,
+        };
+        let mut last_error = String::new();
+
+        for attempt in 1..=self.config.max_attempts {
+            match self.begin_attempt(&request) {
+                BeginAttempt::Ready => {}
+                BeginAttempt::AlreadySynced => {
+                    result.outcome = ResyncAssetOutcome::AlreadySynced {
+                        asset_id: request.asset_id,
+                    };
+                    return result;
+                }
+                BeginAttempt::MissingAsset => {
+                    result.outcome = ResyncAssetOutcome::MissingAsset {
+                        asset_id: request.asset_id,
+                    };
+                    return result;
+                }
+                BeginAttempt::StaleRequest => {
+                    result.outcome = ResyncAssetOutcome::StaleRequest {
+                        asset_id: request.asset_id,
+                    };
+                    return result;
+                }
+            }
+
+            self.pacer.acquire().await;
+            result.rest_attempts = result.rest_attempts.saturating_add(1);
+            let response = self.client.get_book(&request.asset_id).await;
+            let payload = match response {
+                Ok(payload) => payload,
+                Err(error) => {
+                    result.rest_failures = result.rest_failures.saturating_add(1);
+                    last_error = error.to_string();
+                    self.ensure_dirty(&request);
+                    self.log_retry(&request, attempt, &last_error);
+                    if attempt < self.config.max_attempts {
+                        sleep(self.retry_delay(attempt)).await;
+                    }
+                    continue;
+                }
+            };
+
+            let RestBookPayload { snapshot, raw } = payload;
+            let mut recording = self.recording.clone();
+            let line = RecordingLine::new(receive_timestamp_us(), RecordingKind::RestBook, raw);
+            if let Err(error) = recording.try_record(line) {
+                result.recording_failures = result.recording_failures.saturating_add(1);
+                tracing::warn!(
+                    asset_id = %request.asset_id,
+                    market = %request.market,
+                    attempt,
+                    error = %error,
+                    "REST book recording hook failed"
+                );
+            }
+
+            if snapshot.asset_id != request.asset_id || snapshot.market != request.market {
+                result.rest_failures = result.rest_failures.saturating_add(1);
+                last_error = format!(
+                    "REST snapshot mapping mismatch: requested asset={} market={}, received asset={} market={}",
+                    request.asset_id, request.market, snapshot.asset_id, snapshot.market
+                );
+                self.ensure_dirty(&request);
+                self.log_retry(&request, attempt, &last_error);
+                if attempt < self.config.max_attempts {
+                    sleep(self.retry_delay(attempt)).await;
+                }
+                continue;
+            }
+
+            match self.complete_attempt(&request, &snapshot) {
+                CompleteAttempt::Synced => {
+                    result.outcome = ResyncAssetOutcome::Synced {
+                        asset_id: request.asset_id,
+                        attempts: attempt,
+                    };
+                    return result;
+                }
+                CompleteAttempt::MissingAsset => {
+                    result.outcome = ResyncAssetOutcome::MissingAsset {
+                        asset_id: request.asset_id,
+                    };
+                    return result;
+                }
+                CompleteAttempt::StaleRequest => {
+                    result.outcome = ResyncAssetOutcome::StaleRequest {
+                        asset_id: request.asset_id,
+                    };
+                    return result;
+                }
+                CompleteAttempt::Failed(error) => {
+                    result.verification_failures = result.verification_failures.saturating_add(1);
+                    last_error = error;
+                    self.ensure_dirty(&request);
+                    self.log_retry(&request, attempt, &last_error);
+                    if attempt < self.config.max_attempts {
+                        sleep(self.retry_delay(attempt)).await;
+                    }
+                }
+            }
+        }
+
+        self.ensure_dirty(&request);
+        tracing::error!(
+            asset_id = %request.asset_id,
+            market = %request.market,
+            attempts = self.config.max_attempts,
+            error = %last_error,
+            "REST book resync exhausted; book remains dirty"
+        );
+        result.outcome = ResyncAssetOutcome::Exhausted {
+            asset_id: request.asset_id,
+            attempts: self.config.max_attempts,
+            last_error,
+        };
+        result
+    }
+
+    fn begin_attempt(&self, request: &ResyncRequest) -> BeginAttempt {
+        let mut books = self.books.write();
+        let Some(book) = books.get_mut(&request.asset_id) else {
+            return BeginAttempt::MissingAsset;
+        };
+        if book.market() != request.market {
+            return BeginAttempt::StaleRequest;
+        }
+        match book.sync_state().kind() {
+            SyncStateKind::Synced => return BeginAttempt::AlreadySynced,
+            SyncStateKind::Dirty => {}
+            SyncStateKind::Resyncing => {
+                // T2.2 normally emits requests only after marking Dirty. Recover conservatively
+                // from a stale in-progress state so this worker still executes the full loop.
+                book.mark_dirty(DirtyReason::ExternalMark);
+            }
+        }
+        let epoch = book.timestamp().unwrap_or_default().to_owned();
+        if let Err(error) = book.begin_resync(epoch) {
+            book.mark_dirty(DirtyReason::ExternalMark);
+            tracing::warn!(
+                asset_id = %request.asset_id,
+                market = %request.market,
+                error = %error,
+                "failed to begin REST book resync"
+            );
+        }
+        if book.sync_state().kind() == SyncStateKind::Resyncing {
+            BeginAttempt::Ready
+        } else {
+            BeginAttempt::StaleRequest
+        }
+    }
+
+    fn complete_attempt(
+        &self,
+        request: &ResyncRequest,
+        snapshot: &OrderBookResponse,
+    ) -> CompleteAttempt {
+        let mut books = self.books.write();
+        let Some(book) = books.get_mut(&request.asset_id) else {
+            return CompleteAttempt::MissingAsset;
+        };
+        if book.market() != request.market {
+            return CompleteAttempt::StaleRequest;
+        }
+        match book.complete_resync(snapshot) {
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+                if matches!(book.sync_state(), SyncState::Synced { .. }) =>
+            {
+                CompleteAttempt::Synced
+            }
+            Ok(outcome) => CompleteAttempt::Failed(format!(
+                "T1.3 complete_resync did not verify snapshot: outcome={outcome:?}, state={:?}",
+                book.sync_state()
+            )),
+            Err(error) => {
+                book.mark_dirty(DirtyReason::ExternalMark);
+                CompleteAttempt::Failed(format!("complete_resync transition failed: {error}"))
+            }
+        }
+    }
+
+    fn ensure_dirty(&self, request: &ResyncRequest) {
+        let mut books = self.books.write();
+        if let Some(book) = books.get_mut(&request.asset_id) {
+            if book.market() == request.market && book.sync_state().kind() != SyncStateKind::Synced
+            {
+                book.mark_dirty(DirtyReason::ExternalMark);
+            }
+        }
+    }
+
+    fn retry_delay(&self, failed_attempt: u32) -> Duration {
+        let shift = failed_attempt.saturating_sub(1).min(31);
+        let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.config
+            .initial_backoff
+            .checked_mul(multiplier)
+            .unwrap_or(self.config.max_backoff)
+            .min(self.config.max_backoff)
+    }
+
+    fn log_retry(&self, request: &ResyncRequest, attempt: u32, error: &str) {
+        let retry_after = if attempt < self.config.max_attempts {
+            self.retry_delay(attempt)
+        } else {
+            Duration::default()
+        };
+        tracing::warn!(
+            asset_id = %request.asset_id,
+            market = %request.market,
+            attempt,
+            max_attempts = self.config.max_attempts,
+            retry_after_ms = retry_after.as_millis(),
+            error,
+            "REST book resync attempt failed"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeginAttempt {
+    Ready,
+    AlreadySynced,
+    MissingAsset,
+    StaleRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CompleteAttempt {
+    Synced,
+    MissingAsset,
+    StaleRequest,
+    Failed(String),
+}
+
+fn receive_timestamp_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}

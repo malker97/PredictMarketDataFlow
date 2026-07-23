@@ -1,0 +1,630 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pm_core::types::events::{MarketEvent, PriceChange, PriceChangeEvent, Side};
+use pm_core::types::recording::{RecordingKind, RecordingLine};
+use pm_core::types::rest::OrderBookResponse;
+use pm_core::types::{BookLevel, Price, Size};
+use pm_marketdata::{
+    AsyncJsonlRecorder, BackoffPolicy, BookSet, DiscoveredMarket, EventDisposition, MarketSource,
+    MarketWsProtocol, RecordingHook, RecordingHookError, RestBookClient, RestBookPayload,
+    RestClientError, RestRateLimit, ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker,
+    ResyncWorkerConfig, SharedBookSet,
+};
+use pm_orderbook::{
+    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
+    SyncStateKind,
+};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::time::Instant;
+
+fn price(value: &str) -> Price {
+    value.parse().expect("test price must be valid")
+}
+
+fn size(value: &str) -> Size {
+    value.parse().expect("test size must be valid")
+}
+
+fn level(price_value: &str, size_value: &str) -> BookLevel {
+    BookLevel {
+        price: price(price_value),
+        size: size(size_value),
+    }
+}
+
+fn market(index: usize) -> DiscoveredMarket {
+    DiscoveredMarket {
+        condition_id: format!("market-{index}"),
+        yes_asset_id: format!("asset-{index}-yes"),
+        no_asset_id: format!("asset-{index}-no"),
+        slug: format!("bitcoin-up-or-down-{index}"),
+        event_slug: format!("bitcoin-up-or-down-{index}"),
+        source: MarketSource::CryptoHourly,
+        question: "Up or down?".to_owned(),
+        yes_label: "Up".to_owned(),
+        no_label: "Down".to_owned(),
+        tick_size: Some("0.01".to_owned()),
+        neg_risk: Some(false),
+        accepting_orders: true,
+        end_time: None,
+        settled_at: None,
+    }
+}
+
+fn shared_books(market_count: usize) -> (SharedBookSet, Vec<(String, String)>) {
+    let markets = (0..market_count).map(market).collect::<Vec<_>>();
+    let mappings = markets
+        .iter()
+        .flat_map(|entry| {
+            [
+                (entry.yes_asset_id.clone(), entry.condition_id.clone()),
+                (entry.no_asset_id.clone(), entry.condition_id.clone()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let books = BookSet::from_markets(markets).expect("test markets must build");
+    let shared = SharedBookSet::new(books);
+    shared.write().mark_all_dirty(DirtyReason::ExternalMark);
+    (shared, mappings)
+}
+
+fn signed_snapshot(market: &str, asset_id: &str, timestamp: &str, bid: &str) -> OrderBookResponse {
+    let mut snapshot = OrderBookResponse {
+        market: market.to_owned(),
+        asset_id: asset_id.to_owned(),
+        timestamp: timestamp.to_owned(),
+        hash: String::new(),
+        bids: vec![level(bid, "100")],
+        asks: vec![level("0.7", "100")],
+        min_order_size: size("100"),
+        tick_size: price("0.01"),
+        neg_risk: false,
+        last_trade_price: price("0.5"),
+    };
+    snapshot.hash = generate_orderbook_summary_hash(&snapshot).expect("test snapshot must hash");
+    snapshot
+}
+
+fn request(asset_id: &str, market: &str) -> ResyncRequest {
+    ResyncRequest {
+        asset_id: asset_id.to_owned(),
+        market: market.to_owned(),
+        trigger: ResyncTrigger::IntegrityFault(DirtyReason::ExternalMark),
+    }
+}
+
+fn worker_config(max_concurrency: usize, max_attempts: u32) -> ResyncWorkerConfig {
+    ResyncWorkerConfig {
+        max_concurrency,
+        max_attempts,
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(80),
+        rate_limit: RestRateLimit {
+            requests: 1_000,
+            period: Duration::from_secs(1),
+        },
+    }
+}
+
+type MockResponse = Result<RestBookPayload, RestClientError>;
+
+#[derive(Clone, Debug)]
+struct MockRestClient {
+    responses: Arc<Mutex<BTreeMap<String, VecDeque<MockResponse>>>>,
+    calls: Arc<Mutex<Vec<(String, Instant)>>>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl MockRestClient {
+    fn new(responses: BTreeMap<String, VecDeque<MockResponse>>) -> Self {
+        Self {
+            responses: Arc::new(Mutex::new(responses)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            gate: None,
+        }
+    }
+
+    fn with_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn call_times(&self) -> Vec<Instant> {
+        self.calls
+            .lock()
+            .expect("mock calls lock must not be poisoned")
+            .iter()
+            .map(|(_, at)| *at)
+            .collect()
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls
+            .lock()
+            .expect("mock calls lock must not be poisoned")
+            .len()
+    }
+}
+
+impl RestBookClient for MockRestClient {
+    fn get_book<'a>(
+        &'a self,
+        asset_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = MockResponse> + Send + 'a>> {
+        let asset_id = asset_id.to_owned();
+        let responses = Arc::clone(&self.responses);
+        let calls = Arc::clone(&self.calls);
+        let active = Arc::clone(&self.active);
+        let max_active = Arc::clone(&self.max_active);
+        let gate = self.gate.clone();
+        Box::pin(async move {
+            calls
+                .lock()
+                .expect("mock calls lock must not be poisoned")
+                .push((asset_id.clone(), Instant::now()));
+            let current = active.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+            max_active.fetch_max(current, Ordering::SeqCst);
+            if let Some(gate) = gate {
+                let permit = gate
+                    .acquire_owned()
+                    .await
+                    .expect("test gate must remain open");
+                permit.forget();
+            }
+            let response = responses
+                .lock()
+                .expect("mock responses lock must not be poisoned")
+                .get_mut(&asset_id)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| {
+                    Err(RestClientError::Transport(format!(
+                        "no mock response for {asset_id}"
+                    )))
+                });
+            active.fetch_sub(1, Ordering::SeqCst);
+            response
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct MemoryRecorder {
+    lines: Arc<Mutex<Vec<RecordingLine>>>,
+}
+
+impl MemoryRecorder {
+    fn lines(&self) -> Vec<RecordingLine> {
+        self.lines
+            .lock()
+            .expect("recording lock must not be poisoned")
+            .clone()
+    }
+}
+
+impl RecordingHook for MemoryRecorder {
+    fn try_record(&mut self, line: RecordingLine) -> Result<(), RecordingHookError> {
+        self.lines
+            .lock()
+            .expect("recording lock must not be poisoned")
+            .push(line);
+        Ok(())
+    }
+}
+
+fn response_queue(items: impl IntoIterator<Item = MockResponse>) -> VecDeque<MockResponse> {
+    items.into_iter().collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn successful_resync_uses_t13_hash_path_and_records_rest_book() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let snapshot = signed_snapshot(market, asset_id, "100", "0.4");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(snapshot.clone())]),
+    );
+    let client = MockRestClient::new(responses);
+    let recorder = MemoryRecorder::default();
+    let worker = ResyncWorker::new(client, books.clone(), recorder.clone(), worker_config(2, 3))
+        .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender
+        .send(request(asset_id, market))
+        .expect("worker receiver must be open");
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(
+        report.outcomes,
+        vec![ResyncAssetOutcome::Synced {
+            asset_id: asset_id.clone(),
+            attempts: 1,
+        }]
+    );
+    let books = books.read();
+    let book = books.get(asset_id).expect("book must remain mapped");
+    assert_eq!(book.sync_state().kind(), SyncStateKind::Synced);
+    assert_eq!(book.counters().hash_verifications_succeeded, 1);
+    drop(books);
+    let lines = recorder.lines();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].kind, RecordingKind::RestBook);
+    assert_eq!(lines[0].payload["asset_id"], snapshot.asset_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rest_status_and_decode_failures_retry_then_stop_dirty_at_the_bound() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            Err(RestClientError::HttpStatus(503)),
+            Err(RestClientError::Decode("malformed book".to_owned())),
+            Err(RestClientError::HttpStatus(429)),
+        ]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 3),
+    )
+    .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(observer.call_count(), 3);
+    assert_eq!(report.rest_attempts, 3);
+    assert_eq!(report.rest_failures, 3);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Exhausted { attempts: 3, .. }]
+    ));
+    assert_eq!(
+        books
+            .read()
+            .get(asset_id)
+            .expect("book must remain mapped")
+            .sync_state()
+            .kind(),
+        SyncStateKind::Dirty
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hash_failure_retries_and_never_fakes_a_clean_transition() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut invalid = signed_snapshot(market, asset_id, "100", "0.4");
+    invalid.hash = "not-the-summary-hash".to_owned();
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(invalid.clone()),
+            RestBookPayload::from_snapshot(invalid),
+        ]),
+    );
+    let client = MockRestClient::new(responses);
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 2),
+    )
+    .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(report.verification_failures, 2);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Exhausted { attempts: 2, .. }]
+    ));
+    assert!(matches!(
+        books
+            .read()
+            .get(asset_id)
+            .expect("book must remain mapped")
+            .sync_state(),
+        SyncState::Dirty {
+            reason: DirtyReason::HashMismatch { .. },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn queued_and_inflight_assets_are_deduplicated_under_the_concurrency_cap() {
+    let (books, mappings) = shared_books(2);
+    let responses = mappings
+        .iter()
+        .map(|(asset_id, market)| {
+            (
+                asset_id.clone(),
+                response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+                    market, asset_id, "100", "0.4",
+                ))]),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let max_active = Arc::clone(&client.max_active);
+    let worker = ResyncWorker::new(
+        client,
+        books,
+        MemoryRecorder::default(),
+        worker_config(2, 1),
+    )
+    .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    for (asset_id, market) in &mappings {
+        sender.send(request(asset_id, market)).unwrap();
+        sender.send(request(asset_id, market)).unwrap();
+    }
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    while observer.active.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(mappings.len());
+    let report = run.await.expect("worker task must not panic");
+
+    assert_eq!(observer.call_count(), mappings.len());
+    assert_eq!(
+        report.requests_deduplicated,
+        u64::try_from(mappings.len()).unwrap()
+    );
+    assert_eq!(max_active.load(Ordering::SeqCst), 2);
+    assert_eq!(report.outcomes.len(), mappings.len());
+    assert!(report
+        .outcomes
+        .iter()
+        .all(|outcome| matches!(outcome, ResyncAssetOutcome::Synced { .. })));
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_rate_limiter_evenly_paces_request_starts() {
+    let (books, mappings) = shared_books(2);
+    let responses = mappings
+        .iter()
+        .map(|(asset_id, market)| {
+            (
+                asset_id.clone(),
+                response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+                    market, asset_id, "100", "0.4",
+                ))]),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let config = ResyncWorkerConfig {
+        rate_limit: RestRateLimit {
+            requests: 2,
+            period: Duration::from_millis(100),
+        },
+        ..worker_config(4, 1)
+    };
+    let worker = ResyncWorker::new(client, books, MemoryRecorder::default(), config)
+        .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    for (asset_id, market) in &mappings {
+        sender.send(request(asset_id, market)).unwrap();
+    }
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(report.rest_attempts, 4);
+    let mut starts = observer.call_times();
+    starts.sort_unstable();
+    assert!(starts
+        .windows(2)
+        .all(|pair| pair[1].duration_since(pair[0]) >= Duration::from_millis(50)));
+}
+
+#[tokio::test]
+async fn ws_increment_during_inflight_resync_is_rejected_until_verified_snapshot_completes() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let initial = signed_snapshot(market, asset_id, "100", "0.3");
+    {
+        let mut books_guard = books.write();
+        let book = books_guard
+            .get_mut(asset_id)
+            .expect("book must remain mapped");
+        assert_eq!(book.begin_resync(""), Ok(()));
+        assert!(matches!(
+            book.complete_resync(&initial),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        book.mark_dirty(DirtyReason::Disconnected);
+    }
+    let mut states = vec![SyncStateKind::Dirty];
+    let recovery = signed_snapshot(market, asset_id, "200", "0.4");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(recovery.clone())]),
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let recorder = MemoryRecorder::default();
+    let worker = ResyncWorker::new(client, books.clone(), recorder, worker_config(1, 1))
+        .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while observer.active.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mock REST call must begin");
+    states.push(
+        books
+            .read()
+            .get(asset_id)
+            .expect("book must remain mapped")
+            .sync_state()
+            .kind(),
+    );
+
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    let increment = MarketEvent::PriceChange(PriceChangeEvent {
+        market: market.clone(),
+        price_changes: vec![PriceChange {
+            asset_id: asset_id.clone(),
+            price: price("0.45"),
+            size: size("999"),
+            side: Side::Buy,
+            hash: Some("would-not-be-checked".to_owned()),
+            best_bid: Some(price("0.45")),
+            best_ask: Some(price("0.7")),
+        }],
+        timestamp: "150".to_owned(),
+    });
+    let disposition =
+        protocol.handle_json_value(serde_json::to_value(increment).expect("event must serialize"));
+    assert!(matches!(
+        disposition.dispositions.as_slice(),
+        [EventDisposition::PriceChange {
+            outcome: ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Resyncing
+                }
+            },
+            ..
+        }]
+    ));
+    assert_eq!(
+        books
+            .read()
+            .get(asset_id)
+            .expect("book must remain mapped")
+            .sync_state()
+            .kind(),
+        SyncStateKind::Resyncing
+    );
+
+    gate.add_permits(1);
+    let report = run.await.expect("worker task must not panic");
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 1, .. }]
+    ));
+    let books_guard = books.read();
+    let book = books_guard.get(asset_id).expect("book must remain mapped");
+    states.push(book.sync_state().kind());
+    assert_eq!(
+        states,
+        vec![
+            SyncStateKind::Dirty,
+            SyncStateKind::Resyncing,
+            SyncStateKind::Synced
+        ]
+    );
+    assert_eq!(book.best_bid(), Some(level("0.4", "100")));
+    assert_ne!(book.best_bid(), Some(level("0.45", "999")));
+}
+
+#[tokio::test]
+async fn cloned_recorder_unifies_ws_and_rest_lines_and_rotates_whole_records() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("test clock must be after Unix epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "pm-marketdata-unified-recorder-{}-{unique}.jsonl",
+        std::process::id()
+    ));
+    let (recorder, writer) = AsyncJsonlRecorder::create_rotating(&path, 4, 1)
+        .await
+        .expect("test recorder must open");
+    let mut ws_recorder = recorder.clone();
+    let mut rest_recorder = recorder;
+    ws_recorder
+        .try_record(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            serde_json::json!({"event_type": "price_change"}),
+        ))
+        .expect("WS line must enqueue");
+    rest_recorder
+        .try_record(RecordingLine::new(
+            2,
+            RecordingKind::RestBook,
+            serde_json::json!({"asset_id": "asset-0-yes"}),
+        ))
+        .expect("REST line must enqueue");
+    drop(ws_recorder);
+    drop(rest_recorder);
+    writer
+        .await
+        .expect("writer task must not panic")
+        .expect("writer must flush");
+
+    let mut rotated_name = path
+        .file_name()
+        .expect("test path must name a file")
+        .to_os_string();
+    rotated_name.push(".000001");
+    let rotated_path = path.with_file_name(rotated_name);
+    let first: RecordingLine = serde_json::from_str(
+        tokio::fs::read_to_string(&path)
+            .await
+            .expect("base segment must exist")
+            .trim(),
+    )
+    .expect("base line must decode");
+    let second: RecordingLine = serde_json::from_str(
+        tokio::fs::read_to_string(&rotated_path)
+            .await
+            .expect("rotated segment must exist")
+            .trim(),
+    )
+    .expect("rotated line must decode");
+    assert_eq!(first.kind, RecordingKind::WsEvent);
+    assert_eq!(second.kind, RecordingKind::RestBook);
+
+    tokio::fs::remove_file(path)
+        .await
+        .expect("base test segment must be removable");
+    tokio::fs::remove_file(rotated_path)
+        .await
+        .expect("rotated test segment must be removable");
+}

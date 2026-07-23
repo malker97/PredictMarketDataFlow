@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
 
-use super::book_set::{BookSet, BookSetError, BookSetUpdate};
+use super::book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
 
 /// Production public market-channel endpoint from the local Polymarket protocol reference.
 pub const DEFAULT_MARKET_WS_ENDPOINT: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
@@ -451,7 +451,7 @@ pub struct ProtocolCounters {
 /// Pure market-channel protocol and book-routing state.
 #[derive(Clone, Debug)]
 pub struct MarketWsProtocol {
-    books: BookSet,
+    books: SharedBookSet,
     connection: ConnectionBackoff,
     counters: ProtocolCounters,
     resync_requests: VecDeque<ResyncRequest>,
@@ -463,6 +463,16 @@ impl MarketWsProtocol {
     /// Creates protocol state around a validated multi-book collection.
     #[must_use]
     pub fn new(books: BookSet, backoff: BackoffPolicy, stable_connection_period: Duration) -> Self {
+        Self::new_shared(SharedBookSet::new(books), backoff, stable_connection_period)
+    }
+
+    /// Creates protocol state around the same synchronized books used by a resync worker.
+    #[must_use]
+    pub fn new_shared(
+        books: SharedBookSet,
+        backoff: BackoffPolicy,
+        stable_connection_period: Duration,
+    ) -> Self {
         Self {
             books,
             connection: ConnectionBackoff::new(backoff, stable_connection_period),
@@ -479,14 +489,19 @@ impl MarketWsProtocol {
     }
 
     /// Current multi-book state.
-    #[must_use]
-    pub const fn books(&self) -> &BookSet {
-        &self.books
+    pub fn books(&self) -> std::sync::RwLockReadGuard<'_, BookSet> {
+        self.books.read()
     }
 
     /// Mutable book access for the later controlled T2.3 resync worker.
-    pub fn books_mut(&mut self) -> &mut BookSet {
-        &mut self.books
+    pub fn books_mut(&self) -> std::sync::RwLockWriteGuard<'_, BookSet> {
+        self.books.write()
+    }
+
+    /// Cloneable handle used to attach the REST resync worker to this exact live state.
+    #[must_use]
+    pub fn shared_books(&self) -> SharedBookSet {
+        self.books.clone()
     }
 
     /// Connection state.
@@ -506,7 +521,7 @@ impl MarketWsProtocol {
         &mut self,
         diff: &SubscriptionDiff,
     ) -> Result<BookSetUpdate, BookSetError> {
-        self.books.apply_subscription_diff(diff)
+        self.books.write().apply_subscription_diff(diff)
     }
 
     /// Records an opened transport.
@@ -534,7 +549,7 @@ impl MarketWsProtocol {
     /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
         self.counters.disconnects = self.counters.disconnects.saturating_add(1);
-        let affected = self.books.mark_all_dirty(DirtyReason::Disconnected);
+        let affected = self.books.write().mark_all_dirty(DirtyReason::Disconnected);
         self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
         self.connection.on_failure(now)
     }
@@ -576,7 +591,7 @@ impl MarketWsProtocol {
     /// Handles invalid JSON conservatively and without disconnecting.
     pub fn handle_json_parse_failure(&mut self, raw: &str) -> FrameReport {
         self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
-        let affected = self.books.mark_all_dirty(DirtyReason::ExternalMark);
+        let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
         self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
         if self.should_sample(self.counters.parse_failures) {
             tracing::warn!(
@@ -618,7 +633,7 @@ impl MarketWsProtocol {
             .counters
             .unsupported_transport_messages
             .saturating_add(1);
-        let affected = self.books.mark_all_dirty(DirtyReason::ExternalMark);
+        let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
         self.enqueue_resync_assets(
             affected.clone(),
             ResyncTrigger::UnknownEvent(label.to_owned()),
@@ -712,8 +727,8 @@ impl MarketWsProtocol {
                 }
 
                 let (applied, dirty_reason) = {
-                    let book = self
-                        .books
+                    let mut books = self.books.write();
+                    let book = books
                         .get_mut(&asset_id)
                         .expect("mapping was checked immediately above");
                     let before = book.sync_state().kind();
@@ -768,19 +783,20 @@ impl MarketWsProtocol {
                     self.counters.market_resolved_events.saturating_add(1);
                 let mut targets = event.assets_ids;
                 if targets.is_empty() {
-                    targets = self.books.assets_for_market(&event.market);
+                    targets = self.books.read().assets_for_market(&event.market);
                 }
-                let affected = self
-                    .books
-                    .mark_assets_dirty(&targets, DirtyReason::ExternalMark);
-                for asset_id in &targets {
-                    if self.books.get(asset_id).is_none() {
-                        self.record_mapping_miss(
-                            "market_resolved",
-                            Some(asset_id.clone()),
-                            dispositions,
-                        );
-                    }
+                let (affected, missing) = {
+                    let mut books = self.books.write();
+                    let affected = books.mark_assets_dirty(&targets, DirtyReason::ExternalMark);
+                    let missing = targets
+                        .iter()
+                        .filter(|asset_id| books.get(asset_id).is_none())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (affected, missing)
+                };
+                for asset_id in missing {
+                    self.record_mapping_miss("market_resolved", Some(asset_id), dispositions);
                 }
                 self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MarketResolved);
                 dispositions.push(EventDisposition::MarketResolved {
@@ -802,8 +818,8 @@ impl MarketWsProtocol {
         }
 
         let (outcome, dirty_reason, transition_error) = {
-            let book = self
-                .books
+            let mut books = self.books.write();
+            let book = books
                 .get_mut(&asset_id)
                 .expect("mapping was checked immediately above");
             let before = book.sync_state().kind();
@@ -851,10 +867,11 @@ impl MarketWsProtocol {
 
         if target_assets.is_empty() {
             self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
-            let affected = self.books.mark_assets_dirty(
-                self.books.assets_for_market(&event.market),
-                DirtyReason::ExternalMark,
-            );
+            let affected = {
+                let mut books = self.books.write();
+                let assets = books.assets_for_market(&event.market);
+                books.mark_assets_dirty(assets, DirtyReason::ExternalMark)
+            };
             self.enqueue_resync_assets(
                 affected.clone(),
                 ResyncTrigger::MalformedEvent(Some("price_change".to_owned())),
@@ -872,8 +889,8 @@ impl MarketWsProtocol {
             }
 
             let (outcome, dirty_reason) = {
-                let book = self
-                    .books
+                let mut books = self.books.write();
+                let book = books
                     .get_mut(&asset_id)
                     .expect("mapping was checked immediately above");
                 let before = book.sync_state().kind();
@@ -917,17 +934,22 @@ impl MarketWsProtocol {
         market: &str,
         dispositions: &mut Vec<EventDisposition>,
     ) -> bool {
-        let Some(book) = self.books.get(asset_id) else {
+        let mapped_market = self
+            .books
+            .read()
+            .get(asset_id)
+            .map(|book| book.market().to_owned());
+        let Some(expected_market) = mapped_market else {
             self.record_mapping_miss(event_type, Some(asset_id.to_owned()), dispositions);
             return false;
         };
-        if book.market() == market {
+        if expected_market == market {
             return true;
         }
 
-        let expected_market = book.market().to_owned();
         self.counters.mapping_mismatches = self.counters.mapping_mismatches.saturating_add(1);
         self.books
+            .write()
             .mark_assets_dirty([asset_id], DirtyReason::ExternalMark);
         self.enqueue_resync_asset(
             asset_id,
@@ -1018,15 +1040,23 @@ impl MarketWsProtocol {
         let mut targets = target_assets(value);
         if targets.is_empty() {
             if let Some(market) = value.get("market").and_then(Value::as_str) {
-                targets.extend(self.books.assets_for_market(market));
+                targets.extend(self.books.read().assets_for_market(market));
             }
         }
-        self.books.mark_assets_dirty(targets, reason)
+        self.books.write().mark_assets_dirty(targets, reason)
     }
 
     fn count_unmapped_targets(&mut self, event_type: &str, targets: &BTreeSet<String>) {
+        let known_targets = {
+            let books = self.books.read();
+            targets
+                .iter()
+                .filter(|asset_id| books.get(asset_id).is_some())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
         for asset_id in targets {
-            if self.books.get(asset_id).is_some() {
+            if known_targets.contains(asset_id) {
                 continue;
             }
             self.counters.mapping_misses = self.counters.mapping_misses.saturating_add(1);
@@ -1053,13 +1083,18 @@ impl MarketWsProtocol {
         if self.pending_resync_assets.contains(asset_id) {
             return;
         }
-        let Some(book) = self.books.get(asset_id) else {
+        let market = self
+            .books
+            .read()
+            .get(asset_id)
+            .map(|book| book.market().to_owned());
+        let Some(market) = market else {
             return;
         };
         self.pending_resync_assets.insert(asset_id.to_owned());
         self.resync_requests.push_back(ResyncRequest {
             asset_id: asset_id.to_owned(),
-            market: book.market().to_owned(),
+            market,
             trigger,
         });
     }

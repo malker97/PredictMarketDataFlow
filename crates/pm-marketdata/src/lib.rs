@@ -4,6 +4,7 @@
 
 pub mod discovery;
 pub mod gamma;
+pub mod resync;
 pub mod runner;
 pub mod ws;
 
@@ -13,6 +14,11 @@ pub use discovery::{
     SubscriptionDiff, SubscriptionSet,
 };
 pub use gamma::{GammaClient, GammaClientConfig, GammaError};
+pub use resync::{
+    ClobRestClient, ClobRestClientConfig, RestBookClient, RestBookPayload, RestClientError,
+    RestRateLimit, ResyncAssetOutcome, ResyncConfigError, ResyncRunReport, ResyncWorker,
+    ResyncWorkerConfig, DEFAULT_CLOB_REST_BASE_URL,
+};
 pub use runner::{DiscoveryRunner, DiscoveryUpdate, RunnerError};
 pub use ws::{
     initial_subscription_message, subscription_update_message, AsyncJsonlRecorder, BookSet,
@@ -20,7 +26,7 @@ pub use ws::{
     EventDisposition, FrameReport, InboundMessage, LatencyObservation, LatencyObserver,
     MarketWsClient, MarketWsConfig, MarketWsProtocol, NoopLatencyObserver, NoopRecordingHook,
     OutboundMessage, ProtocolCounters, RecordingHook, RecordingHookError, ResyncRequest,
-    ResyncTrigger, SubscriptionMessageError, SubscriptionOperation, SubscriptionOptions,
-    TransportError, TungsteniteTransport, WsCommand, WsRunError, WsTransport,
-    DEFAULT_MARKET_WS_ENDPOINT,
+    ResyncTrigger, SharedBookSet, SubscriptionMessageError, SubscriptionOperation,
+    SubscriptionOptions, TransportError, TungsteniteTransport, WsCommand, WsRunError, WsTransport,
+    DEFAULT_MARKET_WS_ENDPOINT, DEFAULT_RECORDING_ROTATION_BYTES,
 };

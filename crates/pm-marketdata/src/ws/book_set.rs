@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pm_orderbook::{DirtyReason, OrderBook};
 use thiserror::Error;
@@ -65,6 +66,46 @@ pub enum BookSetError {
 pub struct BookSet {
     books: BTreeMap<String, OrderBook>,
     markets: BTreeMap<String, DiscoveredMarket>,
+}
+
+/// Cloneable, synchronized access to the one live [`BookSet`] shared by WS and REST resync.
+///
+/// Locks are held only while applying in-memory state transitions. In particular, the resync
+/// worker releases the write lock before awaiting REST, so WebSocket updates can still reach the
+/// T1.3 fail-closed state machine while a snapshot is in flight.
+#[derive(Clone, Debug)]
+pub struct SharedBookSet {
+    inner: Arc<RwLock<BookSet>>,
+}
+
+impl SharedBookSet {
+    /// Wraps a book collection for shared WS/resync access.
+    #[must_use]
+    pub fn new(books: BookSet) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(books)),
+        }
+    }
+
+    /// Acquires read-only access, retaining state even if another task previously panicked.
+    pub fn read(&self) -> RwLockReadGuard<'_, BookSet> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Acquires mutable access, retaining state even if another task previously panicked.
+    pub fn write(&self) -> RwLockWriteGuard<'_, BookSet> {
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl From<BookSet> for SharedBookSet {
+    fn from(books: BookSet) -> Self {
+        Self::new(books)
+    }
 }
 
 impl BookSet {
