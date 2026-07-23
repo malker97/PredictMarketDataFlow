@@ -1,0 +1,26 @@
+{
+  "events": [
+    {
+      "slug": "bitcoin-up-or-down-july-23-2026-1pm-et",
+      "active": true,
+      "closed": false,
+      "endDate": "2026-07-23T18:00:00Z",
+      "markets": [
+        {
+          "conditionId": "condition-btc",
+          "slug": "bitcoin-up-or-down-july-23-2026-1pm-et",
+          "question": "Bitcoin Up or Down?",
+          "outcomes": "[\"Up\", \"Down\"]",
+          "clobTokenIds": "[\"asset-btc-up\", \"asset-btc-down\"]",
+          "orderPriceMinTickSize": "0.01",
+          "negRisk": false,
+          "acceptingOrders": true,
+          "active": true,
+          "closed": false,
+          "enableOrderBook": true
+        }
+      ]
+    }
+  ],
+  "next_cursor": "next-page"
+}

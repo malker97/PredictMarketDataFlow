@@ -1,0 +1,28 @@
+{
+  "events": [
+    {
+      "slug": "ethereum-up-or-down-july-23-2026-1pm-et",
+      "markets": [
+        {
+          "conditionId": "condition-not-accepting",
+          "slug": "ethereum-up-or-down-july-23-2026-1pm-et",
+          "outcomes": ["Up", "Down"],
+          "clobTokenIds": ["asset-up", "asset-down"],
+          "acceptingOrders": false
+        }
+      ]
+    },
+    {
+      "slug": "will-a-spacecraft-launch-today",
+      "markets": [
+        {
+          "conditionId": "condition-wrong-slug",
+          "slug": "will-a-spacecraft-launch-today",
+          "outcomes": ["Yes", "No"],
+          "clobTokenIds": ["asset-yes", "asset-no"],
+          "acceptingOrders": true
+        }
+      ]
+    }
+  ]
+}

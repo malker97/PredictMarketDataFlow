@@ -1,0 +1,22 @@
+[
+  {
+    "slug": "highest-temperature-in-new-york-city-on-july-23-2026",
+    "active": "true",
+    "closed": "false",
+    "end_date": "2026-07-24T03:59:00Z",
+    "markets": [
+      {
+        "condition_id": "condition-temp",
+        "slug": "will-nyc-high-be-90f-or-higher",
+        "question": "Will New York City's high be 90 F or higher?",
+        "outcomes": ["Yes", "No"],
+        "clob_token_ids": ["asset-temp-yes", "asset-temp-no"],
+        "minimum_tick_size": "0.001",
+        "neg_risk": true,
+        "accepting_orders": "1",
+        "active": true,
+        "closed": false
+      }
+    ]
+  }
+]
