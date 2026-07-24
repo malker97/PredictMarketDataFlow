@@ -914,10 +914,11 @@ impl OrderBook {
 
         self.last_trade_event_timestamp = Some(event.timestamp.clone());
         let candidates = LastTradePrice::candidates_from_event_price(event.price);
-        if self
-            .last_trade_price
-            .is_some_and(|current| candidates.contains(&current))
-        {
+        if self.last_trade_price.is_some_and(|current| {
+            candidates
+                .iter()
+                .any(|candidate| current.wire_eq(*candidate))
+        }) {
             self.announced_last_trade_candidates.clear();
             return true;
         }
@@ -2328,6 +2329,36 @@ mod tests {
         );
         assert!(book.observe_last_trade_price(&last_trade_event("0.82", "115")));
         assert!(book.sync_state().is_synced());
+    }
+
+    #[test]
+    fn numeric_last_trade_match_does_not_discard_distinct_summary_spelling() {
+        let mut initial =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        initial.last_trade_price = Some(price("0.79").into());
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        let mut authority = book.clone();
+
+        assert!(book.observe_last_trade_price(&last_trade_event("0.79", "105")));
+        let mut event = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &event);
+        authority.last_trade_price = Some(price("0.790").into());
+        let expected_hash = authority.calculate_hash().unwrap();
+        event.price_changes[0].hash = Some(expected_hash.clone());
+
+        assert_eq!(
+            book.apply_price_change_checked(&event),
+            ApplyOutcome::Applied {
+                levels: 1,
+                verified: true
+            }
+        );
+        assert_eq!(book.calculate_hash().unwrap(), expected_hash);
+        assert!(book
+            .last_trade_price_wire()
+            .unwrap()
+            .wire_eq(price("0.790").into()));
     }
 
     #[test]

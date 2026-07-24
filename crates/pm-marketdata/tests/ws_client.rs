@@ -384,7 +384,7 @@ fn every_documented_event_type_has_an_explicit_disposition() {
     assert_eq!(counters.price_change_events, 1);
     assert_eq!(counters.tick_size_change_events, 1);
     assert_eq!(counters.best_bid_ask_ignored, 1);
-    assert_eq!(counters.last_trade_price_events, 1);
+    assert_eq!(counters.last_trade_price_ignored, 1);
     assert_eq!(counters.new_market_ignored, 1);
     assert_eq!(counters.market_resolved_events, 1);
 }

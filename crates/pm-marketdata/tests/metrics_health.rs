@@ -116,6 +116,8 @@ fn lock_free_latency_ring_reports_correct_nearest_rank_percentiles_and_json() {
         serde_json::from_str(&json).expect("metrics snapshot must be valid JSON");
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["latency"]["decode_to_apply"]["p99_us"], 99);
+    assert_eq!(value["websocket"]["last_trade_price_ignored"], 0);
+    assert!(value["websocket"].get("last_trade_price_events").is_none());
 
     let bounded = MetricsRegistry::new(MetricsConfig {
         latency_window_capacity: 5,

@@ -108,6 +108,10 @@ fn event_trade_prices_produce_lossless_summary_candidates() {
     assert_eq!(serde_json::to_string(&candidates[0]).unwrap(), "\"0.790\"");
     assert_eq!(serde_json::to_string(&candidates[1]).unwrap(), "\"0.210\"");
 
+    let short: LastTradePrice = "0.79".parse::<Price>().unwrap().into();
+    assert_eq!(short, candidates[0]);
+    assert!(!short.wire_eq(candidates[0]));
+
     let precise =
         LastTradePrice::from_event_price("0.1234".parse().expect("test price must parse"));
     assert_eq!(serde_json::to_string(&precise).unwrap(), "\"0.1234\"");

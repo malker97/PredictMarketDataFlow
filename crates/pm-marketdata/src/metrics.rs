@@ -688,7 +688,7 @@ fn protocol_snapshot(counters: &AtomicCounters) -> ProtocolCounters {
         price_change_events: counters.load(Counter::WsPriceChangeEvents),
         tick_size_change_events: counters.load(Counter::WsTickSizeChangeEvents),
         best_bid_ask_ignored: counters.load(Counter::WsBestBidAskIgnored),
-        last_trade_price_events: counters.load(Counter::WsLastTradePriceEvents),
+        last_trade_price_ignored: counters.load(Counter::WsLastTradePriceEvents),
         new_market_ignored: counters.load(Counter::WsNewMarketIgnored),
         market_resolved_events: counters.load(Counter::WsMarketResolvedEvents),
         unknown_events: counters.load(Counter::WsUnknownEvents),

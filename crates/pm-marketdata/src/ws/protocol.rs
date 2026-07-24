@@ -417,8 +417,8 @@ pub struct ProtocolCounters {
     pub tick_size_change_events: u64,
     /// Known top-of-book events intentionally ignored.
     pub best_bid_ask_ignored: u64,
-    /// Last-trade notifications consumed by the order-book metadata path.
-    pub last_trade_price_events: u64,
+    /// Last-trade notifications seen. The legacy field name is retained by metrics schema v1.
+    pub last_trade_price_ignored: u64,
     /// New-market notifications delegated to discovery.
     pub new_market_ignored: u64,
     /// Market-resolution notifications.
@@ -1270,7 +1270,7 @@ impl MarketWsProtocol {
             Counter::WsPriceChangeEvents => &mut self.counters.price_change_events,
             Counter::WsTickSizeChangeEvents => &mut self.counters.tick_size_change_events,
             Counter::WsBestBidAskIgnored => &mut self.counters.best_bid_ask_ignored,
-            Counter::WsLastTradePriceEvents => &mut self.counters.last_trade_price_events,
+            Counter::WsLastTradePriceEvents => &mut self.counters.last_trade_price_ignored,
             Counter::WsNewMarketIgnored => &mut self.counters.new_market_ignored,
             Counter::WsMarketResolvedEvents => &mut self.counters.market_resolved_events,
             Counter::WsUnknownEvents => &mut self.counters.unknown_events,

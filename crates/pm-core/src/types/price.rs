@@ -206,6 +206,23 @@ impl LastTradePrice {
         }
     }
 
+    /// Compares the exact hash-bearing wire spelling rather than only the numeric price.
+    ///
+    /// [`Price`] equality intentionally ignores retained decimal spelling, but summary hashes do
+    /// not: `0.79` and `0.790` are numerically equal and hash differently.
+    #[must_use]
+    pub const fn wire_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Price(left), Self::Price(right)) => {
+                left.0.scaled == right.0.scaled
+                    && left.0.decimal_places == right.0.decimal_places
+                    && left.0.integer_digits == right.0.integer_digits
+            }
+            (Self::Empty, Self::Price(_)) | (Self::Price(_), Self::Empty) => false,
+        }
+    }
+
     /// Converts an event price to its hash-bearing summary spelling.
     ///
     /// The conversion is numeric-lossless: it canonicalizes the integer spelling and pads only
