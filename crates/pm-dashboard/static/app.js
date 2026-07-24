@@ -14,7 +14,7 @@ const state = {
 };
 
 const COMPARISON_REFRESH_MS = 2_000;
-const NEAR_EXPIRY_REFRESH_MS = 500;
+const NEAR_EXPIRY_REFRESH_MS = 10;
 const NEAR_EXPIRY_WINDOW_MS = 2 * 60 * 60 * 1_000;
 
 const $ = (id) => document.getElementById(id);

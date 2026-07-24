@@ -303,14 +303,14 @@ test("uses the fast cadence only inside the future two-hour window", () => {
 
   assert.equal(
     dashboard.comparisonRefreshDelay(withEndTime(new Date(now + 1).toISOString()), now),
-    500,
+    10,
   );
   assert.equal(
     dashboard.comparisonRefreshDelay(
       withEndTime(new Date(now + 2 * 60 * 60 * 1_000).toISOString()),
       now,
     ),
-    500,
+    10,
   );
   assert.equal(
     dashboard.comparisonRefreshDelay(withEndTime(new Date(now).toISOString()), now),
@@ -504,7 +504,7 @@ test("slow comparison polling stays single-flight and schedules only after settl
   assert.match(document.getElementById("raw").textContent, /SLOW-MARKER/);
   assert.equal(dashboard.state.comparisonInFlight, null);
   assert.equal(clock.timers.size, 1);
-  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+  assert.equal(dashboard.state.comparisonTimer.delay, 10);
 
   clock.fire(dashboard.state.comparisonTimer.handle);
   assert.equal(requestCount, 2);
@@ -516,7 +516,7 @@ test("slow comparison polling stays single-flight and schedules only after settl
   await Promise.all([recursive, coalesced]);
   assert.match(document.getElementById("raw").textContent, /SECOND-MARKER/);
   assert.equal(clock.timers.size, 1);
-  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+  assert.equal(dashboard.state.comparisonTimer.delay, 10);
 });
 
 test("selection changes cancel the old generation timer", async (t) => {
@@ -550,7 +550,7 @@ test("selection changes cancel the old generation timer", async (t) => {
   await dashboard.selectAsset(firstMarket, first);
   const oldTimer = clock.timers.get(dashboard.state.comparisonTimer.handle);
   const oldGeneration = dashboard.state.selectionGeneration;
-  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+  assert.equal(dashboard.state.comparisonTimer.delay, 10);
 
   await dashboard.selectAsset(secondMarket, second);
   assert.equal(requestCount, 2);
@@ -620,7 +620,7 @@ test("visibility resume reconciles catalog before one immediate comparison", asy
   assert.equal(requested.filter((url) => url.includes("/comparison")).length, 1);
   assert.match(document.getElementById("raw").textContent, /LIVE-MARKER/);
   assert.equal(clock.timers.size, 1);
-  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+  assert.equal(dashboard.state.comparisonTimer.delay, 10);
 
   document.hidden = true;
   await dashboard.handleVisibilityChange();
