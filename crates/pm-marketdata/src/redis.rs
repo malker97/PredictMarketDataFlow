@@ -6,7 +6,7 @@
 
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt;
-use std::future::Future;
+use std::future::{pending, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -405,6 +405,8 @@ pub struct RedisPublisherConfig {
     pub health_ttl: Duration,
     /// Interval at which cached health states are refreshed.
     pub heartbeat_interval: Duration,
+    /// Interval between all-asset freshness republishes; zero disables them.
+    pub republish_interval: Duration,
     /// Maximum duration of one injected Redis operation.
     pub operation_timeout: Duration,
     /// Delay after the first failed operation.
@@ -422,6 +424,7 @@ impl Default for RedisPublisherConfig {
             snapshot_ttl: Duration::from_secs(60 * 60),
             health_ttl: Duration::from_secs(90),
             heartbeat_interval: Duration::from_secs(30),
+            republish_interval: Duration::from_secs(60),
             operation_timeout: Duration::from_secs(2),
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(30),
@@ -441,8 +444,10 @@ pub enum RedisPublisherConfigError {
     /// Redis `EX` uses whole seconds, so sub-second TTLs are invalid.
     #[error("Redis publisher snapshot and health TTLs must be at least one second")]
     TtlBelowOneSecond,
-    /// A zero duration would make the publisher spin or never bound an operation.
-    #[error("Redis publisher heartbeat, timeout, and initial backoff must be greater than zero")]
+    /// A zero duration would make the health heartbeat spin or never bound an operation.
+    #[error(
+        "Redis publisher health heartbeat, timeout, and initial backoff must be greater than zero"
+    )]
     ZeroDuration,
     /// The retry cap cannot be below the first delay.
     #[error("Redis publisher max_backoff must be at least initial_backoff")]
@@ -516,6 +521,10 @@ pub struct RedisPublisherMetrics {
     pub full_resyncs_completed: u64,
     /// Redis recoveries completed only after an all-assets republish.
     pub recoveries_completed: u64,
+    /// Successful periodic all-assets freshness republish rounds.
+    pub heartbeat_republish_rounds: u64,
+    /// Successful asset writes completed during periodic freshness republish attempts.
+    pub heartbeat_republish_writes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -531,6 +540,8 @@ pub(crate) struct PublisherCounters {
     publish_failures: AtomicU64,
     full_resyncs_completed: AtomicU64,
     recoveries_completed: AtomicU64,
+    heartbeat_republish_rounds: AtomicU64,
+    heartbeat_republish_writes: AtomicU64,
 }
 
 impl PublisherCounters {
@@ -547,6 +558,8 @@ impl PublisherCounters {
             publish_failures: self.publish_failures.load(Ordering::Relaxed),
             full_resyncs_completed: self.full_resyncs_completed.load(Ordering::Relaxed),
             recoveries_completed: self.recoveries_completed.load(Ordering::Relaxed),
+            heartbeat_republish_rounds: self.heartbeat_republish_rounds.load(Ordering::Relaxed),
+            heartbeat_republish_writes: self.heartbeat_republish_writes.load(Ordering::Relaxed),
         }
     }
 }
@@ -747,6 +760,7 @@ impl RedisPublisher {
             overflow,
             force_full_resync,
             next_revision,
+            last_published_at_ms: AtomicU64::new(0),
             counters,
         };
         let task = tokio::spawn(worker.run());
@@ -762,6 +776,7 @@ struct PublisherWorker<C> {
     overflow: Arc<Mutex<OverflowIntents>>,
     force_full_resync: Arc<AtomicBool>,
     next_revision: Arc<AtomicU64>,
+    last_published_at_ms: AtomicU64,
     counters: Arc<PublisherCounters>,
 }
 
@@ -770,6 +785,7 @@ struct WorkerState {
     health: BTreeMap<HealthComponent, HealthIntent>,
     health_due: bool,
     needs_full_resync: bool,
+    heartbeat_republish_due: bool,
     channel_open: bool,
     redis_unavailable: bool,
     consecutive_failures: u32,
@@ -796,6 +812,7 @@ impl WorkerState {
             health,
             health_due: true,
             needs_full_resync: true,
+            heartbeat_republish_due: false,
             channel_open: true,
             redis_unavailable: false,
             consecutive_failures: 0,
@@ -810,9 +827,13 @@ where
 {
     async fn run(mut self) -> RedisPublisherReport {
         let mut state = WorkerState::new();
-        let mut heartbeat = interval(self.config.heartbeat_interval);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        heartbeat.tick().await;
+        let mut health_heartbeat = interval(self.config.heartbeat_interval);
+        health_heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        health_heartbeat.tick().await;
+        let mut republish_heartbeat = republish_interval(self.config.republish_interval);
+        if let Some(heartbeat) = republish_heartbeat.as_mut() {
+            heartbeat.tick().await;
+        }
 
         loop {
             self.drain_overflow(&mut state);
@@ -828,22 +849,35 @@ where
 
             if state.retry_at.is_none() {
                 if state.needs_full_resync {
-                    match self.full_resync(&state.health).await {
-                        Ok(()) => {
+                    match self
+                        .full_resync(&state.health, state.heartbeat_republish_due)
+                        .await
+                    {
+                        Ok(coverage) => {
                             state.needs_full_resync = false;
-                            state.pending_assets.clear();
                             state.health_due = false;
                             state.retry_at = None;
                             state.consecutive_failures = 0;
                             self.counters
                                 .full_resyncs_completed
                                 .fetch_add(1, Ordering::Relaxed);
+                            if state.heartbeat_republish_due {
+                                state.heartbeat_republish_due = false;
+                                self.counters
+                                    .heartbeat_republish_rounds
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             if state.redis_unavailable {
                                 state.redis_unavailable = false;
                                 self.counters
                                     .recoveries_completed
                                     .fetch_add(1, Ordering::Relaxed);
                             }
+                            self.drain_ready_intents(&mut state);
+                            discard_covered_asset_intents(
+                                &mut state.pending_assets,
+                                &coverage.asset_revisions,
+                            );
                         }
                         Err(error) => self.record_failure(&mut state, error),
                     }
@@ -885,8 +919,12 @@ where
                     intent = self.receiver.recv(), if state.channel_open => {
                         self.receive_intent(intent, &mut state).await;
                     }
-                    _ = heartbeat.tick() => {
+                    _ = health_heartbeat.tick() => {
                         state.health_due = true;
+                    }
+                    _ = republish_tick(&mut republish_heartbeat) => {
+                        state.needs_full_resync = true;
+                        state.heartbeat_republish_due = true;
                     }
                     _ = sleep_until(deadline) => {
                         state.retry_at = None;
@@ -897,8 +935,12 @@ where
                     intent = self.receiver.recv(), if state.channel_open => {
                         self.receive_intent(intent, &mut state).await;
                     }
-                    _ = heartbeat.tick() => {
+                    _ = health_heartbeat.tick() => {
                         state.health_due = true;
+                    }
+                    _ = republish_tick(&mut republish_heartbeat) => {
+                        state.needs_full_resync = true;
+                        state.heartbeat_republish_due = true;
                     }
                 }
             }
@@ -953,23 +995,51 @@ where
         }
     }
 
+    fn drain_ready_intents(&mut self, state: &mut WorkerState) {
+        self.drain_overflow(state);
+        while let Ok(intent) = self.receiver.try_recv() {
+            self.merge_intent(intent, state);
+        }
+        if self.force_full_resync.swap(false, Ordering::AcqRel) {
+            state.needs_full_resync = true;
+        }
+    }
+
     async fn full_resync(
         &self,
         health: &BTreeMap<HealthComponent, HealthIntent>,
-    ) -> Result<(), RedisViewError> {
-        let books = {
+        heartbeat_republish: bool,
+    ) -> Result<FullRepublishCoverage, RedisViewError> {
+        let asset_ids = {
             let books = self.books.read();
-            books
-                .iter()
-                .map(|(_, book)| book.clone())
-                .collect::<Vec<_>>()
+            books.asset_ids()
         };
-        for book in books {
+        let mut asset_revisions = BTreeMap::new();
+        for asset_id in asset_ids {
             let revision = self.next_revision();
-            let write = materialize_asset(&book, revision, self.config.snapshot_ttl)?;
+            let book = {
+                let books = self.books.read();
+                books.get(&asset_id).cloned()
+            };
+            let Some(book) = book else {
+                continue;
+            };
+            let write = materialize_asset(
+                &book,
+                revision,
+                self.next_published_at_ms(),
+                self.config.snapshot_ttl,
+            )?;
             self.write_asset(&write).await?;
+            if heartbeat_republish {
+                self.counters
+                    .heartbeat_republish_writes
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            asset_revisions.insert(asset_id, revision);
         }
-        self.publish_health(health).await
+        self.publish_health(health).await?;
+        Ok(FullRepublishCoverage { asset_revisions })
     }
 
     async fn publish_pending(
@@ -985,7 +1055,12 @@ where
                 continue;
             };
             let _change = intent.change;
-            let write = materialize_asset(&book, intent.revision, self.config.snapshot_ttl)?;
+            let write = materialize_asset(
+                &book,
+                intent.revision,
+                self.next_published_at_ms(),
+                self.config.snapshot_ttl,
+            )?;
             self.write_asset(&write).await?;
         }
         Ok(())
@@ -1133,6 +1208,27 @@ where
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1)
     }
+
+    fn next_published_at_ms(&self) -> u64 {
+        let wall_clock_ms = unix_timestamp_ms();
+        let mut previous = self.last_published_at_ms.load(Ordering::Relaxed);
+        loop {
+            let next = wall_clock_ms.max(previous.saturating_add(1));
+            match self.last_published_at_ms.compare_exchange_weak(
+                previous,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(current) => previous = current,
+            }
+        }
+    }
+}
+
+struct FullRepublishCoverage {
+    asset_revisions: BTreeMap<String, u64>,
 }
 
 fn merge_asset_intent(
@@ -1173,12 +1269,40 @@ fn merge_health_intent(
     }
 }
 
+fn discard_covered_asset_intents(
+    pending: &mut BTreeMap<String, AssetIntent>,
+    published_revisions: &BTreeMap<String, u64>,
+) {
+    pending.retain(|asset_id, intent| {
+        published_revisions
+            .get(asset_id)
+            .is_none_or(|published_revision| intent.revision > *published_revision)
+    });
+}
+
+fn republish_interval(duration: Duration) -> Option<tokio::time::Interval> {
+    (!duration.is_zero()).then(|| {
+        let mut heartbeat = interval(duration);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        heartbeat
+    })
+}
+
+async fn republish_tick(heartbeat: &mut Option<tokio::time::Interval>) {
+    match heartbeat {
+        Some(heartbeat) => {
+            heartbeat.tick().await;
+        }
+        None => pending::<()>().await,
+    }
+}
+
 fn materialize_asset(
     book: &OrderBook,
     view_version: u64,
+    published_at_ms: u64,
     snapshot_ttl: Duration,
 ) -> Result<RedisAssetWrite, RedisViewError> {
-    let published_at_ms = unix_timestamp_ms();
     let (sync_state, sync_reason, dirty_for_ms, last_verified_hash) = materialized_sync_state(book);
     let top = RedisTopDocument {
         schema_version: REDIS_VIEW_SCHEMA_VERSION,

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -122,6 +123,7 @@ fn test_config() -> RedisPublisherConfig {
         snapshot_ttl: Duration::from_secs(3_600),
         health_ttl: Duration::from_secs(3),
         heartbeat_interval: Duration::from_secs(10),
+        republish_interval: Duration::ZERO,
         operation_timeout: Duration::from_millis(250),
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(80),
@@ -255,6 +257,59 @@ impl RedisViewClient for FakeRedisClient {
     fn invalidate(&self) {
         let mut state = self.lock();
         state.invalidations = state.invalidations.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BlockingRedisClient {
+    inner: FakeRedisClient,
+    block_next_asset_write: Arc<AtomicBool>,
+    asset_write_blocked: Arc<Notify>,
+    release_asset_write: Arc<Notify>,
+}
+
+impl BlockingRedisClient {
+    fn new() -> Self {
+        Self {
+            inner: FakeRedisClient::new(true),
+            block_next_asset_write: Arc::new(AtomicBool::new(false)),
+            asset_write_blocked: Arc::new(Notify::new()),
+            release_asset_write: Arc::new(Notify::new()),
+        }
+    }
+
+    fn block_next_asset_write(&self) {
+        self.block_next_asset_write.store(true, Ordering::Release);
+    }
+
+    async fn wait_until_asset_write_is_blocked(&self) {
+        timeout(Duration::from_secs(2), self.asset_write_blocked.notified())
+            .await
+            .expect("publisher did not enter the blocked asset write");
+    }
+
+    fn release_asset_write(&self) {
+        self.release_asset_write.notify_one();
+    }
+}
+
+impl RedisViewClient for BlockingRedisClient {
+    fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            if self.block_next_asset_write.swap(false, Ordering::AcqRel) {
+                self.asset_write_blocked.notify_one();
+                self.release_asset_write.notified().await;
+            }
+            self.inner.write_asset(write).await
+        })
+    }
+
+    fn write_health<'a>(&'a self, writes: &'a [RedisHealthWrite]) -> RedisViewFuture<'a> {
+        self.inner.write_health(writes)
+    }
+
+    fn invalidate(&self) {
+        self.inner.invalidate();
     }
 }
 
@@ -525,6 +580,169 @@ async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
     assert_eq!(fake.successful_asset_keys(), expected);
     assert!(handle.metrics().full_resyncs_completed >= 1);
     assert_eq!(handle.metrics().recoveries_completed, 1);
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn quiet_book_published_at_advances_after_heartbeat_republish() {
+    let books = shared_books();
+    install_both_books(&books);
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::from_millis(1);
+    config.republish_interval = Duration::from_millis(100);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+    let top_key = asset_top_key(YES_ASSET);
+    let baseline_writes = fake.asset_writes_for(&top_key);
+    let baseline_count = baseline_writes.len();
+    let baseline_published_at = parse_top(
+        baseline_writes
+            .last()
+            .expect("startup full republish must write the quiet book"),
+    )["published_at_ms"]
+        .as_u64()
+        .expect("published_at_ms must be an integer");
+
+    wait_for_metric(&handle, |metrics| metrics.heartbeat_republish_rounds >= 1).await;
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline_count
+    })
+    .await;
+
+    let latest = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("heartbeat must republish the quiet book");
+    let latest_top = parse_top(&latest);
+    assert_eq!(latest_top["timestamp"], "100");
+    assert!(
+        latest_top["published_at_ms"]
+            .as_u64()
+            .expect("published_at_ms must be an integer")
+            > baseline_published_at
+    );
+    assert!(handle.metrics().heartbeat_republish_writes >= 2);
+
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn concurrent_heartbeat_and_incremental_publish_never_regress_published_at() {
+    let books = shared_books();
+    install_both_books(&books);
+    let client = BlockingRedisClient::new();
+    let mut config = test_config();
+    config.coalesce_window = Duration::from_millis(1);
+    config.republish_interval = Duration::from_millis(300);
+    let (handle, task) = RedisPublisher::spawn(client.clone(), books.clone(), config).unwrap();
+
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+    let yes_key = asset_top_key(YES_ASSET);
+    let no_key = asset_top_key(NO_ASSET);
+    let yes_baseline = client.inner.asset_writes_for(&yes_key).len();
+    let no_baseline = client.inner.asset_writes_for(&no_key).len();
+
+    client.block_next_asset_write();
+    client.wait_until_asset_write_is_blocked().await;
+
+    let update_books = books.clone();
+    let update_handle = handle.clone();
+    tokio::spawn(async move {
+        assert!(matches!(
+            install_verified_snapshot(&update_books, YES_ASSET, "200", "0.45"),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(matches!(
+            install_verified_snapshot(&update_books, NO_ASSET, "200", "0.35"),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert_ne!(
+            update_handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged),
+            RedisEnqueueResult::Closed
+        );
+        assert_ne!(
+            update_handle.notify_asset(NO_ASSET, RedisPublishChange::BookChanged),
+            RedisEnqueueResult::Closed
+        );
+    })
+    .await
+    .expect("concurrent book update task must finish");
+    client.release_asset_write();
+
+    wait_for_metric(&handle, |metrics| metrics.heartbeat_republish_rounds >= 1).await;
+    client
+        .inner
+        .wait_until(|state| {
+            [YES_ASSET, NO_ASSET].into_iter().all(|asset_id| {
+                let key = asset_top_key(asset_id);
+                state
+                    .asset_writes
+                    .iter()
+                    .any(|write| write.top_key == key && parse_top(write)["timestamp"] == "200")
+            })
+        })
+        .await;
+
+    let yes_writes = client.inner.asset_writes_for(&yes_key);
+    let no_writes = client.inner.asset_writes_for(&no_key);
+    assert_eq!(yes_writes.len(), yes_baseline + 1);
+    assert_eq!(no_writes.len(), no_baseline + 2);
+    for writes in [&yes_writes, &no_writes] {
+        let published_at = writes
+            .iter()
+            .map(|write| {
+                parse_top(write)["published_at_ms"]
+                    .as_u64()
+                    .expect("published_at_ms must be an integer")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            published_at.windows(2).all(|window| window[0] < window[1]),
+            "published_at_ms regressed: {published_at:?}"
+        );
+    }
+    assert_eq!(parse_top(yes_writes.last().unwrap())["timestamp"], "200");
+    assert_eq!(parse_top(no_writes.last().unwrap())["timestamp"], "200");
+
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn disabling_republish_preserves_event_driven_asset_behavior() {
+    let books = shared_books();
+    install_both_books(&books);
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::from_millis(1);
+    config.heartbeat_interval = Duration::from_millis(30);
+    config.republish_interval = Duration::ZERO;
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+    let yes_writes = fake.asset_writes_for(&asset_top_key(YES_ASSET)).len();
+    let no_writes = fake.asset_writes_for(&asset_top_key(NO_ASSET)).len();
+    fake.wait_until(|state| state.health_batches.len() >= 2)
+        .await;
+
+    assert_eq!(
+        fake.asset_writes_for(&asset_top_key(YES_ASSET)).len(),
+        yes_writes
+    );
+    assert_eq!(
+        fake.asset_writes_for(&asset_top_key(NO_ASSET)).len(),
+        no_writes
+    );
+    assert_eq!(handle.metrics().heartbeat_republish_rounds, 0);
+    assert_eq!(handle.metrics().heartbeat_republish_writes, 0);
+
     shutdown(handle, task).await;
 }
 

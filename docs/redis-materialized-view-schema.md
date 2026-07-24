@@ -14,16 +14,26 @@ Redis 是 `pm-marketdata` 内存权威 order book 的异步物化视图，不参
 1. `sync_state == "Synced"`；
 2. `last_verified_hash` 非空；
 3. top 与 snapshot 的 `view_version`、`last_verified_hash` 相同；
-4. `timestamp` / `published_at_ms` 满足消费者自己的 freshness 上限。
+4. `timestamp` 满足业务所需的交易所数据时效要求，`published_at_ms` 满足下述发布链路
+   freshness 上限；两者必须分开判断。
 
 任一条件失败都应 fail closed。尤其是 `Dirty` / `Resyncing` 时，即使旧 snapshot key
 仍存在，也不得继续把它解释成当前已验证 book。
+
+默认启用的发布器心跳每 60 秒（`redis_republish_secs` /
+`PM_MD_REDIS_REPUBLISH_SECS`）按 asset 顺序全量重发 top，并为当时仍为 `Synced` 的 book
+同时重发 snapshot。因此 Redis 可用且 publisher 正常运行时，即使市场完全安静，当前
+asset 的 `published_at_ms` 也会持续单调推进；交易所 `timestamp` 在无行情时可以保持
+不变。消费端对发布链路的合理 freshness 上限应至少取
+`redis_republish_secs × 2 + 调度/Redis 延迟余量`，不能要求交易所 `timestamp` 随心跳
+推进。配置为 `0` 会禁用该保证并恢复仅由发布意图、启动及故障恢复触发重发的旧行为；
+此时消费者必须另行约定更宽的 freshness 策略。
 
 ## Key 总览
 
 | Key | Redis 类型 | TTL | 更新时机 |
 |---|---|---:|---|
-| `pm:v2:{asset:<asset_id>}:top` | STRING（紧凑 JSON） | 无 | 每次合并后的 asset 发布意图，以及启动/Redis 恢复后的全量重发 |
+| `pm:v2:{asset:<asset_id>}:top` | STRING（紧凑 JSON） | 无 | 每次合并后的 asset 发布意图，以及启动、Redis 恢复和默认每 60 秒 publisher 心跳的全量重发 |
 | `pm:v2:{asset:<asset_id>}:snapshot` | STRING（紧凑 JSON） | 默认 3600 秒 | 仅当内存 book 为 `Synced`；与 top 在同一 `MULTI/EXEC` pipeline 写入 |
 | `pm:v1:runtime:<source>:market_ws` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 | `pm:v1:runtime:<source>:discovery` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
@@ -118,6 +128,11 @@ dashboard 需要的字段，例如 `subscribed_asset_count` 或 discovery error�
   publisher 继续接收并合并意图，内存 book 不受影响。
 - Redis 恢复后，不把单个成功写当成 recovered。publisher 必须先重新读取并发布全部
   当前 asset，再成功写一轮三个健康 key，才增加 recovery counter 并回到增量模式。
+- 周期重发复用上述全量恢复机制，但仍由同一个 publisher task 串行执行，不进入 book
+  应用热路径。轮内已被新鲜全量写覆盖的旧 intent 会被吸收；更晚的 intent 保留并在轮后
+  写入，`published_at_ms` 不会倒退。`heartbeat_republish_rounds` 统计成功完成的周期轮，
+  `heartbeat_republish_writes` 统计周期重发尝试中的成功 asset 写（包括整轮完成前已成功的
+  部分）。
 - 全量重发中途失败可能留下部分较新 key；每个 top 自带状态、timestamp、hash 和
   revision，消费者仍应逐 asset fail closed。下一轮重试会再次全量覆盖。
 - `view_version` 在 publisher 重启后可从小值重新开始。跨重启 freshness 应使用

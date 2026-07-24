@@ -22,7 +22,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 49] = [
+const FIELD_ENV: [(&str, &str); 50] = [
     ("source", "PM_MD_SOURCE"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
     ("gamma_page_limit", "PM_MD_GAMMA_PAGE_LIMIT"),
@@ -73,6 +73,7 @@ const FIELD_ENV: [(&str, &str); 49] = [
     ("redis_snapshot_ttl_secs", "PM_MD_REDIS_SNAPSHOT_TTL_SECS"),
     ("redis_health_ttl_secs", "PM_MD_REDIS_HEALTH_TTL_SECS"),
     ("redis_heartbeat_secs", "PM_MD_REDIS_HEARTBEAT_SECS"),
+    ("redis_republish_secs", "PM_MD_REDIS_REPUBLISH_SECS"),
     ("redis_timeout_ms", "PM_MD_REDIS_TIMEOUT_MS"),
     ("redis_initial_backoff_ms", "PM_MD_REDIS_INITIAL_BACKOFF_MS"),
     ("redis_max_backoff_ms", "PM_MD_REDIS_MAX_BACKOFF_MS"),
@@ -192,6 +193,8 @@ pub struct DaemonConfig {
     pub redis_health_ttl: Duration,
     /// Runtime health heartbeat interval.
     pub redis_heartbeat_interval: Duration,
+    /// All-asset freshness republish interval; zero disables periodic republishing.
+    pub redis_republish_interval: Duration,
     /// Redis operation timeout.
     pub redis_operation_timeout: Duration,
     /// Redis retry initial delay.
@@ -267,6 +270,7 @@ impl Default for DaemonConfig {
             redis_snapshot_ttl: redis.snapshot_ttl,
             redis_health_ttl: redis.health_ttl,
             redis_heartbeat_interval: redis.heartbeat_interval,
+            redis_republish_interval: redis.republish_interval,
             redis_operation_timeout: redis.operation_timeout,
             redis_initial_backoff: redis.initial_backoff,
             redis_max_backoff: redis.max_backoff,
@@ -402,6 +406,7 @@ impl DaemonConfig {
             snapshot_ttl: self.redis_snapshot_ttl,
             health_ttl: self.redis_health_ttl,
             heartbeat_interval: self.redis_heartbeat_interval,
+            republish_interval: self.redis_republish_interval,
             operation_timeout: self.redis_operation_timeout,
             initial_backoff: self.redis_initial_backoff,
             max_backoff: self.redis_max_backoff,
@@ -511,6 +516,10 @@ impl DaemonConfig {
         insert!(
             "redis_heartbeat_secs",
             self.redis_heartbeat_interval.as_secs()
+        );
+        insert!(
+            "redis_republish_secs",
+            self.redis_republish_interval.as_secs()
         );
         insert!(
             "redis_timeout_ms",
@@ -637,6 +646,9 @@ impl DaemonConfig {
             }
             "redis_heartbeat_secs" => {
                 self.redis_heartbeat_interval = parse_seconds(field, value)?;
+            }
+            "redis_republish_secs" => {
+                self.redis_republish_interval = parse_seconds(field, value)?;
             }
             "redis_timeout_ms" => {
                 self.redis_operation_timeout = parse_millis(field, value)?;
@@ -1161,5 +1173,27 @@ mod tests {
         let rendered = config.redacted_json().to_string();
         assert!(!rendered.contains("secret"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn redis_republish_interval_defaults_configures_and_disables() {
+        let defaults = DaemonConfig::from_layers(None, &[]).expect("valid defaults");
+        assert_eq!(defaults.redis_republish_interval, Duration::from_secs(60));
+        assert_eq!(
+            defaults.redis_publisher_config().republish_interval,
+            Duration::from_secs(60)
+        );
+
+        let configured = DaemonConfig::from_layers(
+            Some("redis_republish_secs = 15"),
+            &[("redis_republish_secs", "0")],
+        )
+        .expect("zero must disable periodic republishing");
+        assert_eq!(configured.redis_republish_interval, Duration::ZERO);
+        assert_eq!(
+            configured.redis_publisher_config().republish_interval,
+            Duration::ZERO
+        );
+        assert_eq!(configured.redacted_json()["redis_republish_secs"], 0);
     }
 }
