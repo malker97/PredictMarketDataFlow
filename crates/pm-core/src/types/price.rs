@@ -115,6 +115,18 @@ impl Price {
     pub const fn decimal_places(self) -> u8 {
         self.0.decimal_places
     }
+
+    /// Compares the exact hash-bearing wire spelling rather than only the numeric price.
+    ///
+    /// [`Price`] equality intentionally ignores retained decimal and integer spelling, but
+    /// order-book summary hashes do not: `0.01`, `0.010`, and `.01` are numerically equal and
+    /// hash differently.
+    #[must_use]
+    pub const fn wire_eq(self, other: Self) -> bool {
+        self.0.scaled == other.0.scaled
+            && self.0.decimal_places == other.0.decimal_places
+            && self.0.integer_digits == other.0.integer_digits
+    }
 }
 
 impl Default for Price {
@@ -214,11 +226,7 @@ impl LastTradePrice {
     pub const fn wire_eq(self, other: Self) -> bool {
         match (self, other) {
             (Self::Empty, Self::Empty) => true,
-            (Self::Price(left), Self::Price(right)) => {
-                left.0.scaled == right.0.scaled
-                    && left.0.decimal_places == right.0.decimal_places
-                    && left.0.integer_digits == right.0.integer_digits
-            }
+            (Self::Price(left), Self::Price(right)) => left.wire_eq(right),
             (Self::Empty, Self::Price(_)) | (Self::Price(_), Self::Empty) => false,
         }
     }

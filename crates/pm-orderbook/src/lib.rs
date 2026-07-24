@@ -315,6 +315,17 @@ pub enum DirtyReason {
         /// Verified full-summary hash carried by the snapshot.
         snapshot_hash: String,
     },
+    /// A verified recovery snapshot did not cover the latest observed tick-size metadata fence.
+    UncoveredResyncTickSize {
+        /// Timestamp of the latest ordered tick-size announcement.
+        fence_timestamp: String,
+        /// Latest tick size announced on the WebSocket connection.
+        expected: Price,
+        /// Timestamp carried by the verified recovery snapshot.
+        snapshot_timestamp: String,
+        /// Tick size carried by the verified recovery snapshot.
+        snapshot: Price,
+    },
 }
 
 /// Synchronization state attached to every order-book read.
@@ -575,6 +586,13 @@ enum BufferedResyncEvent {
     LastTradePrice(LastTradePriceEvent),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResyncTickSizeFence {
+    timestamp: String,
+    expected: Price,
+    order_ambiguous: bool,
+}
+
 /// Aggregated bid and ask state for one outcome asset.
 ///
 /// Ordinary read methods remain available while Pending, Dirty, or Resyncing for observability.
@@ -596,6 +614,7 @@ pub struct OrderBook {
     resync_observed_watermark: Option<String>,
     resync_observed_hash: Option<String>,
     resync_floor_requires_proof: bool,
+    resync_tick_size_fence: Option<ResyncTickSizeFence>,
     last_event_hash: Option<String>,
     bids: BTreeMap<Price, Size>,
     asks: BTreeMap<Price, Size>,
@@ -622,6 +641,7 @@ impl Default for OrderBook {
             resync_observed_watermark: None,
             resync_observed_hash: None,
             resync_floor_requires_proof: false,
+            resync_tick_size_fence: None,
             last_event_hash: None,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -895,27 +915,32 @@ impl OrderBook {
 
     /// Applies a matching tick-size event.
     ///
-    /// Tick-size events carry no full-book hash. A matching event is therefore installed only on
-    /// a Synced book and immediately marks it Dirty(MissingHash), forcing a verified rebase before
-    /// trading resumes.
+    /// Tick-size events carry no full-book hash. The latest matching announcement is retained as
+    /// a metadata fence in every recovery state. A live update is installed without changing the
+    /// depth timestamp and immediately marks the book Dirty(MissingHash); recovery succeeds only
+    /// after a hash-verified snapshot proves it covers the announcement timestamp and value.
     pub fn apply_tick_size_change(&mut self, event: &TickSizeChangeEvent) -> bool {
         if event.asset_id != self.asset_id || event.market != self.market {
             return false;
         }
-        if matches!(
-            self.sync_state,
-            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
-        ) {
-            self.counters.rejected_events += 1;
-            return false;
-        }
-        if self.snapshot_is_older(&event.timestamp, self.timestamp.as_deref()) {
+        let state = self.sync_state.kind();
+        if matches!(state, SyncStateKind::Synced | SyncStateKind::Pending)
+            && self.snapshot_is_older(&event.timestamp, self.timestamp.as_deref())
+        {
             let reason = DirtyReason::StaleEvent {
                 current_timestamp: self.timestamp.clone().unwrap_or_default(),
                 event_timestamp: event.timestamp.clone(),
             };
             self.counters.rejected_events += 1;
             self.mark_dirty(reason);
+            return false;
+        }
+        if !self.observe_resync_tick_size(event) {
+            self.counters.rejected_events += 1;
+            return false;
+        }
+        if matches!(state, SyncStateKind::Dirty | SyncStateKind::Resyncing) {
+            self.counters.rejected_events += 1;
             return false;
         }
 
@@ -928,7 +953,6 @@ impl OrderBook {
         }
 
         self.tick_size = Some(event.new_tick_size);
-        self.timestamp = Some(event.timestamp.clone());
         self.counters.unverified_events += 1;
         self.mark_dirty(DirtyReason::MissingHash);
         true
@@ -1198,7 +1222,7 @@ impl OrderBook {
         &self.market
     }
 
-    /// Returns the timestamp of the last installed snapshot or matching event.
+    /// Returns the timestamp of the last installed snapshot or matching depth event.
     #[must_use]
     pub fn timestamp(&self) -> Option<&str> {
         self.timestamp.as_deref()
@@ -1349,6 +1373,25 @@ impl OrderBook {
             return snapshot_outcome;
         }
 
+        if let Some(fence) = &self.resync_tick_size_fence {
+            let snapshot = self
+                .tick_size
+                .expect("a verified snapshot always supplies usable tick-size metadata");
+            if !tick_size_fence_is_covered(fence, &snapshot_timestamp, snapshot) {
+                self.counters.unverified_events += 1;
+                self.mark_dirty(DirtyReason::UncoveredResyncTickSize {
+                    fence_timestamp: fence.timestamp.clone(),
+                    expected: fence.expected,
+                    snapshot_timestamp,
+                    snapshot,
+                });
+                return ApplyOutcome::Applied {
+                    levels: snapshot_levels,
+                    verified: false,
+                };
+            }
+        }
+
         let snapshot_hash = non_empty_hash(snapshot.hash())
             .expect("a verified resync snapshot always has a non-empty hash");
         let observed_relation = self
@@ -1476,6 +1519,7 @@ impl OrderBook {
         self.resync_observed_watermark = None;
         self.resync_observed_hash = None;
         self.resync_floor_requires_proof = false;
+        self.resync_tick_size_fence = None;
         ApplyOutcome::Applied {
             levels: snapshot_levels,
             verified: self.sync_state.is_synced(),
@@ -1751,6 +1795,36 @@ impl OrderBook {
         true
     }
 
+    fn observe_resync_tick_size(&mut self, event: &TickSizeChangeEvent) -> bool {
+        let Some(current) = self.resync_tick_size_fence.as_mut() else {
+            self.resync_tick_size_fence = Some(ResyncTickSizeFence {
+                timestamp: event.timestamp.clone(),
+                expected: event.new_tick_size,
+                order_ambiguous: false,
+            });
+            return true;
+        };
+        let ordering = if event.timestamp == current.timestamp {
+            Some(Ordering::Equal)
+        } else {
+            compare_timestamps(&event.timestamp, &current.timestamp)
+        };
+        match ordering {
+            Some(Ordering::Less) => false,
+            Some(Ordering::Equal | Ordering::Greater) => {
+                current.timestamp.clone_from(&event.timestamp);
+                current.expected = event.new_tick_size;
+                true
+            }
+            None => {
+                current.timestamp.clone_from(&event.timestamp);
+                current.expected = event.new_tick_size;
+                current.order_ambiguous = true;
+                true
+            }
+        }
+    }
+
     fn observe_resync_depth_event(&mut self, event: &PriceChangeEvent) {
         let expected_hash = price_change_hash_for_asset(event, &self.asset_id);
         self.observe_resync_depth_fence(&event.timestamp, expected_hash);
@@ -1884,6 +1958,26 @@ fn compare_timestamps(left: &str, right: &str) -> Option<Ordering> {
             Some(left.cmp(right))
         }
         _ => None,
+    }
+}
+
+fn tick_size_fence_is_covered(
+    fence: &ResyncTickSizeFence,
+    snapshot_timestamp: &str,
+    snapshot_tick_size: Price,
+) -> bool {
+    if fence.order_ambiguous {
+        return false;
+    }
+    let ordering = if snapshot_timestamp == fence.timestamp {
+        Some(Ordering::Equal)
+    } else {
+        compare_timestamps(snapshot_timestamp, &fence.timestamp)
+    };
+    match ordering {
+        Some(Ordering::Greater) => true,
+        Some(Ordering::Equal) => snapshot_tick_size.wire_eq(fence.expected),
+        Some(Ordering::Less) | None => false,
     }
 }
 
@@ -2421,6 +2515,342 @@ mod tests {
             }
         ));
         assert_eq!(tick_book.counters().pending_batch_flushes, 1);
+    }
+
+    #[test]
+    fn tick_size_recovery_requires_verified_metadata_without_advancing_depth_time() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        let tick = TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "150".to_owned(),
+        };
+
+        assert!(book.apply_tick_size_change(&tick));
+        assert_eq!(book.timestamp(), Some("100"));
+        assert_eq!(book.tick_size(), Some(price("0.001")));
+        assert_eq!(
+            book.resync_tick_size_fence,
+            Some(ResyncTickSizeFence {
+                timestamp: "150".to_owned(),
+                expected: price("0.001"),
+                order_ambiguous: false,
+            })
+        );
+        assert!(book.verified_view().is_err());
+
+        let mut older_same_value = initial.clone();
+        older_same_value.tick_size = price("0.001");
+        older_same_value.hash = generate_orderbook_summary_hash(&older_same_value).unwrap();
+        book.begin_resync("100").unwrap();
+        assert!(matches!(
+            book.complete_resync(&older_same_value),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::UncoveredResyncTickSize {
+                    fence_timestamp,
+                    expected,
+                    snapshot_timestamp,
+                    snapshot,
+                },
+                ..
+            } if fence_timestamp == "150"
+                && *expected == price("0.001")
+                && snapshot_timestamp == "100"
+                && *snapshot == price("0.001")
+        ));
+        assert_eq!(book.timestamp(), Some("100"));
+
+        let mut stale_metadata = initial.clone();
+        stale_metadata.timestamp = "150".to_owned();
+        stale_metadata.hash = generate_orderbook_summary_hash(&stale_metadata).unwrap();
+        book.begin_resync("100").unwrap();
+        assert_eq!(
+            book.complete_resync(&stale_metadata),
+            Ok(ApplyOutcome::Applied {
+                levels: 2,
+                verified: false
+            })
+        );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::UncoveredResyncTickSize {
+                    fence_timestamp,
+                    expected,
+                    snapshot_timestamp,
+                    snapshot,
+                },
+                ..
+            } if fence_timestamp == "150"
+                && *expected == price("0.001")
+                && snapshot_timestamp == "150"
+                && *snapshot == price("0.01")
+        ));
+        assert!(book.resync_tick_size_fence.is_some());
+        assert_eq!(book.timestamp(), Some("100"));
+
+        let mut different_wire = stale_metadata.clone();
+        different_wire.tick_size = price("0.0010");
+        different_wire.hash = generate_orderbook_summary_hash(&different_wire).unwrap();
+        book.begin_resync("150").unwrap();
+        assert_eq!(
+            book.complete_resync(&different_wire),
+            Ok(ApplyOutcome::Applied {
+                levels: 2,
+                verified: false
+            })
+        );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::UncoveredResyncTickSize {
+                    expected, snapshot, ..
+                },
+                ..
+            } if expected.wire_eq(price("0.001"))
+                && snapshot.wire_eq(price("0.0010"))
+                && !snapshot.wire_eq(*expected)
+        ));
+        assert!(book.resync_tick_size_fence.is_some());
+        assert_eq!(book.timestamp(), Some("100"));
+
+        let mut caught_up = stale_metadata;
+        caught_up.tick_size = price("0.001");
+        caught_up.hash = generate_orderbook_summary_hash(&caught_up).unwrap();
+        book.begin_resync("150").unwrap();
+        assert!(matches!(
+            book.complete_resync(&caught_up),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.timestamp(), Some("150"));
+        assert_eq!(book.tick_size(), Some(price("0.001")));
+        assert_eq!(book.resync_tick_size_fence, None);
+        assert_eq!(book.calculate_hash().unwrap(), caught_up.hash);
+    }
+
+    #[test]
+    fn stale_live_tick_is_rejected_before_it_can_replace_the_recovery_fence() {
+        let snapshot = signed_snapshot("200", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "150".to_owned(),
+        }));
+        assert_eq!(book.timestamp(), Some("200"));
+        assert_eq!(book.tick_size(), Some(price("0.01")));
+        assert_eq!(book.resync_tick_size_fence, None);
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::StaleEvent {
+                    current_timestamp,
+                    event_timestamp,
+                },
+                ..
+            } if current_timestamp == "200" && event_timestamp == "150"
+        ));
+    }
+
+    #[test]
+    fn strictly_newer_verified_snapshot_can_supersede_tick_fence_value() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        assert!(book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "200".to_owned(),
+        }));
+
+        let mut newer_authority = initial;
+        newer_authority.timestamp = "300".to_owned();
+        newer_authority.hash = generate_orderbook_summary_hash(&newer_authority).unwrap();
+        book.begin_resync("100").unwrap();
+        assert!(matches!(
+            book.complete_resync(&newer_authority),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.tick_size(), Some(price("0.01")));
+        assert_eq!(book.resync_tick_size_fence, None);
+    }
+
+    #[test]
+    fn websocket_snapshot_without_tick_metadata_cannot_bypass_recovery_fence() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut stale = initial.clone();
+        stale.timestamp = "150".to_owned();
+        stale.hash = generate_orderbook_summary_hash(&stale).unwrap();
+        let websocket = BookEvent {
+            asset_id: stale.asset_id.clone(),
+            market: stale.market.clone(),
+            bids: stale.bids.clone(),
+            asks: stale.asks.clone(),
+            timestamp: stale.timestamp.clone(),
+            hash: Some(stale.hash),
+            min_order_size: Some(stale.min_order_size),
+            tick_size: None,
+            neg_risk: Some(stale.neg_risk),
+            last_trade_price: stale.last_trade_price,
+        };
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "150".to_owned(),
+        }));
+
+        assert!(matches!(
+            book.complete_resync(&websocket),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::UncoveredResyncTickSize { .. },
+                ..
+            }
+        ));
+        assert!(book.resync_tick_size_fence.is_some());
+        assert!(book.verified_view().is_err());
+    }
+
+    #[test]
+    fn tick_fence_uses_timestamp_order_and_fails_closed_when_incomparable() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        assert!(book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "300".to_owned(),
+        }));
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.001"),
+            new_tick_size: price("0.0001"),
+            timestamp: "300".to_owned(),
+        }));
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.0001"),
+            new_tick_size: price("0.01"),
+            timestamp: "200".to_owned(),
+        }));
+        assert_eq!(
+            book.resync_tick_size_fence.as_ref().map(|fence| (
+                fence.timestamp.as_str(),
+                fence.expected,
+                fence.order_ambiguous,
+            )),
+            Some(("300", price("0.0001"), false))
+        );
+
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.0001"),
+            new_tick_size: price("0.00001"),
+            timestamp: "opaque-tick".to_owned(),
+        }));
+        assert!(book
+            .resync_tick_size_fence
+            .as_ref()
+            .is_some_and(|fence| fence.order_ambiguous));
+        let mut snapshot = initial;
+        snapshot.timestamp = "400".to_owned();
+        snapshot.tick_size = price("0.00001");
+        snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+        book.begin_resync("100").unwrap();
+        assert!(matches!(
+            book.complete_resync(&snapshot),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(book.verified_view().is_err());
+        assert!(book.resync_tick_size_fence.is_some());
+    }
+
+    #[test]
+    fn pending_tick_failure_retains_fence_until_snapshot_proves_final_batch() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut final_state = initial.clone();
+        final_state.timestamp = "120".to_owned();
+        final_state.tick_size = price("0.001");
+        final_state.bids = vec![level("0.5", "12"), level("0.4", "11"), level("0.3", "10")];
+        final_state.hash = generate_orderbook_summary_hash(&final_state).unwrap();
+        let first = change("120", "0.4", "11", Side::Buy, Some(&final_state.hash));
+        let second = change("120", "0.5", "12", Side::Buy, Some(&final_state.hash));
+        let mut book = OrderBook::from_book_snapshot(&initial);
+
+        assert!(matches!(
+            book.apply_price_change_checked(&first),
+            ApplyOutcome::Applied {
+                verified: false,
+                ..
+            }
+        ));
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "120".to_owned(),
+        }));
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Dirty);
+        assert_eq!(
+            book.resync_tick_size_fence
+                .as_ref()
+                .map(|fence| (fence.timestamp.as_str(), fence.expected,)),
+            Some(("120", price("0.001")))
+        );
+        assert!(matches!(
+            book.apply_price_change_checked(&second),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Dirty
+                }
+            }
+        ));
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+
+        book.begin_resync("120").unwrap();
+        assert!(matches!(
+            book.complete_resync(&final_state),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.calculate_hash().unwrap(), final_state.hash);
+        assert_eq!(book.resync_tick_size_fence, None);
     }
 
     #[test]
@@ -3010,6 +3440,15 @@ mod tests {
         let mut book = OrderBook::from_book_snapshot(&snapshot);
         book.mark_dirty(DirtyReason::Disconnected);
         book.begin_resync("100").unwrap();
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "5000".to_owned(),
+        }));
+        assert_eq!(book.timestamp(), Some("100"));
+        assert_eq!(book.resync_observed_watermark(), Some("100"));
 
         for offset in 0..RESYNC_DELTA_BUFFER_CAPACITY {
             let timestamp = (101 + offset).to_string();
@@ -3046,6 +3485,12 @@ mod tests {
         );
         assert_eq!(book.resync_buffered_delta_count(), 0);
         assert_eq!(
+            book.resync_tick_size_fence
+                .as_ref()
+                .map(|fence| (fence.timestamp.as_str(), fence.expected,)),
+            Some(("5000", price("0.001")))
+        );
+        assert_eq!(
             book.resync_observed_watermark(),
             Some(overflow_timestamp.as_str())
         );
@@ -3059,6 +3504,32 @@ mod tests {
                 ..
             } if observed_timestamp == &overflow_timestamp
         ));
+
+        let mut before_tick_fence = snapshot.clone();
+        before_tick_fence.timestamp = overflow_timestamp;
+        before_tick_fence.tick_size = price("0.001");
+        before_tick_fence.hash = generate_orderbook_summary_hash(&before_tick_fence).unwrap();
+        book.begin_resync(book.resync_observed_watermark().unwrap().to_owned())
+            .unwrap();
+        assert!(matches!(
+            book.complete_resync(&before_tick_fence),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(book.resync_tick_size_fence.is_some());
+
+        let mut caught_up = before_tick_fence;
+        caught_up.timestamp = "5000".to_owned();
+        caught_up.hash = generate_orderbook_summary_hash(&caught_up).unwrap();
+        book.begin_resync("5000").unwrap();
+        assert!(matches!(
+            book.complete_resync(&caught_up),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.resync_tick_size_fence, None);
     }
 
     #[test]
@@ -3134,11 +3605,19 @@ mod tests {
         let mut book = OrderBook::from_book_snapshot(&initial);
         book.mark_dirty(DirtyReason::Disconnected);
         book.begin_resync("100").unwrap();
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "100".to_owned(),
+        }));
         assert!(book.observe_last_trade_price(&last_trade_event("0.82", "105")));
         let _ = book.apply_price_change_checked(&incomplete);
         assert!(book.observe_last_trade_price(&last_trade_event("0.77", "115")));
         let _ = book.apply_price_change_checked(&final_event);
         let baseline = book.clone();
+        assert!(baseline.resync_tick_size_fence.is_some());
 
         assert!(matches!(
             book.complete_resync(&wrong_base),
@@ -3157,6 +3636,7 @@ mod tests {
             baseline.last_trade_event_timestamp
         );
         assert_eq!(book.resync_events, baseline.resync_events);
+        assert_eq!(book.resync_tick_size_fence, baseline.resync_tick_size_fence);
         assert_eq!(
             book.resync_observed_hash.as_deref(),
             Some(final_hash.as_str())
@@ -3169,6 +3649,7 @@ mod tests {
             Ok(ApplyOutcome::Applied { verified: true, .. })
         ));
         assert_eq!(book.calculate_hash().unwrap(), caught_up.hash);
+        assert_eq!(book.resync_tick_size_fence, None);
     }
 
     #[test]

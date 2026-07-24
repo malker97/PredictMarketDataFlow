@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pm_core::types::events::{PriceChange, PriceChangeEvent, Side};
+use pm_core::types::events::{PriceChange, PriceChangeEvent, Side, TickSizeChangeEvent};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
@@ -590,6 +590,118 @@ async fn verified_snapshot_is_written_only_while_book_is_synced() {
         fake.stored_snapshot(&snapshot.key).as_deref(),
         Some(stored_before_dirty.as_str())
     );
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn tick_size_recovery_fence_publishes_fail_closed_top_without_snapshot() {
+    let books = shared_books();
+    assert!(matches!(
+        install_verified_snapshot(&books, YES_ASSET, "100", "0.4"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
+    let top_key = asset_top_key(YES_ASSET);
+    let snapshot_key = asset_snapshot_key(YES_ASSET);
+    fake.wait_until(|state| state.snapshots.contains_key(&snapshot_key))
+        .await;
+    let stored_before_tick = fake
+        .stored_snapshot(&snapshot_key)
+        .expect("verified snapshot must be retained");
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let stale_metadata = signed_snapshot(YES_ASSET, "150", "0.4");
+
+    {
+        let mut books_guard = books.write();
+        let book = books_guard.get_mut(YES_ASSET).unwrap();
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+            asset_id: YES_ASSET.to_owned(),
+            market: CONDITION.to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "150".to_owned(),
+        }));
+        assert!(matches!(
+            book.complete_resync(&stale_metadata),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert_eq!(book.timestamp(), Some("100"));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::UncoveredResyncTickSize { .. },
+                ..
+            }
+        ));
+        assert!(book.verified_view().is_err());
+    }
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+
+    let write = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("dirty tick-size write must exist");
+    let top = parse_top(&write);
+    assert_eq!(top["timestamp"], "100");
+    assert_eq!(top["sync_state"], "Dirty");
+    assert_eq!(top["sync_reason"]["kind"], "external_mark");
+    assert!(top["last_verified_hash"].is_null());
+    assert!(write.snapshot.is_none());
+    assert_eq!(
+        fake.stored_snapshot(&snapshot_key).as_deref(),
+        Some(stored_before_tick.as_str())
+    );
+
+    let mut recovered = stale_metadata;
+    recovered.tick_size = price("0.001");
+    recovered.hash = generate_orderbook_summary_hash(&recovered).unwrap();
+    {
+        let mut books_guard = books.write();
+        let book = books_guard.get_mut(YES_ASSET).unwrap();
+        book.begin_resync("150").unwrap();
+        assert!(matches!(
+            book.complete_resync(&recovered),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+    }
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+    let write = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("recovered tick-size write must exist");
+    let top = parse_top(&write);
+    assert_eq!(top["timestamp"], "150");
+    assert_eq!(top["sync_state"], "Synced");
+    assert_eq!(top["last_verified_hash"], recovered.hash);
+    assert!(write.snapshot.is_some());
+
     shutdown(handle, task).await;
 }
 

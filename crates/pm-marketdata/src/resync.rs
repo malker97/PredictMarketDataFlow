@@ -263,17 +263,18 @@ pub enum ResyncAssetOutcome {
         /// Attempts consumed.
         attempts: u32,
     },
-    /// A verified snapshot was installed and replay reached an incomplete live batch.
+    /// Recovery handed control to an incomplete live batch.
     ///
-    /// The book remains fail-closed in `Pending` until the normal WS boundary/quiet finalizer
-    /// settles that batch.
+    /// This can follow REST replay or a newer WebSocket recovery that overtook an in-flight REST
+    /// response. The book remains fail-closed in `Pending` until the normal WS boundary/quiet
+    /// finalizer settles that batch.
     PendingHandoff {
         /// Asset handed back to live batch processing.
         asset_id: String,
         /// REST attempts consumed before the handoff.
         attempts: u32,
     },
-    /// The request became obsolete before REST began.
+    /// The request became obsolete before REST began or while its response was in flight.
     AlreadySynced {
         /// Asset already healthy.
         asset_id: String,
@@ -628,6 +629,13 @@ where
                     };
                     return result;
                 }
+                BeginAttempt::PendingHandoff => {
+                    result.outcome = ResyncAssetOutcome::PendingHandoff {
+                        asset_id: request.asset_id,
+                        attempts: attempt.saturating_sub(1),
+                    };
+                    return result;
+                }
                 BeginAttempt::MissingAsset => {
                     result.outcome = ResyncAssetOutcome::MissingAsset {
                         asset_id: request.asset_id,
@@ -652,6 +660,12 @@ where
                     result.rest_failures = result.rest_failures.saturating_add(1);
                     self.metrics.increment(Counter::ResyncRestFailures);
                     last_error = error.to_string();
+                    if let Some(outcome) =
+                        self.terminal_outcome_for_current_state(&request, attempt)
+                    {
+                        result.outcome = outcome;
+                        return result;
+                    }
                     self.ensure_dirty(&request);
                     let retry_after = self.retry_after(attempt, false);
                     self.log_retry(&request, attempt, retry_after, &last_error);
@@ -688,6 +702,10 @@ where
                     "REST snapshot mapping mismatch: requested asset={} market={}, received asset={} market={}",
                     request.asset_id, request.market, snapshot.asset_id, snapshot.market
                 );
+                if let Some(outcome) = self.terminal_outcome_for_current_state(&request, attempt) {
+                    result.outcome = outcome;
+                    return result;
+                }
                 self.ensure_dirty(&request);
                 let retry_after = self.retry_after(attempt, false);
                 self.log_retry(&request, attempt, retry_after, &last_error);
@@ -712,6 +730,12 @@ where
                     };
                     return result;
                 }
+                CompleteAttempt::AlreadySynced => {
+                    result.outcome = ResyncAssetOutcome::AlreadySynced {
+                        asset_id: request.asset_id,
+                    };
+                    return result;
+                }
                 CompleteAttempt::MissingAsset => {
                     result.outcome = ResyncAssetOutcome::MissingAsset {
                         asset_id: request.asset_id,
@@ -723,6 +747,14 @@ where
                         asset_id: request.asset_id,
                     };
                     return result;
+                }
+                CompleteAttempt::Superseded { error } => {
+                    last_error = error;
+                    let retry_after = self.retry_after(attempt, true);
+                    self.log_retry(&request, attempt, retry_after, &last_error);
+                    if let Some(retry_after) = retry_after {
+                        sleep(retry_after).await;
+                    }
                 }
                 CompleteAttempt::Failed {
                     error,
@@ -741,7 +773,10 @@ where
             }
         }
 
-        self.ensure_dirty(&request);
+        if let Some(outcome) = self.finish_exhausted_round(&request, self.config.max_attempts) {
+            result.outcome = outcome;
+            return result;
+        }
         tracing::warn!(
             component = "resync",
             source = "clob_rest",
@@ -770,7 +805,7 @@ where
         }
         match book.sync_state().kind() {
             SyncStateKind::Synced => return BeginAttempt::AlreadySynced,
-            SyncStateKind::Pending => return BeginAttempt::StaleRequest,
+            SyncStateKind::Pending => return BeginAttempt::PendingHandoff,
             SyncStateKind::Dirty => {}
             SyncStateKind::Resyncing => {
                 // T2.2 normally emits requests only after marking Dirty. Recover conservatively
@@ -815,6 +850,19 @@ where
         if book.market() != request.market {
             return CompleteAttempt::StaleRequest;
         }
+        match book.sync_state().kind() {
+            SyncStateKind::Synced => return CompleteAttempt::AlreadySynced,
+            SyncStateKind::Pending => return CompleteAttempt::PendingHandoff,
+            SyncStateKind::Dirty => {
+                return CompleteAttempt::Superseded {
+                    error: format!(
+                        "in-flight REST response was superseded by a newer fault: state={:?}",
+                        book.sync_state()
+                    ),
+                }
+            }
+            SyncStateKind::Resyncing => {}
+        }
         let counters_before = book.counters().clone();
         let result = match book.complete_resync(snapshot) {
             Ok(ApplyOutcome::Applied { verified: true, .. })
@@ -840,7 +888,8 @@ where
                 ) || matches!(
                     book.sync_state(),
                     SyncState::Dirty {
-                        reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                        reason: DirtyReason::AmbiguousResyncCutoff { .. }
+                            | DirtyReason::UncoveredResyncTickSize { .. },
                         ..
                     }
                 );
@@ -875,6 +924,70 @@ where
                         SyncStateKind::Dirty | SyncStateKind::Resyncing
                     )
             })
+    }
+
+    fn terminal_outcome_for_current_state(
+        &self,
+        request: &ResyncRequest,
+        attempts: u32,
+    ) -> Option<ResyncAssetOutcome> {
+        let books = self.books.read();
+        let Some(book) = books.get(&request.asset_id) else {
+            return Some(ResyncAssetOutcome::MissingAsset {
+                asset_id: request.asset_id.clone(),
+            });
+        };
+        if book.market() != request.market {
+            return Some(ResyncAssetOutcome::StaleRequest {
+                asset_id: request.asset_id.clone(),
+            });
+        }
+        match book.sync_state().kind() {
+            SyncStateKind::Synced => Some(ResyncAssetOutcome::AlreadySynced {
+                asset_id: request.asset_id.clone(),
+            }),
+            SyncStateKind::Pending => Some(ResyncAssetOutcome::PendingHandoff {
+                asset_id: request.asset_id.clone(),
+                attempts,
+            }),
+            SyncStateKind::Dirty | SyncStateKind::Resyncing => None,
+        }
+    }
+
+    fn finish_exhausted_round(
+        &self,
+        request: &ResyncRequest,
+        attempts: u32,
+    ) -> Option<ResyncAssetOutcome> {
+        let mut books = self.books.write();
+        let Some(book) = books.get_mut(&request.asset_id) else {
+            return Some(ResyncAssetOutcome::MissingAsset {
+                asset_id: request.asset_id.clone(),
+            });
+        };
+        if book.market() != request.market {
+            return Some(ResyncAssetOutcome::StaleRequest {
+                asset_id: request.asset_id.clone(),
+            });
+        }
+        let outcome = match book.sync_state().kind() {
+            SyncStateKind::Synced => Some(ResyncAssetOutcome::AlreadySynced {
+                asset_id: request.asset_id.clone(),
+            }),
+            SyncStateKind::Pending => Some(ResyncAssetOutcome::PendingHandoff {
+                asset_id: request.asset_id.clone(),
+                attempts,
+            }),
+            SyncStateKind::Dirty | SyncStateKind::Resyncing => {
+                book.mark_dirty(DirtyReason::ExternalMark);
+                None
+            }
+        };
+        drop(books);
+        if outcome.is_none() {
+            self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
+        }
+        outcome
     }
 
     fn ensure_dirty(&self, request: &ResyncRequest) {
@@ -969,6 +1082,7 @@ where
 enum BeginAttempt {
     Ready,
     AlreadySynced,
+    PendingHandoff,
     MissingAsset,
     StaleRequest,
 }
@@ -977,8 +1091,12 @@ enum BeginAttempt {
 enum CompleteAttempt {
     Synced,
     PendingHandoff,
+    AlreadySynced,
     MissingAsset,
     StaleRequest,
+    Superseded {
+        error: String,
+    },
     Failed {
         error: String,
         snapshot_rollback: bool,

@@ -1459,11 +1459,12 @@ fn materialized_dirty_reason(reason: &DirtyReason) -> RedisSyncReason {
             first: first.clone(),
             second: second.clone(),
         },
-        // Redis schema v1 has no overflow reason. The book remains fail-closed and the detailed
-        // capacity/watermark stays available in the in-process DirtyReason and structured logs.
-        DirtyReason::ResyncBufferOverflow { .. } | DirtyReason::AmbiguousResyncCutoff { .. } => {
-            RedisSyncReason::ExternalMark
-        }
+        // Redis schema v1 has no dedicated recovery-buffer, cutoff, or metadata-fence reasons.
+        // The book remains fail-closed and details stay available in the in-process DirtyReason
+        // and structured logs.
+        DirtyReason::ResyncBufferOverflow { .. }
+        | DirtyReason::AmbiguousResyncCutoff { .. }
+        | DirtyReason::UncoveredResyncTickSize { .. } => RedisSyncReason::ExternalMark,
     }
 }
 
