@@ -12,7 +12,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
@@ -536,6 +536,7 @@ where
     latency: L,
     metrics: Option<MetricsHandle>,
     resync_sender: Option<mpsc::UnboundedSender<ResyncRequest>>,
+    health_sender: Option<watch::Sender<super::protocol::ConnectionHealth>>,
     clock: ReceiveClock,
 }
 
@@ -555,6 +556,7 @@ where
             .field("latency", &self.latency)
             .field("metrics_enabled", &self.metrics.is_some())
             .field("resync_hook_enabled", &self.resync_sender.is_some())
+            .field("health_hook_enabled", &self.health_sender.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -584,6 +586,7 @@ where
             latency,
             metrics: None,
             resync_sender: None,
+            health_sender: None,
             clock: ReceiveClock::new(),
         })
     }
@@ -600,6 +603,17 @@ where
     pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
         self.protocol.set_metrics(metrics.clone());
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Publishes live connection snapshots for daemon-level health evaluation.
+    #[must_use]
+    pub fn with_health_sender(
+        mut self,
+        sender: watch::Sender<super::protocol::ConnectionHealth>,
+    ) -> Self {
+        let _ = sender.send(self.protocol.connection_health());
+        self.health_sender = Some(sender);
         self
     }
 
@@ -643,6 +657,7 @@ where
                 let delay = self
                     .protocol
                     .on_disconnected(self.clock.monotonic_duration());
+                self.publish_connection_health();
                 self.flush_resync_requests();
                 tracing::warn!(
                     component = "market_ws",
@@ -658,6 +673,7 @@ where
                 continue;
             }
             self.protocol.on_connected(self.clock.monotonic_duration());
+            self.publish_connection_health();
 
             let subscription = initial_subscription_message(
                 self.protocol.books().asset_ids(),
@@ -671,6 +687,7 @@ where
                 let delay = self
                     .protocol
                     .on_disconnected(self.clock.monotonic_duration());
+                self.publish_connection_health();
                 self.flush_resync_requests();
                 tracing::warn!(
                     component = "market_ws",
@@ -687,12 +704,14 @@ where
             }
             self.protocol
                 .on_subscribe_success(self.clock.monotonic_duration());
+            self.publish_connection_health();
 
             match self.run_connected(commands).await? {
                 ConnectedExit::Disconnected => {
                     let delay = self
                         .protocol
                         .on_disconnected(self.clock.monotonic_duration());
+                    self.publish_connection_health();
                     self.flush_resync_requests();
                     if self.wait_for_retry(delay, commands).await? == RetryWait::Shutdown {
                         return Ok(());
@@ -701,10 +720,12 @@ where
                 ConnectedExit::NoSubscriptions => {
                     self.protocol
                         .on_intentional_disconnect(self.clock.monotonic_duration());
+                    self.publish_connection_health();
                 }
                 ConnectedExit::Shutdown => {
                     self.protocol
                         .on_intentional_disconnect(self.clock.monotonic_duration());
+                    self.publish_connection_health();
                     return Ok(());
                 }
             }
@@ -729,6 +750,7 @@ where
                     let _ = self
                         .protocol
                         .observe_connection_alive(self.clock.monotonic_duration());
+                    self.publish_connection_health();
                 }
                 command = commands.recv() => {
                     match command {
@@ -937,6 +959,12 @@ where
                     "T2.3 resync request receiver is closed"
                 );
             }
+        }
+    }
+
+    fn publish_connection_health(&self) {
+        if let Some(sender) = &self.health_sender {
+            let _ = sender.send(self.protocol.connection_health());
         }
     }
 

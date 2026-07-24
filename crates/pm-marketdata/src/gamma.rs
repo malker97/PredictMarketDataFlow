@@ -77,6 +77,7 @@ pub struct GammaClient {
     base_url: String,
     page_limit: u16,
     max_pages: usize,
+    source: Option<MarketSource>,
 }
 
 impl GammaClient {
@@ -106,7 +107,20 @@ impl GammaClient {
             base_url,
             page_limit: config.page_limit,
             max_pages: config.max_pages,
+            source: None,
         })
+    }
+
+    /// Builds a client restricted to one daemon source without making a network request.
+    ///
+    /// [`Self::new`] retains the original two-source behavior for existing library callers.
+    pub fn new_for_source(
+        config: GammaClientConfig,
+        source: MarketSource,
+    ) -> Result<Self, GammaError> {
+        let mut client = Self::new(config)?;
+        client.source = Some(source);
+        Ok(client)
     }
 
     /// Fetches one raw keyset page. Parsing deliberately remains in the pure discovery layer.
@@ -168,8 +182,13 @@ impl GammaClient {
         })
     }
 
-    /// Fetches both source tags concurrently and applies the pure selection rules.
+    /// Fetches the selected daemon source, or both tags concurrently for the legacy constructor,
+    /// then applies the pure selection rules.
     pub async fn discover_all(&self) -> Result<Vec<DiscoveredMarket>, GammaError> {
+        if let Some(source) = self.source {
+            let events = self.fetch_source_events(source).await?;
+            return Ok(discover_markets(&events));
+        }
         let (mut crypto, temperature) = tokio::try_join!(
             self.fetch_source_events(MarketSource::CryptoHourly),
             self.fetch_source_events(MarketSource::DailyTemperature)

@@ -147,7 +147,10 @@ impl DiscoveryRunner {
                 .send(update)
                 .await
                 .map_err(|_| RunnerError::UpdateReceiverDropped)?;
-            sleep(delay).await;
+            tokio::select! {
+                _ = sleep(delay) => {}
+                _ = updates.closed() => return Err(RunnerError::UpdateReceiverDropped),
+            }
         }
     }
 }

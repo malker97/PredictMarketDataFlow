@@ -135,12 +135,9 @@ fn lock_free_latency_ring_reports_correct_nearest_rank_percentiles_and_json() {
 fn existing_ws_and_orderbook_counters_are_wired_into_the_unified_snapshot() {
     let registry = MetricsRegistry::default();
     let books = BookSet::from_markets([market()]).expect("book set must build");
-    let mut protocol = MarketWsProtocol::new(
-        books,
-        BackoffPolicy::default(),
-        Duration::from_secs(30),
-    )
-    .with_metrics(registry.handle());
+    let mut protocol =
+        MarketWsProtocol::new(books, BackoffPolicy::default(), Duration::from_secs(30))
+            .with_metrics(registry.handle());
     let mut event =
         serde_json::to_value(signed_snapshot(YES_ASSET, "1000")).expect("snapshot must serialize");
     event

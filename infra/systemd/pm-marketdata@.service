@@ -1,0 +1,36 @@
+[Unit]
+Description=Polymarket market-data daemon (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=pm-marketdata
+WorkingDirectory=/var/lib/pm-marketdata
+EnvironmentFile=/etc/pm-marketdata/%i.env
+# The instance name is authoritative: crypto-hourly or daily-temperature.
+Environment=PM_MD_SOURCE=%i
+ExecStart=/usr/local/bin/pm-marketdata
+
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=120s
+KillSignal=SIGTERM
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pm-marketdata-%i
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+# Intentionally no WantedBy: the old executor restarted after an operator believed it was stopped.
+# Installing or deploying this unit must never opt it into boot automatically. After reviewing the
+# source-specific env file, an operator may explicitly start it and separately use `systemctl
+# add-wants multi-user.target pm-marketdata@<source>.service` if boot-time startup is truly wanted.

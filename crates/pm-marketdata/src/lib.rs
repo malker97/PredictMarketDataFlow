@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod discovery;
 pub mod gamma;
 pub mod metrics;
@@ -11,6 +12,7 @@ pub mod resync;
 pub mod runner;
 pub mod ws;
 
+pub use config::{DaemonConfig, DaemonConfigError, CONFIG_PATH_ENV};
 pub use discovery::{
     classify_slug, diff_subscriptions, discover_markets, parse_gamma_page, BackoffPolicy,
     ChangedMarket, DiscoveredMarket, DiscoveryHealth, GammaEvent, GammaPage, MarketSource,

@@ -42,6 +42,18 @@ impl MarketSource {
             Self::DailyTemperature => "daily-temperature",
         }
     }
+
+    /// Slug prefixes selected by this source.
+    ///
+    /// This is also the single source of truth printed by the daemon's offline configuration
+    /// check, so the operator-facing smoke test cannot drift from discovery filtering.
+    #[must_use]
+    pub const fn slug_prefixes(self) -> &'static [&'static str] {
+        match self {
+            Self::CryptoHourly => &CRYPTO_HOURLY_PREFIXES,
+            Self::DailyTemperature => &DAILY_TEMPERATURE_PREFIXES,
+        }
+    }
 }
 
 impl fmt::Display for MarketSource {

@@ -9,17 +9,17 @@ use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
     initial_subscription_message, subscription_update_message, BackoffPolicy, BookSet,
-    ConnectionBackoff, DiscoveredMarket, EventDisposition, InboundMessage, LatencyObservation,
-    LatencyObserver, MarketSource, MarketWsClient, MarketWsConfig, MarketWsProtocol,
-    NoopLatencyObserver, NoopRecordingHook, OutboundMessage, RecordingHook, ResyncTrigger,
-    SubscriptionOperation, SubscriptionOptions, SubscriptionSet, TransportError, WsCommand,
-    WsTransport,
+    ConnectionBackoff, ConnectionHealth, DiscoveredMarket, EventDisposition, InboundMessage,
+    LatencyObservation, LatencyObserver, MarketSource, MarketWsClient, MarketWsConfig,
+    MarketWsProtocol, NoopLatencyObserver, NoopRecordingHook, OutboundMessage, RecordingHook,
+    ResyncTrigger, SubscriptionOperation, SubscriptionOptions, SubscriptionSet, TransportError,
+    WsCommand, WsTransport,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
 };
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const MARKET_A: &str = "market-a";
 const ASSET_A_YES: &str = "100";
@@ -568,6 +568,51 @@ async fn in_memory_transport_hot_reload_sends_t21_unsubscribe_and_subscribe_diff
         transport.sent.last(),
         Some(OutboundMessage::Close)
     ));
+}
+
+#[tokio::test]
+async fn daemon_health_hook_observes_live_subscription_and_intentional_shutdown() {
+    let books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]).unwrap();
+    let (health_sender, mut health_receiver) = watch::channel(ConnectionHealth {
+        connected: false,
+        subscribed: false,
+        stable: false,
+        consecutive_failures: 0,
+        last_retry_delay: None,
+    });
+    let client = MarketWsClient::new(
+        InMemoryTransport::default(),
+        books,
+        MarketWsConfig::default(),
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap()
+    .with_health_sender(health_sender);
+    let (commands, mut receiver) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        let mut client = client;
+        let result = client.run(&mut receiver).await;
+        (result, client)
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            health_receiver.changed().await.unwrap();
+            if health_receiver.borrow().subscribed {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("live subscription health must be published");
+    assert!(health_receiver.borrow().connected);
+
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    let (result, _client) = task.await.unwrap();
+    result.unwrap();
+    assert!(!health_receiver.borrow().connected);
+    assert!(!health_receiver.borrow().subscribed);
 }
 
 #[tokio::test]
