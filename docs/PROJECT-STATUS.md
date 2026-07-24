@@ -76,13 +76,16 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.5a | ecc561f | dashboard 双侧 trust gate；canonical depth；catalog/selection 竞态修复 |
 | T3.2d | eadfd9e | soak 绑定 marketdata process/release continuity；daily journal 永久 breach latch |
 | T1.3g | c6a6dac | resync equal-cutoff 保留 proof-carrying WS lineage；REST prefix 不再误判 DRIFT |
+| T3.5b | 8bad2f8 | dashboard 临近到期快刷、结束时间排序、per-asset REST single-flight |
+| T3.5c | 本提交 | VM dashboard-only 发布、真实浏览器与 10-round continuity 验收 |
 
 ### 进行中
 - **T3.2c**：T1.3g release 已部署，新 strict 窗口从 `2026-07-24T17:36:56Z` 开始，绑定
   validator run `1784914616393-57244` 与 marketdata PID 48788 / InvocationID
-  `fa5cc5e363d642fbbe6e82d43e5011f3`。17:42 UTC 自动裁决累计 264 validations，raw
-  `DRIFT=0`、`CONTENT_MISMATCH=0`、`non_resync_true_drift_count=0`；continuity 全通过，因
-  最新轮仅 19/24 content-resolved 而按设计保持 `REVIEW`。最早满 24h 时间为
+  `fa5cc5e363d642fbbe6e82d43e5011f3`。T3.5c 只替换 dashboard 后，18:41–18:45 UTC 的
+  rounds 130–139 共 240 validations，10/10 完整、24/24 checked，raw `DRIFT=0`、
+  `CONTENT_MISMATCH=0`、`non_resync_true_drift_count=0`；marketdata/validator/proof continuity
+  全通过。滚动 strict verdict 仍会因单轮 race coverage 未满而按设计保持 `REVIEW`。最早满 24h 时间为
   `2026-07-25T17:36:56Z`，届时再做 duration/cadence/WS/recorder/Redis/strict coverage 终验。
   卡：`docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
@@ -110,6 +113,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `~/soak/pre-t13g-20260724T170806Z/`；未清 Redis，daily-temperature 全程 inactive。动态
   catalog 在切换时为 12 markets / 24 assets，crypto/validator/dashboard 与 health/verdict
   timers 均 active，dashboard 为 `http://192.168.50.110:8080`。
+- **T3.5b/T3.5c dashboard-only release**：T3.5b commit `8bad2f8` 在 VM fresh source/target
+  原生构建，独立 release 为
+  `/home/zhengmao/releases/polymarket-20260724T183600Z-t35b-dashboard`，manifest SHA256
+  `add7f3d26d05f937854dbad5de7120cef159d63a887f36c7177ab2090fcae15d`。18:41:13Z 只切换
+  `pm-dashboard`，当前 PID 64287 / InvocationID `20900ea8009b425ab875c36443a56ca5`，live/proc
+  binary SHA256 均为 `947bebe83920a727b82ed2919d194954ad3a5ca6cf261ec16386b298fcf55545`，comparison
+  cache=500ms。marketdata/validator/timers/Redis 未重启，proof checksum 不变、breach absent；
+  浏览器近档实测约 600ms、普通档约 2.1s，排序/trust/depth/outcome 切换全绿。详见
+  `docs/tasks/T3.5c-dashboard-priority-refresh-deploy.md`。
 - **T1.3g warmup**：归档于 `~/soak/warmup-t13g-20260724T173432Z/`，43 个完整 round / 1,032
   validations，raw `DRIFT=0`、`CONTENT_MISMATCH=0`、non-resync drift=0，所有 assets 都至少
   content-resolved 一次。高更新频率下没有单轮 24/24 resolved（最高 22/24），因此它只作为
@@ -122,8 +134,9 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `~/soak/SOAK-MARKETDATA-PROOF.json`（mode `0444`，SHA256
   `e9309833ffa0843aedae4c5e442b1f35cf42f714772c7df1b8f941ae7ad123af`），journal backfill 至
   `2026-07-24T17:37:58Z`，daily entries=0；health 三项 continuity checks 全 true、breach absent。
-  17:42 UTC timer verdict 为 264 validations、raw DRIFT/MISMATCH/non-resync drift 全 0；最新轮
-  19/24 content-resolved，故 `RESULT: REVIEW` 正确 fail closed。最早完成时间
+  T3.5c 切换后的 rounds 130–139 为 240 validations、raw DRIFT/MISMATCH/non-resync drift 全 0；
+  10/10 round 24/24 checked，HTTP 429/REST transport/source error 全 0。滚动裁决仍可能因最新轮
+  未全部 content-resolved 而保持 `RESULT: REVIEW`，这是正确 fail closed。最早完成时间
   `2026-07-25T17:36:56Z`。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为

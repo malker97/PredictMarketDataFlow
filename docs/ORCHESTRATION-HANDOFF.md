@@ -34,17 +34,20 @@
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
-T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`。T1.3g 后 workspace 232 Rust tests、
-continuity fixtures 与离线门禁全绿；T3.5a 的 Node 6 tests 保持全绿，同一录制回放
-`39912/34/3822` 不变。
-T1.3g 已统一部署到 VM；当前动态 catalog 12 markets / 24 assets 的 API 与真实浏览器验收通过，
-T3.2d continuity 已绑定到新 release/process，新 strict 窗口正在运行。
+T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `本提交`。
+T3.5b 后 workspace 238 Rust tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
+回放 `39912/34/3822/0` 不变。
+T1.3g 已统一部署到 VM；T3.5c 从 T3.5b 精确 commit 另建 dashboard-only release，只重启
+`pm-dashboard`。当前动态 catalog 12 markets / 24 assets 的全 API 与真实浏览器验收通过，
+T3.2d continuity 仍绑定原 marketdata release/process，新 strict 窗口正在运行。
 
 1. **T3.2c 跑满并终验当前 24h soak** — 正式窗口从 `2026-07-24T17:36:56Z` 起，绑定
    validator run `1784914616393-57244`、marketdata PID 48788 / InvocationID
-   `fa5cc5e363d642fbbe6e82d43e5011f3` 和 T1.3g release。17:42 UTC 自动裁决 raw DRIFT=0、
-   CONTENT_MISMATCH=0、`non_resync_true_drift_count=0`，continuity 全通过；因 latest round
-   19/24 content-resolved 而按设计 REVIEW。最早 `2026-07-25T17:36:56Z` 才可执行 duration、
+   `fa5cc5e363d642fbbe6e82d43e5011f3` 和 T1.3g release。T3.5c dashboard-only 切换后的首 10 个
+   rounds 130–139 共 240 validations：10/10 complete、24/24 checked、raw DRIFT=0、
+   CONTENT_MISMATCH=0、`non_resync_true_drift_count=0`，continuity/HTTP 429/REST error 检查全绿；
+   因 rolling latest round 未必 24/24 content-resolved 而按设计 REVIEW。最早
+   `2026-07-25T17:36:56Z` 才可执行 duration、
    cadence、raw/summary、process/journal、WS disconnect delta、recorder/Redis 和 strict coverage
    全量终验，不能把 `PASS-SO-FAR` 当 24h PASS。
 2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
@@ -85,6 +88,12 @@ ssh zhengmao@192.168.50.110 \
    `docs/tasks/T3.2d-marketdata-continuity-proof.md`。
 
 systemd unit 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；开机自启需操作员显式 `systemctl add-wants`。
+
+仅 dashboard 代码/env 变化且 API/schema 不变时，可采用 T3.5c 的窄发布流程：从精确 commit 在
+VM fresh source/target 只构建 `-p pm-dashboard`，建立独立 release 与 rollback，原子替换后只重启
+`pm-dashboard`。切换前后仍须固定并核对 marketdata/validator PID、InvocationID、NRestarts、
+binary hash、continuity proof/breach 和 timers；不得修改 T1.3g release 或 soak sidecars。现场证据见
+`docs/tasks/T3.5c-dashboard-priority-refresh-deploy.md`。
 
 ## 验收总标准（M1 完成的定义）
 见 `docs/PROJECT-STATUS.md` §4。核心：24h soak raw/cumulative DRIFT=0、latest catalog round
