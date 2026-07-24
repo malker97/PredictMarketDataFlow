@@ -277,6 +277,11 @@ JSONL v2 或配套 apply journal 应增加：
 这样下次才能把 live counter 的 698 条逐一映射到物理行，而不是只能得到物理顺序的
 确定性 893 条。
 
+> 2026-07-24 follow-up：该观测缺口已定界为
+> `docs/tasks/T1.4b-live-apply-resync-journal.md`。v1 的 kind/envelope 契约保持冻结；未来只能
+> 采用正式 v2 或独立 versioned companion journal，并在真实 book mutation 临界区捕获
+> causal sequence。该项低优先、非 M1 correctness blocker，当前已 defer。
+
 ## 验收
 
 - `cargo build --offline`：通过（exit 0）。

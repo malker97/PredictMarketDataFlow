@@ -65,11 +65,12 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T3.1c | b7c38f3 | validator 拆分 exchange/publication freshness；兼容旧单阈值配置 |
 
 ### 进行中
-- 无（T3.1c 已提交；原授权队列下一项是低优先 bug #4，需先建卡）。
+- 无（本地 M1 代码队列已收尾；下一项 T3.2 需获准 SSH 后重新部署并启动 24h soak）。
 
-### 待派发（队列，顺序执行避免同仓并发冲突）
-- **（未建卡）观测缺口 bug #4**：JSONL v1 缺 live apply/resync journal，无法把 live
-  计数映射回物理行。T3.2a 报告。低优先，M1 非必需；若继续本地队列，这是下一项。
+### 已定界、暂缓（不阻塞 M1）
+- **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
+  live 计数映射回物理行。2026-07-24 复核确认不能兼容地向封闭 v1 塞 journal kind，已按
+  “低优先、可延后”裁决 defer。卡：`docs/tasks/T1.4b-live-apply-resync-journal.md`。
 - **T1.3e**（T1.3d 审查发现，另卡 hardening）：为 resync attempt 加
   generation/owner token，防止未来多 worker/API caller 下的 ABA；当前 daemon 单 worker +
   per-asset dedupe 约束下不可达。按“超范围另开卡”规则不自动插入原授权队列，需另行决定。
@@ -93,7 +94,8 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 ## 7. 已知未决问题
 1. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-2. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
+2. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+   defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
 3. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
    →29 by T1.3c；T1.3d 不变）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
    不含 live attempt/apply journal，剩余项不能全部映射回生产 in-flight 区间。

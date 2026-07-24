@@ -37,15 +37,19 @@ T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`。T1.3c 同一录制回放
 后三项尚未部署到 VM，不能据此宣称现有 soak 原始 DRIFT 已归零、control-event race 已在
 生产 soak 验证，或 VM 已采用 split freshness。
 
-1. **bug #4 观测缺口**（低优先，未建卡）— JSONL v1 加 live apply/resync journal。M1
-   非必需，可延后；若继续原授权本地队列，先建卡再实现。
-2. **T1.3e resync attempt ownership**（另卡 hardening，当前 singleton 下不可达）—
-   generation/owner token 防未来多 caller ABA。它是 T1.3d 审查中新发现的超范围项，不自动
-   插入原授权队列；需用户另行决定。卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
-3. **T3.2 干净 soak 跑满 24h** — VM 自监控中（`~/soak/SOAK-VERDICT.txt`）。验收：
+1. **T3.2 干净 soak 跑满 24h** — VM 自监控中（`~/soak/SOAK-VERDICT.txt`）。验收：
    `non_resync_true_drift_count == 0`（早期已达 0）。需先获准 SSH，并核实/migrate VM 的旧
    `--freshness-ms 8000` 后从新切换点重开 24h 窗口。
-4. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+
+已另卡、暂缓且不阻塞 M1：
+
+- **T1.4b / bug #4 causal apply journal** — 原表述“向 JSONL v1 加 journal”违反封闭 v1
+  契约；需 v2 或 versioned companion、锁内 causal capture 和并发 barrier 证明，已按低优先
+  裁决 defer。卡：`docs/tasks/T1.4b-live-apply-resync-journal.md`。
+- **T1.3e resync attempt ownership**（hardening，当前 singleton 下不可达）—
+   generation/owner token 防未来多 caller ABA。它是 T1.3d 审查中新发现的超范围项，不自动
+   插入原授权队列；需用户另行决定。卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
 
 ## 部署到 VM（soak 用）
 本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制。流程：

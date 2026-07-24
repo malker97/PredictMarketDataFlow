@@ -15,15 +15,15 @@
 里程碑 1 数据层：T1.3d 与 T3.1c 已分别提交为 `2992422` / `b7c38f3`；全仓 172 tests
 全绿，录制回放 hash 失败保持 29。干净 soak v3 早期外部裁决口径
 `non_resync_true_drift_count = 0`，但 T3.1b/T1.3d/T3.1c 尚未部署。原授权队列剩余：
-低优先观测补全 → 24h soak → AWS 部署对比。
+24h soak → AWS 部署对比；低优先观测补全已定界为 T1.4b 并 defer 出 M1。
 
 ## 剩余任务队列（按序，一次一个）
-1. **bug #4 观测缺口**（低优先，可延后，未建卡）— JSONL v1 加 live apply/resync journal。若继续本地队列，这是下一项。
-2. **T3.2 干净 soak 跑满 24h** — 需先获准 SSH，迁移 VM split freshness，并从新切换点重开 24h 窗口。验收 `non_resync_true_drift_count == 0`。
-3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
+1. **T3.2 干净 soak 跑满 24h** — 需先获准 SSH，迁移 VM split freshness，并从新切换点重开 24h 窗口。验收 `non_resync_true_drift_count == 0`。
+2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
 
-另卡但不自动插队：**T1.3e** resync attempt ownership hardening；当前 singleton +
-per-asset dedupe 下不可达，需用户另行决定是否执行。
+另卡但不自动插队：**T1.4b** causal live apply/resync journal（bug #4，低优先，已 defer）
+与 **T1.3e** resync attempt ownership hardening；后者当前 singleton + per-asset dedupe 下
+不可达。两者均需用户另行决定是否激活。
 
 （已完成：T1.1d `1ce34ed`、T1.1e `f40d6db`、T1.3c `3a25978`、T3.1b `b339808`、
 T1.3d `2992422`、T3.1c `b7c38f3`。）
@@ -50,11 +50,10 @@ T1.3d `2992422`、T3.1c `b7c38f3`。）
 掌握架构、已完成任务台账、剩余队列、工作协议与环境约束。
 
 然后按 ORCHESTRATION-HANDOFF.md 的「剩余任务队列」逐个推进（一次一个，做完提交再下一个）：
-1. bug #4 观测缺口（低优先，可延后，先建任务卡）
-2. T3.2 干净 24h soak（SSH/重启前先向用户申请许可）
-3. T3.4 AWS 部署与两地延迟对比（生产机操作前先向用户申请许可）
+1. T3.2 干净 24h soak（SSH/重启前先向用户申请许可）
+2. T3.4 AWS 部署与两地延迟对比（生产机操作前先向用户申请许可）
 （T1.1d/T1.1e/T1.3c/T3.1b/T1.3d/T3.1c 已提交，无需再做；T1.3e 是另卡
-hardening，不自动扩入本轮。）
+hardening；bug #4 已定界为 T1.4b 并 defer。两者不自动扩入本轮。）
 
 铁律：
 - 所有 cargo 命令加 --offline（sandbox 无 crates.io，依赖已预取）。
