@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::discovery::{BackoffPolicy, MarketSource};
-use crate::gamma::GammaClientConfig;
+use crate::gamma::{default_end_window, GammaClientConfig};
 use crate::metrics::{HealthPolicy, MetricsConfig, SloThresholds};
 use crate::observability::LogFormat;
 use crate::redis::RedisPublisherConfig;
@@ -20,7 +20,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 47] = [
+const FIELD_ENV: [(&str, &str); 48] = [
     ("source", "PM_MD_SOURCE"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
     ("gamma_page_limit", "PM_MD_GAMMA_PAGE_LIMIT"),
@@ -41,6 +41,10 @@ const FIELD_ENV: [(&str, &str); 47] = [
     ("recording_dir", "PM_MD_RECORDING_DIR"),
     ("recording_rotation_bytes", "PM_MD_RECORDING_ROTATION_BYTES"),
     ("recording_queue_capacity", "PM_MD_RECORDING_QUEUE_CAPACITY"),
+    (
+        "discovery_end_window_secs",
+        "PM_MD_DISCOVERY_END_WINDOW_SECS",
+    ),
     ("discovery_interval_secs", "PM_MD_DISCOVERY_INTERVAL_SECS"),
     (
         "discovery_backoff_initial_ms",
@@ -118,10 +122,12 @@ pub struct DaemonConfig {
     pub gamma_endpoint: String,
     /// Gamma events requested per page.
     pub gamma_page_limit: u16,
-    /// Gamma pagination safety cap.
+    /// Gamma page-count safety cap; Gamma controls the actual page size.
     pub gamma_max_pages: usize,
     /// Gamma HTTP timeout.
     pub gamma_timeout: Duration,
+    /// Optional common override for the source-specific discovery end-time window.
+    pub discovery_end_window: Option<Duration>,
     /// Market WebSocket endpoint.
     pub ws_endpoint: String,
     /// Continuous subscribed lifetime needed to reset WS backoff.
@@ -223,6 +229,7 @@ impl Default for DaemonConfig {
             gamma_page_limit: gamma.page_limit,
             gamma_max_pages: gamma.max_pages,
             gamma_timeout: gamma.request_timeout,
+            discovery_end_window: None,
             ws_endpoint: ws.endpoint,
             ws_stable_period: ws.stable_connection_period,
             ws_ping_interval: ws.ping_interval,
@@ -321,9 +328,17 @@ impl DaemonConfig {
             base_url: self.gamma_endpoint.clone(),
             page_limit: self.gamma_page_limit,
             max_pages: self.gamma_max_pages,
+            end_window: Some(self.effective_discovery_end_window()),
             request_timeout: self.gamma_timeout,
             ..GammaClientConfig::default()
         }
+    }
+
+    /// Effective discovery end-time window after applying the source-specific default.
+    #[must_use]
+    pub fn effective_discovery_end_window(&self) -> Duration {
+        self.discovery_end_window
+            .unwrap_or_else(|| default_end_window(self.source))
     }
 
     /// WebSocket transport, backoff, heartbeat, and subscription settings.
@@ -430,6 +445,10 @@ impl DaemonConfig {
         insert!("gamma_page_limit", self.gamma_page_limit);
         insert!("gamma_max_pages", self.gamma_max_pages);
         insert!("gamma_timeout_ms", duration_ms(self.gamma_timeout));
+        insert!(
+            "discovery_end_window_secs",
+            self.effective_discovery_end_window().as_secs()
+        );
         insert!("ws_endpoint", redact_endpoint(&self.ws_endpoint));
         insert!("ws_stable_period_secs", self.ws_stable_period.as_secs());
         insert!("ws_ping_interval_secs", self.ws_ping_interval.as_secs());
@@ -530,6 +549,9 @@ impl DaemonConfig {
             "gamma_page_limit" => self.gamma_page_limit = parse_number(field, value)?,
             "gamma_max_pages" => self.gamma_max_pages = parse_number(field, value)?,
             "gamma_timeout_ms" => self.gamma_timeout = parse_millis(field, value)?,
+            "discovery_end_window_secs" => {
+                self.discovery_end_window = Some(parse_seconds(field, value)?);
+            }
             "ws_endpoint" => self.ws_endpoint = parse_string(field, value)?,
             "ws_stable_period_secs" => self.ws_stable_period = parse_seconds(field, value)?,
             "ws_ping_interval_secs" => self.ws_ping_interval = parse_seconds(field, value)?,
@@ -653,6 +675,10 @@ impl DaemonConfig {
         require_nonzero("gamma_page_limit", u64::from(self.gamma_page_limit))?;
         require_nonzero("gamma_max_pages", usize_u64(self.gamma_max_pages))?;
         require_duration("gamma_timeout_ms", self.gamma_timeout)?;
+        require_duration(
+            "discovery_end_window_secs",
+            self.effective_discovery_end_window(),
+        )?;
         require_duration("ws_stable_period_secs", self.ws_stable_period)?;
         require_duration("ws_ping_interval_secs", self.ws_ping_interval)?;
         if !matches!(self.ws_level, 1..=3) {
@@ -1018,6 +1044,37 @@ mod tests {
         assert_eq!(config.discovery_interval, Duration::from_secs(15));
         assert_eq!(config.redis_url, None);
         assert_eq!(config.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn discovery_end_window_defaults_by_source_and_accepts_common_override() {
+        let crypto = DaemonConfig::from_layers(None, &[]).expect("valid crypto defaults");
+        assert_eq!(
+            crypto.effective_discovery_end_window(),
+            Duration::from_secs(6 * 60 * 60)
+        );
+
+        let temperature = DaemonConfig::from_layers(Some(r#"source = "daily-temperature""#), &[])
+            .expect("valid temperature defaults");
+        assert_eq!(
+            temperature.effective_discovery_end_window(),
+            Duration::from_secs(72 * 60 * 60)
+        );
+
+        let overridden = DaemonConfig::from_layers(
+            Some(
+                r#"
+                source = "daily-temperature"
+                discovery_end_window_secs = 86_400
+                "#,
+            ),
+            &[("discovery_end_window_secs", "12345")],
+        )
+        .expect("valid common override");
+        assert_eq!(
+            overridden.effective_discovery_end_window(),
+            Duration::from_secs(12_345)
+        );
     }
 
     #[test]

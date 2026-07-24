@@ -7,12 +7,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pm_marketdata::{
-    init_tracing, parse_gamma_page, run_periodic_metrics_summary, AsyncJsonlRecorder,
-    BackoffPolicy, BookSet, ClobRestClient, ConnectionHealth, DaemonConfig, DiscoveryHealth,
-    DiscoveryRunner, DiscoveryUpdate, GammaClient, MarketWsClient, MetricsRegistry,
-    NoopLatencyObserver, NoopRecordingHook, RedisEnqueueResult, RedisMaterializedViewClient,
-    RedisPublisher, RedisPublisherHandle, RedisPublisherReport, ResyncRunReport, ResyncWorker,
-    RunnerError, RuntimeHealthSnapshot, TungsteniteTransport, WsCommand, WsRunError,
+    discover_markets, init_tracing, parse_gamma_page, run_periodic_metrics_summary,
+    AsyncJsonlRecorder, BackoffPolicy, BookSet, ClobRestClient, ConnectionHealth, DaemonConfig,
+    DiscoveryHealth, DiscoveryRunner, DiscoveryUpdate, GammaClient, MarketSource, MarketWsClient,
+    MetricsRegistry, NoopLatencyObserver, NoopRecordingHook, RedisEnqueueResult,
+    RedisMaterializedViewClient, RedisPublisher, RedisPublisherHandle, RedisPublisherReport,
+    ResyncRunReport, ResyncWorker, RunnerError, RuntimeHealthSnapshot, TungsteniteTransport,
+    WsCommand, WsRunError,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -193,9 +194,21 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
     } else {
         let body = gamma.fetch_page(config.source, None).await?;
         let page = parse_gamma_page(&body)?;
+        let matches = discover_markets(page.events());
+        let up_or_down_matches = matches
+            .iter()
+            .filter(|market| market.source == MarketSource::CryptoHourly)
+            .count();
+        let temperature_matches = matches
+            .iter()
+            .filter(|market| market.source == MarketSource::DailyTemperature)
+            .count();
         println!(
-            "Gamma connectivity: ok (first page parsed, {} events, next_cursor={})",
+            "Gamma connectivity: ok (first page parsed, {} events, \
+             up-or-down matches={}, temperature matches={}, next_cursor={})",
             page.events().len(),
+            up_or_down_matches,
+            temperature_matches,
             page.next_cursor().unwrap_or("<none>")
         );
     }

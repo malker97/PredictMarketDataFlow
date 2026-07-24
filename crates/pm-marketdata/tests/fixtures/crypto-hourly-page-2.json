@@ -1,0 +1,25 @@
+{
+  "events": [
+    {
+      "slug": "ethereum-up-or-down-july-23-2026-2pm-et",
+      "active": true,
+      "closed": false,
+      "endDate": "2026-07-23T19:00:00Z",
+      "markets": [
+        {
+          "conditionId": "condition-eth",
+          "slug": "ethereum-up-or-down-july-23-2026-2pm-et",
+          "question": "Ethereum Up or Down?",
+          "outcomes": "[\"Up\", \"Down\"]",
+          "clobTokenIds": "[\"asset-eth-up\", \"asset-eth-down\"]",
+          "orderPriceMinTickSize": "0.01",
+          "negRisk": false,
+          "acceptingOrders": true,
+          "active": true,
+          "closed": false,
+          "enableOrderBook": true
+        }
+      ]
+    }
+  ]
+}
