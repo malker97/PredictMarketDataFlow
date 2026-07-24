@@ -7,15 +7,16 @@ use pm_core::types::events::{PriceChange, PriceChangeEvent, Side, TickSizeChange
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
-    asset_snapshot_key, asset_top_key, source_catalog_key, BackoffPolicy, BookSet,
-    DiscoveredMarket, HealthComponent, MarketSource, MarketWsProtocol, RedisAssetWrite,
-    RedisCatalogDocument, RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite,
+    asset_snapshot_key, asset_top_key, redis::REDIS_VIEW_SCHEMA_VERSION, source_catalog_key,
+    BackoffPolicy, BookSet, DiscoveredMarket, HealthComponent, MarketSource, MarketWsProtocol,
+    RedisAssetWrite, RedisCatalogDocument, RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite,
     RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
     RedisPublisherHandle, RedisRuntimeHealth, RedisViewClient, RedisViewError, RedisViewFuture,
     SharedBookSet,
 };
 use pm_orderbook::{
-    generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
+    generate_orderbook_summary_hash, ApplyOutcome, BatchFinalizeOutcome, DirtyReason, SyncState,
+    SyncStateKind,
 };
 use pm_validator::{
     ContentComparison, MirrorValidator, RedisViewPayload, RedisViewReadFuture, RedisViewReader,
@@ -446,7 +447,7 @@ async fn source_catalog_is_published_on_startup_and_full_resync() {
     assert_eq!(startup.ttl_seconds, Some(7));
     let document: RedisCatalogDocument =
         serde_json::from_str(&startup.json).expect("catalog must be valid JSON");
-    assert_eq!(document.schema_version, 1);
+    assert_eq!(document.schema_version, REDIS_VIEW_SCHEMA_VERSION);
     assert_eq!(document.source, "test-source");
     assert_eq!(document.markets.len(), 1);
     assert_eq!(document.markets[0].condition_id, CONDITION);
@@ -676,6 +677,188 @@ async fn equal_cutoff_lineage_materializes_and_validates_reference_stale() {
             .map(|entry| entry.hash.as_str())
             .collect::<Vec<_>>(),
         vec![after_first.hash.as_str(), final_state.hash.as_str()]
+    );
+
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn derived_prefix_deadline_survives_heartbeat_and_gates_validator_classification() {
+    let exchange_timestamp = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let initial_timestamp = exchange_timestamp.saturating_sub(1).to_string();
+    let current_timestamp = exchange_timestamp.to_string();
+    let initial = signed_snapshot(YES_ASSET, &initial_timestamp, "0.4");
+    let mut after_first = initial.clone();
+    after_first.timestamp = current_timestamp.clone();
+    after_first.bids[0].size = size("13");
+    after_first.hash = generate_orderbook_summary_hash(&after_first).unwrap();
+    let mut after_second = after_first.clone();
+    after_second.asks[0].size = size("10.5");
+    after_second.hash = generate_orderbook_summary_hash(&after_second).unwrap();
+    let mut final_state = after_second.clone();
+    final_state.bids[0].size = size("14");
+    final_state.hash = generate_orderbook_summary_hash(&final_state).unwrap();
+
+    let events = [
+        PriceChangeEvent {
+            market: CONDITION.to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: YES_ASSET.to_owned(),
+                price: price("0.4"),
+                size: size("13"),
+                side: Side::Buy,
+                hash: Some(final_state.hash.clone()),
+                best_bid: Some(price("0.4")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: current_timestamp.clone(),
+        },
+        PriceChangeEvent {
+            market: CONDITION.to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: YES_ASSET.to_owned(),
+                price: price("0.7"),
+                size: size("10.5"),
+                side: Side::Sell,
+                hash: Some(final_state.hash.clone()),
+                best_bid: Some(price("0.4")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: current_timestamp.clone(),
+        },
+        PriceChangeEvent {
+            market: CONDITION.to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: YES_ASSET.to_owned(),
+                price: price("0.4"),
+                size: size("14"),
+                side: Side::Buy,
+                hash: Some(final_state.hash.clone()),
+                best_bid: Some(price("0.4")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: current_timestamp.clone(),
+        },
+    ];
+
+    let books = shared_books();
+    {
+        let mut guard = books.write();
+        let book = guard.get_mut(YES_ASSET).unwrap();
+        assert!(matches!(
+            book.complete_resync(&initial),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        for event in &events {
+            assert!(matches!(
+                book.apply_price_change_checked(event),
+                ApplyOutcome::Applied {
+                    verified: false,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: final_state.hash.clone(),
+            }
+        );
+    }
+
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::from_millis(1);
+    config.republish_interval = Duration::from_millis(100);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+    let top_key = asset_top_key(YES_ASSET);
+    let baseline_writes = fake.asset_writes_for(&top_key);
+    let baseline_count = baseline_writes.len();
+    let baseline = baseline_writes
+        .last()
+        .cloned()
+        .expect("startup must materialize the derived prefix");
+    let baseline_snapshot: Value = serde_json::from_str(
+        &baseline
+            .snapshot
+            .as_ref()
+            .expect("synced startup write")
+            .json,
+    )
+    .unwrap();
+    let baseline_prefix = baseline_snapshot["verified_ws_hash_chain"][0].clone();
+    assert_eq!(baseline_prefix["hash"], after_first.hash);
+    let valid_until_ms = baseline_prefix["valid_until_ms"].as_u64().unwrap();
+
+    wait_for_metric(&handle, |metrics| metrics.heartbeat_republish_rounds >= 1).await;
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline_count
+    })
+    .await;
+    let heartbeat = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("heartbeat must republish the derived lineage");
+    let heartbeat_snapshot_json = heartbeat
+        .snapshot
+        .expect("heartbeat of Synced book must include snapshot")
+        .json;
+    let heartbeat_snapshot: Value = serde_json::from_str(&heartbeat_snapshot_json).unwrap();
+    assert_eq!(
+        heartbeat_snapshot["verified_ws_hash_chain"][0], baseline_prefix,
+        "heartbeat must not renew derived proof timestamps"
+    );
+
+    let validator_config = ValidatorConfig {
+        exchange_freshness_limit: Duration::from_secs(60),
+        publication_freshness_limit: Duration::from_secs(60),
+        race_tolerance: Duration::from_millis(200),
+    };
+    let before = MirrorValidator::new(
+        StaticValidatorRedis(RedisViewPayload {
+            top_json: Some(heartbeat.top_json.clone()),
+            snapshot_json: Some(heartbeat_snapshot_json.clone()),
+        }),
+        StaticValidatorRest(after_first.clone()),
+        validator_config,
+    )
+    .unwrap()
+    .inspect_asset_at(YES_ASSET, valid_until_ms - 1)
+    .await;
+    assert_eq!(before.outcome.verdict, Verdict::ReferenceStale);
+    assert_eq!(
+        before.outcome.content_comparison,
+        ContentComparison::ReferenceStale
+    );
+
+    let at_deadline = MirrorValidator::new(
+        StaticValidatorRedis(RedisViewPayload {
+            top_json: Some(heartbeat.top_json),
+            snapshot_json: Some(heartbeat_snapshot_json),
+        }),
+        StaticValidatorRest(after_first),
+        validator_config,
+    )
+    .unwrap()
+    .inspect_asset_at(YES_ASSET, valid_until_ms)
+    .await;
+    assert_eq!(at_deadline.outcome.verdict, Verdict::Drift);
+    assert_eq!(
+        at_deadline.outcome.content_comparison,
+        ContentComparison::Mismatch
     );
 
     shutdown(handle, task).await;
@@ -1369,7 +1552,7 @@ async fn optional_real_redis_pipeline_smoke_test() {
         pm_marketdata::RedisMaterializedViewClient::from_url(&url).expect("Redis URL must parse");
     let write = RedisAssetWrite {
         top_key: "pm:v2:{asset:integration-test}:top".to_owned(),
-        top_json: r#"{"schema_version":1,"sync_state":"Dirty"}"#.to_owned(),
+        top_json: r#"{"schema_version":2,"sync_state":"Dirty"}"#.to_owned(),
         top_ttl_seconds: Some(180),
         snapshot: None,
     };

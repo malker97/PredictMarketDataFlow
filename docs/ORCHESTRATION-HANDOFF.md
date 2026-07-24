@@ -34,23 +34,26 @@
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
-T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `本提交`。
-T3.5b 后 workspace 238 Rust tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
-回放 `39912/34/3822/0` 不变。
+T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
+T3.5d `4937a51`、T1.3h `本提交`。
+T1.3h 后 workspace 249 Rust tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
+回放 `39912/34/3822/0` 不变。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
+cache 仍为 500ms，尚未部署。
 T1.3g 已统一部署到 VM；T3.5c 从 T3.5b 精确 commit 另建 dashboard-only release，只重启
 `pm-dashboard`。当前动态 catalog 12 markets / 24 assets 的全 API 与真实浏览器验收通过，
-T3.2d continuity 仍绑定原 marketdata release/process，新 strict 窗口正在运行。
+T3.2d continuity 仍绑定原 marketdata release/process，但该 strict 窗口后来累计两次 DRIFT，
+已经失效。RCA 期间没有重启任何 VM 服务。
 
-1. **T3.2c 跑满并终验当前 24h soak** — 正式窗口从 `2026-07-24T17:36:56Z` 起，绑定
-   validator run `1784914616393-57244`、marketdata PID 48788 / InvocationID
-   `fa5cc5e363d642fbbe6e82d43e5011f3` 和 T1.3g release。T3.5c dashboard-only 切换后的首 10 个
-   rounds 130–139 共 240 validations：10/10 complete、24/24 checked、raw DRIFT=0、
-   CONTENT_MISMATCH=0、`non_resync_true_drift_count=0`，continuity/HTTP 429/REST error 检查全绿；
-   因 rolling latest round 未必 24/24 content-resolved 而按设计 REVIEW。最早
-   `2026-07-25T17:36:56Z` 才可执行 duration、
-   cadence、raw/summary、process/journal、WS disconnect delta、recorder/Redis 和 strict coverage
-   全量终验，不能把 `PASS-SO-FAR` 当 24h PASS。
-2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+1. **确认并发布 T1.3h/T3.5d** — T1.3h 把物化视图 schema 从 1 升到 2，必须完整协调切换
+   marketdata/validator/dashboard，不能使用 dashboard-only 窄流程。19:15 UTC 的真 drift 必须仍由
+   T2.3c repair；21:58 UTC 的短时 intra-batch prefix 只在 5 秒 proof deadline 内归
+   `REFERENCE_STALE`，到期后恢复 DRIFT/repair。T3.5d 10ms 前端在同一新 release 中作为 canary。
+   SSH/服务重启前先取得用户明确确认。
+2. **T3.2c 重开并跑满 24h soak** — 旧 `2026-07-24T17:36:56Z` 窗口累计
+   `DRIFT=2` / `CONTENT_MISMATCH=2` / `non_resync_true_drift_count=2`，不可续算。完整发布、warmup
+   与现场验收后，重新生成 START/RUN/proof/baseline，从新起点执行 86,400 秒的 duration、
+   cadence、raw/summary、process/journal、WS、recorder/Redis 和 strict coverage 终验。
+3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 
@@ -79,7 +82,8 @@ ssh zhengmao@192.168.50.110 \
    daily-temperature 不启动。
 2. 完整归档旧 validation/health/start/run/verdict sidecar；安装三个新二进制并校验 live SHA。
 3. 只启动 crypto marketdata，等 discovery/WS healthy + stable、动态 catalog 全 assets Synced；
-   再启动 dashboard，完成全 catalog API/浏览器验收。
+   T1.3h 起还必须确认 catalog/top/snapshot 全部为 schema v2，再启动 v2 dashboard，完成全
+   catalog API/浏览器验收。v1 consumer 会忽略 derived proof deadline，因此禁止 v1/v2 混跑。
 4. validator 先跑不带 START/RUN sidecar 的 warmup；归档 warmup 后从空输出原子写 START，启动
    validator，以首条 JSON 的 run_id 绑定 MainPID，再恢复 timers。
 5. soak 须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口

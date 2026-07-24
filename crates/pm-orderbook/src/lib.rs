@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::events::{
     BookEvent, LastTradePriceEvent, PriceChangeEvent, Side, TickSizeChangeEvent,
@@ -25,8 +25,11 @@ pub mod replay;
 /// rather than dropping one delta and pretending continuity.
 pub const RESYNC_DELTA_BUFFER_CAPACITY: usize = 1_024;
 
-/// Maximum same-timestamp verified WS delta states retained for REST-prefix arbitration.
+/// Maximum same-timestamp, final-hash-authorized WS states retained for REST-prefix arbitration.
 pub const VERIFIED_WS_HASH_CHAIN_CAPACITY: usize = 64;
+
+/// Lifetime of one derived intra-batch prefix proof, measured from prefix arrival.
+pub const INTRA_BATCH_PREFIX_PROOF_TTL_MS: u64 = 5_000;
 
 /// Common read-only view over a complete WebSocket or REST book snapshot.
 ///
@@ -624,13 +627,33 @@ struct ResyncTickSizeFence {
     order_ambiguous: bool,
 }
 
-/// One arrival-ordered WS delta state retained after full-summary hash verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProvisionalWsPrefixHash {
+    last_trade_price: LastTradePrice,
+    hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProvisionalWsPrefix {
+    timestamp: String,
+    candidates: Vec<ProvisionalWsPrefixHash>,
+    proof_created_at_ms: u64,
+    valid_until_ms: u64,
+}
+
+/// One arrival-ordered WS state retained after the batch-final summary hash authorizes it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct VerifiedWsHashEntry {
     /// Exchange timestamp attached to the verified state.
     pub timestamp: String,
     /// Full-summary hash that verified the state.
     pub hash: String,
+    /// Arrival time for a final-hash-authorized intra-batch prefix; absent for strong proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_created_at_ms: Option<u64>,
+    /// Exclusive expiry for a derived prefix; absent for advertised WS/equal-cutoff proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<u64>,
 }
 
 /// Aggregated bid and ask state for one outcome asset.
@@ -657,6 +680,7 @@ pub struct OrderBook {
     resync_replay_proof_invalidated: bool,
     resync_tick_size_fence: Option<ResyncTickSizeFence>,
     last_event_hash: Option<String>,
+    provisional_ws_prefixes: VecDeque<ProvisionalWsPrefix>,
     verified_ws_hash_chain: VecDeque<VerifiedWsHashEntry>,
     bids: BTreeMap<Price, Size>,
     asks: BTreeMap<Price, Size>,
@@ -686,6 +710,7 @@ impl Default for OrderBook {
             resync_replay_proof_invalidated: false,
             resync_tick_size_fence: None,
             last_event_hash: None,
+            provisional_ws_prefixes: VecDeque::new(),
             verified_ws_hash_chain: VecDeque::new(),
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -781,6 +806,14 @@ impl OrderBook {
     /// replay after the REST snapshot while the public outcome remains fail-closed NotSynced.
     #[must_use]
     pub fn apply_price_change_checked(&mut self, event: &PriceChangeEvent) -> ApplyOutcome {
+        self.apply_price_change_checked_inner(event, true)
+    }
+
+    fn apply_price_change_checked_inner(
+        &mut self,
+        event: &PriceChangeEvent,
+        allow_intra_batch_prefix_proof: bool,
+    ) -> ApplyOutcome {
         if event.market != self.market {
             return ApplyOutcome::Ignored;
         }
@@ -800,6 +833,10 @@ impl OrderBook {
             SyncStateKind::Resyncing => return self.buffer_resync_delta(event),
             SyncStateKind::Synced | SyncStateKind::Pending => {}
         }
+        if !allow_intra_batch_prefix_proof {
+            self.provisional_ws_prefixes.clear();
+        }
+        let prefix_proof_created_at_ms = allow_intra_batch_prefix_proof.then(unix_timestamp_ms);
 
         if self.snapshot_is_older(&event.timestamp, self.timestamp.as_deref()) {
             let reason = DirtyReason::StaleEvent {
@@ -860,7 +897,7 @@ impl OrderBook {
             }
         };
         if crosses_pending_boundary {
-            let _ = self.settle_pending_batch();
+            let _ = self.settle_pending_batch(allow_intra_batch_prefix_proof);
             if !self.sync_state.is_synced() {
                 return self.buffer_resync_delta(event);
             }
@@ -869,6 +906,7 @@ impl OrderBook {
         let continuing_pending = matches!(self.sync_state, SyncState::Pending { .. });
         if !continuing_pending {
             self.pending_last_trade_candidates.clear();
+            self.provisional_ws_prefixes.clear();
         }
         for change in &event.price_changes {
             self.add_pending_last_trade_candidates(change.price);
@@ -905,6 +943,14 @@ impl OrderBook {
 
         if continuing_pending {
             self.counters.pending_batch_events += 1;
+            if allow_intra_batch_prefix_proof {
+                self.record_provisional_ws_prefix(
+                    &event.timestamp,
+                    &expected_hash,
+                    prefix_proof_created_at_ms
+                        .expect("live prefix proof captures its arrival timestamp"),
+                );
+            }
             self.sync_state = SyncState::Pending {
                 timestamp: event.timestamp.clone(),
                 expected_hash,
@@ -921,8 +967,16 @@ impl OrderBook {
                 hash,
                 last_trade_price,
             } => {
+                let selected_last_trade_price = last_trade_price.or(self.last_trade_price);
                 self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
+                if allow_intra_batch_prefix_proof {
+                    self.promote_provisional_ws_prefixes(
+                        &event.timestamp,
+                        selected_last_trade_price,
+                        &hash,
+                    );
+                }
                 self.set_synced(hash, VerificationOrigin::WsDelta);
                 ApplyOutcome::Applied {
                     levels: matching_count,
@@ -931,6 +985,14 @@ impl OrderBook {
             }
             HashResolution::Mismatched { .. } => {
                 self.counters.pending_batch_events += 1;
+                if allow_intra_batch_prefix_proof {
+                    self.record_provisional_ws_prefix(
+                        &event.timestamp,
+                        &expected_hash,
+                        prefix_proof_created_at_ms
+                            .expect("live prefix proof captures its arrival timestamp"),
+                    );
+                }
                 self.sync_state = SyncState::Pending {
                     timestamp: event.timestamp.clone(),
                     expected_hash,
@@ -1059,7 +1121,7 @@ impl OrderBook {
             return BatchFinalizeOutcome::NoPending;
         }
         self.counters.pending_batch_flushes += 1;
-        self.settle_pending_batch()
+        self.settle_pending_batch(true)
     }
 
     /// Returns how long the current batch has been quiet, or `None` when no batch is pending.
@@ -1096,6 +1158,7 @@ impl OrderBook {
     /// Re-marking an already Dirty book preserves the original reason and start time, so metrics
     /// measure one continuous unsafe interval and root-cause evidence is not overwritten.
     pub fn mark_dirty(&mut self, reason: DirtyReason) {
+        self.provisional_ws_prefixes.clear();
         if matches!(&reason, DirtyReason::Disconnected) {
             self.invalidate_resync_replay_proof();
         }
@@ -1152,6 +1215,7 @@ impl OrderBook {
     /// snapshot can clear the invalidation fence.
     pub fn invalidate_resync_replay_proof(&mut self) {
         self.resync_replay_proof_invalidated = true;
+        self.provisional_ws_prefixes.clear();
         self.verified_ws_hash_chain.clear();
     }
 
@@ -1400,6 +1464,23 @@ impl OrderBook {
         reference_hash: &str,
         current_hash: &str,
     ) -> bool {
+        self.rest_hash_is_prior_verified_ws_state_at(
+            timestamp,
+            reference_hash,
+            current_hash,
+            unix_timestamp_ms(),
+        )
+    }
+
+    /// Deterministic-clock variant of [`Self::rest_hash_is_prior_verified_ws_state`].
+    #[must_use]
+    pub fn rest_hash_is_prior_verified_ws_state_at(
+        &self,
+        timestamp: &str,
+        reference_hash: &str,
+        current_hash: &str,
+        checked_at_ms: u64,
+    ) -> bool {
         let Some(tail) = self.verified_ws_hash_chain.back() else {
             return false;
         };
@@ -1413,7 +1494,11 @@ impl OrderBook {
         self.verified_ws_hash_chain
             .iter()
             .take(self.verified_ws_hash_chain.len().saturating_sub(1))
-            .any(|entry| entry.timestamp == timestamp && entry.hash == reference_hash)
+            .any(|entry| {
+                entry.timestamp == timestamp
+                    && entry.hash == reference_hash
+                    && ws_hash_proof_is_valid_at(entry, checked_at_ms)
+            })
     }
 
     /// Fails closed after a persistent REST disagreement if the audit capture is still current.
@@ -1686,6 +1771,8 @@ impl OrderBook {
             self.verified_ws_hash_chain.push_back(VerifiedWsHashEntry {
                 timestamp: snapshot_timestamp.clone(),
                 hash: snapshot_hash.to_owned(),
+                proof_created_at_ms: None,
+                valid_until_ms: None,
             });
         }
 
@@ -1701,13 +1788,13 @@ impl OrderBook {
                         if index <= cutoff {
                             continue;
                         }
-                        self.apply_price_change_checked(event)
+                        self.apply_price_change_checked_inner(event, false)
                     } else {
                         match compare_timestamps(&event.timestamp, &snapshot_timestamp) {
                             Some(Ordering::Less) => continue,
                             Some(Ordering::Equal) if snapshot_matches_observed_hash => continue,
                             Some(Ordering::Equal | Ordering::Greater) => {
-                                self.apply_price_change_checked(event)
+                                self.apply_price_change_checked_inner(event, false)
                             }
                             None => unreachable!("unknown timestamp order was rejected above"),
                         }
@@ -1730,7 +1817,7 @@ impl OrderBook {
 
         if rollback_replay_target.is_some() && matches!(self.sync_state, SyncState::Pending { .. })
         {
-            let _ = self.settle_pending_batch();
+            let _ = self.settle_pending_batch(false);
         }
 
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
@@ -1820,6 +1907,7 @@ impl OrderBook {
     }
 
     fn install_snapshot(&mut self, snapshot: &(impl BookSnapshot + ?Sized)) {
+        self.provisional_ws_prefixes.clear();
         let same_instrument =
             self.asset_id == snapshot.asset_id() && self.market == snapshot.market();
         let retained_min_order_size = same_instrument.then_some(self.min_order_size).flatten();
@@ -1915,7 +2003,10 @@ impl OrderBook {
         }
     }
 
-    fn settle_pending_batch(&mut self) -> BatchFinalizeOutcome {
+    fn settle_pending_batch(
+        &mut self,
+        allow_intra_batch_prefix_proof: bool,
+    ) -> BatchFinalizeOutcome {
         let (timestamp, expected_hash) = match &self.sync_state {
             SyncState::Pending {
                 timestamp,
@@ -1933,8 +2024,18 @@ impl OrderBook {
                 hash,
                 last_trade_price,
             } => {
+                let selected_last_trade_price = last_trade_price.or(self.last_trade_price);
                 self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
+                if allow_intra_batch_prefix_proof {
+                    self.promote_provisional_ws_prefixes(
+                        &timestamp,
+                        selected_last_trade_price,
+                        &hash,
+                    );
+                } else {
+                    self.provisional_ws_prefixes.clear();
+                }
                 self.set_synced(hash.clone(), VerificationOrigin::WsDelta);
                 BatchFinalizeOutcome::Verified { hash }
             }
@@ -2164,6 +2265,99 @@ impl OrderBook {
         }
     }
 
+    fn record_provisional_ws_prefix(
+        &mut self,
+        timestamp: &str,
+        expected_hash: &str,
+        proof_created_at_ms: u64,
+    ) {
+        let Some(valid_until_ms) = proof_created_at_ms.checked_add(INTRA_BATCH_PREFIX_PROOF_TTL_MS)
+        else {
+            return;
+        };
+        let mut last_trade_prices = Vec::new();
+        if let Some(current) = self.last_trade_price {
+            Self::push_unique_wire_last_trade(&mut last_trade_prices, current);
+        }
+        for &candidate in self
+            .pending_last_trade_candidates
+            .iter()
+            .chain(&self.announced_last_trade_candidates)
+        {
+            Self::push_unique_wire_last_trade(&mut last_trade_prices, candidate);
+        }
+
+        let candidates = last_trade_prices
+            .into_iter()
+            .filter_map(|last_trade_price| {
+                let hash = self
+                    .calculate_hash_with_last_trade_price(last_trade_price)
+                    .ok()?;
+                (hash != expected_hash).then_some(ProvisionalWsPrefixHash {
+                    last_trade_price,
+                    hash,
+                })
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return;
+        }
+
+        if self
+            .provisional_ws_prefixes
+            .back()
+            .is_some_and(|prefix| prefix.timestamp == timestamp && prefix.candidates == candidates)
+        {
+            return;
+        }
+        let prefix = ProvisionalWsPrefix {
+            timestamp: timestamp.to_owned(),
+            candidates,
+            proof_created_at_ms,
+            valid_until_ms,
+        };
+        if self.provisional_ws_prefixes.len() >= VERIFIED_WS_HASH_CHAIN_CAPACITY {
+            self.provisional_ws_prefixes.pop_front();
+        }
+        self.provisional_ws_prefixes.push_back(prefix);
+    }
+
+    fn promote_provisional_ws_prefixes(
+        &mut self,
+        timestamp: &str,
+        selected_last_trade_price: Option<LastTradePrice>,
+        final_hash: &str,
+    ) {
+        let prefixes = std::mem::take(&mut self.provisional_ws_prefixes);
+        let Some(selected_last_trade_price) = selected_last_trade_price else {
+            return;
+        };
+        let now_ms = unix_timestamp_ms();
+        for prefix in prefixes {
+            if prefix.timestamp != timestamp
+                || now_ms < prefix.proof_created_at_ms
+                || now_ms >= prefix.valid_until_ms
+            {
+                continue;
+            }
+            let Some(candidate) = prefix.candidates.iter().find(|candidate| {
+                candidate
+                    .last_trade_price
+                    .wire_eq(selected_last_trade_price)
+            }) else {
+                continue;
+            };
+            if candidate.hash != final_hash {
+                self.append_verified_ws_hash(
+                    timestamp,
+                    &candidate.hash,
+                    Some(prefix.proof_created_at_ms),
+                    Some(prefix.valid_until_ms),
+                );
+            }
+        }
+    }
+
     fn commit_hash_match(&mut self, last_trade_price: Option<LastTradePrice>) {
         self.pending_last_trade_candidates.clear();
         if let Some(last_trade_price) = last_trade_price {
@@ -2176,30 +2370,47 @@ impl OrderBook {
         if origin == VerificationOrigin::Snapshot {
             self.verified_ws_hash_chain.clear();
         } else if let Some(timestamp) = self.timestamp.clone() {
-            if self
-                .verified_ws_hash_chain
-                .back()
-                .is_some_and(|entry| entry.timestamp != timestamp)
-            {
-                self.verified_ws_hash_chain.clear();
-            }
-            let is_duplicate = self
-                .verified_ws_hash_chain
-                .back()
-                .is_some_and(|entry| entry.timestamp == timestamp && entry.hash == hash);
-            if !is_duplicate {
-                if self.verified_ws_hash_chain.len() >= VERIFIED_WS_HASH_CHAIN_CAPACITY {
-                    self.verified_ws_hash_chain.pop_front();
-                }
-                self.verified_ws_hash_chain.push_back(VerifiedWsHashEntry {
-                    timestamp,
-                    hash: hash.clone(),
-                });
-            }
+            self.append_verified_ws_hash(&timestamp, &hash, None, None);
         }
         self.sync_state = SyncState::Synced {
             last_verified_hash: hash,
         };
+    }
+
+    fn append_verified_ws_hash(
+        &mut self,
+        timestamp: &str,
+        hash: &str,
+        proof_created_at_ms: Option<u64>,
+        valid_until_ms: Option<u64>,
+    ) {
+        if self
+            .verified_ws_hash_chain
+            .back()
+            .is_some_and(|entry| entry.timestamp != timestamp)
+        {
+            self.verified_ws_hash_chain.clear();
+        }
+        if let Some(entry) = self
+            .verified_ws_hash_chain
+            .back_mut()
+            .filter(|entry| entry.timestamp == timestamp && entry.hash == hash)
+        {
+            if proof_created_at_ms.is_none() && valid_until_ms.is_none() {
+                entry.proof_created_at_ms = None;
+                entry.valid_until_ms = None;
+            }
+            return;
+        }
+        if self.verified_ws_hash_chain.len() >= VERIFIED_WS_HASH_CHAIN_CAPACITY {
+            self.verified_ws_hash_chain.pop_front();
+        }
+        self.verified_ws_hash_chain.push_back(VerifiedWsHashEntry {
+            timestamp: timestamp.to_owned(),
+            hash: hash.to_owned(),
+            proof_created_at_ms,
+            valid_until_ms,
+        });
     }
 
     fn add_pending_last_trade_candidates(&mut self, price: Price) {
@@ -2210,6 +2421,18 @@ impl OrderBook {
 
     fn push_unique_candidate(candidates: &mut Vec<LastTradePrice>, candidate: LastTradePrice) {
         if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+
+    fn push_unique_wire_last_trade(
+        candidates: &mut Vec<LastTradePrice>,
+        candidate: LastTradePrice,
+    ) {
+        if !candidates
+            .iter()
+            .any(|existing| existing.wire_eq(candidate))
+        {
             candidates.push(candidate);
         }
     }
@@ -2225,6 +2448,26 @@ impl OrderBook {
 
 fn non_empty_hash(hash: Option<&str>) -> Option<&str> {
     hash.filter(|value| !value.is_empty())
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn ws_hash_proof_is_valid_at(entry: &VerifiedWsHashEntry, checked_at_ms: u64) -> bool {
+    match (entry.proof_created_at_ms, entry.valid_until_ms) {
+        (None, None) => true,
+        (Some(created_at_ms), Some(valid_until_ms)) => {
+            valid_until_ms.checked_sub(created_at_ms) == Some(INTRA_BATCH_PREFIX_PROOF_TTL_MS)
+                && created_at_ms <= checked_at_ms
+                && checked_at_ms < valid_until_ms
+        }
+        (None, Some(_)) | (Some(_), None) => false,
+    }
 }
 
 /// Compares numeric millisecond or canonical ISO-8601 exchange timestamps without guessing.
@@ -2756,6 +2999,315 @@ mod tests {
             BatchFinalizeOutcome::NoPending
         );
         assert_eq!(book.counters().pending_batch_flushes, 1);
+    }
+
+    #[test]
+    fn verified_batch_promotes_calculated_intra_batch_prefixes_in_arrival_order() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        let mut third = change("110", "0.5", "12", Side::Buy, None);
+
+        apply_unchecked(&mut authority, &first);
+        let first_prefix_hash = authority.calculate_hash().unwrap();
+        apply_unchecked(&mut authority, &second);
+        let second_prefix_hash = authority.calculate_hash().unwrap();
+        apply_unchecked(&mut authority, &third);
+        let final_hash = authority.calculate_hash().unwrap();
+        for event in [&mut first, &mut second, &mut third] {
+            event.price_changes[0].hash = Some(final_hash.clone());
+        }
+
+        for event in [&first, &second, &third] {
+            assert_eq!(
+                book.apply_price_change_checked(event),
+                ApplyOutcome::Applied {
+                    levels: 1,
+                    verified: false,
+                }
+            );
+        }
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: final_hash.clone(),
+            }
+        );
+        let chain = book.verified_ws_hash_chain();
+        assert_eq!(
+            chain
+                .iter()
+                .map(|entry| entry.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                first_prefix_hash.as_str(),
+                second_prefix_hash.as_str(),
+                final_hash.as_str(),
+            ]
+        );
+        let first_created_at = chain[0].proof_created_at_ms.unwrap();
+        let first_valid_until = chain[0].valid_until_ms.unwrap();
+        assert_eq!(
+            first_valid_until - first_created_at,
+            INTRA_BATCH_PREFIX_PROOF_TTL_MS
+        );
+        assert!(chain[1].proof_created_at_ms.is_some());
+        assert!(chain[1].valid_until_ms.is_some());
+        assert_eq!(chain[2].proof_created_at_ms, None);
+        assert_eq!(chain[2].valid_until_ms, None);
+        assert!(book.rest_hash_is_prior_verified_ws_state("110", &first_prefix_hash, &final_hash,));
+        assert!(book.rest_hash_is_prior_verified_ws_state("110", &second_prefix_hash, &final_hash,));
+        assert!(book.rest_hash_is_prior_verified_ws_state_at(
+            "110",
+            &first_prefix_hash,
+            &final_hash,
+            first_valid_until - 1,
+        ));
+        assert!(!book.rest_hash_is_prior_verified_ws_state_at(
+            "110",
+            &first_prefix_hash,
+            &final_hash,
+            first_valid_until,
+        ));
+    }
+
+    #[test]
+    fn failed_batch_discards_provisional_prefixes_without_authorizing_rest() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut received = change("110", "0.4", "11", Side::Buy, None);
+        let dropped = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &received);
+        let provisional_hash = authority.calculate_hash().unwrap();
+        apply_unchecked(&mut authority, &dropped);
+        let unreachable_final_hash = authority.calculate_hash().unwrap();
+        received.price_changes[0].hash = Some(unreachable_final_hash.clone());
+
+        assert!(matches!(
+            book.apply_price_change_checked(&received),
+            ApplyOutcome::Applied {
+                verified: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Failed {
+                reason: DirtyReason::HashMismatch { .. }
+            }
+        ));
+        assert!(book.provisional_ws_prefixes.is_empty());
+        assert!(book.verified_ws_hash_chain().is_empty());
+        assert!(!book.rest_hash_is_prior_verified_ws_state(
+            "110",
+            &provisional_hash,
+            &unreachable_final_hash,
+        ));
+    }
+
+    #[test]
+    fn delayed_batch_finalization_never_renews_an_expired_prefix() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        let prefix_hash = authority.calculate_hash().unwrap();
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert!(!book.provisional_ws_prefixes.is_empty());
+        let expired_at_ms = unix_timestamp_ms();
+        for prefix in &mut book.provisional_ws_prefixes {
+            prefix.proof_created_at_ms =
+                expired_at_ms.saturating_sub(INTRA_BATCH_PREFIX_PROOF_TTL_MS);
+            prefix.valid_until_ms = expired_at_ms;
+        }
+
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: final_hash.clone(),
+            }
+        );
+        assert_eq!(
+            book.verified_ws_hash_chain()
+                .iter()
+                .map(|entry| entry.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![final_hash.as_str()]
+        );
+        assert!(!book.rest_hash_is_prior_verified_ws_state_at(
+            "110",
+            &prefix_hash,
+            &final_hash,
+            expired_at_ms,
+        ));
+    }
+
+    #[test]
+    fn adjacent_duplicate_prefix_keeps_earliest_deadline_and_strong_proof_upgrades_it() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let hash = "1111111111111111111111111111111111111111";
+        book.append_verified_ws_hash("110", hash, Some(100), Some(5_100));
+        book.append_verified_ws_hash("110", hash, Some(200), Some(5_200));
+
+        assert_eq!(book.verified_ws_hash_chain().len(), 1);
+        assert_eq!(
+            book.verified_ws_hash_chain()[0].proof_created_at_ms,
+            Some(100)
+        );
+        assert_eq!(book.verified_ws_hash_chain()[0].valid_until_ms, Some(5_100));
+
+        book.append_verified_ws_hash("110", hash, None, None);
+        assert_eq!(book.verified_ws_hash_chain().len(), 1);
+        assert_eq!(book.verified_ws_hash_chain()[0].proof_created_at_ms, None);
+        assert_eq!(book.verified_ws_hash_chain()[0].valid_until_ms, None);
+    }
+
+    #[test]
+    fn provisional_prefixes_clear_on_missing_hash_snapshot_disconnect_and_invalidation() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut pending = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = pending.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash);
+        let _ = pending.apply_price_change_checked(&first);
+        let _ = pending.apply_price_change_checked(&second);
+        assert!(!pending.provisional_ws_prefixes.is_empty());
+
+        let mut missing_hash = pending.clone();
+        let _ =
+            missing_hash.apply_price_change_checked(&change("110", "0.5", "12", Side::Buy, None));
+        assert!(missing_hash.provisional_ws_prefixes.is_empty());
+        assert!(matches!(missing_hash.sync_state(), SyncState::Dirty { .. }));
+
+        let mut disconnected = pending.clone();
+        disconnected.mark_dirty(DirtyReason::Disconnected);
+        assert!(disconnected.provisional_ws_prefixes.is_empty());
+        assert!(disconnected.verified_ws_hash_chain().is_empty());
+
+        let mut invalidated = pending.clone();
+        invalidated.invalidate_resync_replay_proof();
+        assert!(invalidated.provisional_ws_prefixes.is_empty());
+        assert!(invalidated.verified_ws_hash_chain().is_empty());
+
+        let replacement =
+            signed_snapshot("120", vec![level("0.5", "50")], vec![level("0.6", "60")]);
+        assert!(matches!(
+            pending.apply_book_snapshot_checked(&replacement),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(pending.provisional_ws_prefixes.is_empty());
+        assert!(pending.verified_ws_hash_chain().is_empty());
+    }
+
+    #[test]
+    fn intra_batch_prefixes_use_only_the_final_selected_last_trade_wire_value() {
+        let mut initial =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        initial.last_trade_price = Some(price("0.160").into());
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        let mut authority = book.clone();
+        let mut first = PriceChangeEvent {
+            market: "market-a".to_owned(),
+            price_changes: vec![
+                PriceChange {
+                    asset_id: "asset-a".to_owned(),
+                    price: price("0.4"),
+                    size: size("11"),
+                    side: Side::Buy,
+                    hash: None,
+                    best_bid: None,
+                    best_ask: None,
+                },
+                PriceChange {
+                    asset_id: "asset-b".to_owned(),
+                    price: price("0.83"),
+                    size: size("11"),
+                    side: Side::Sell,
+                    hash: Some("sibling-hash".to_owned()),
+                    best_bid: None,
+                    best_ask: None,
+                },
+            ],
+            timestamp: "110".to_owned(),
+        };
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+
+        apply_unchecked(&mut authority, &first);
+        let initial_metadata_prefix = authority.calculate_hash().unwrap();
+        authority.last_trade_price = Some(price("0.830").into());
+        let selected_metadata_prefix = authority.calculate_hash().unwrap();
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: final_hash.clone(),
+            }
+        );
+        let chain = book.verified_ws_hash_chain();
+        assert_eq!(
+            chain
+                .iter()
+                .map(|entry| entry.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![selected_metadata_prefix.as_str(), final_hash.as_str()]
+        );
+        assert!(chain[0].proof_created_at_ms.is_some());
+        assert!(chain[0].valid_until_ms.is_some());
+        assert_eq!(chain[1].proof_created_at_ms, None);
+        assert_eq!(chain[1].valid_until_ms, None);
+        assert!(book.rest_hash_is_prior_verified_ws_state(
+            "110",
+            &selected_metadata_prefix,
+            &final_hash,
+        ));
+        assert!(!book.rest_hash_is_prior_verified_ws_state(
+            "110",
+            &initial_metadata_prefix,
+            &final_hash,
+        ));
+        assert!(book
+            .last_trade_price_wire()
+            .is_some_and(|value| value.wire_eq(price("0.830").into())));
     }
 
     #[test]
@@ -3747,6 +4299,8 @@ mod tests {
             &VecDeque::from([VerifiedWsHashEntry {
                 timestamp: "110".to_owned(),
                 hash: caught_up.hash.clone(),
+                proof_created_at_ms: None,
+                valid_until_ms: None,
             }])
         );
         assert!(!book.rest_hash_is_prior_verified_ws_state("110", &recovery.hash, &caught_up.hash));
@@ -3779,14 +4333,90 @@ mod tests {
                 VerifiedWsHashEntry {
                     timestamp: "110".to_owned(),
                     hash: after_first.hash,
+                    proof_created_at_ms: None,
+                    valid_until_ms: None,
                 },
                 VerifiedWsHashEntry {
                     timestamp: "110".to_owned(),
                     hash: second_hash.clone(),
+                    proof_created_at_ms: None,
+                    valid_until_ms: None,
                 },
             ])
         );
         assert!(book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+    }
+
+    #[test]
+    fn resync_replay_never_mints_fresh_intra_batch_prefix_proof() {
+        let initial = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut cutoff = change("110", "0.35", "9", Side::Buy, None);
+        apply_unchecked(&mut authority, &cutoff);
+        let cutoff_hash = authority.calculate_hash().unwrap();
+        cutoff.price_changes[0].hash = Some(cutoff_hash.clone());
+        let mut after_cutoff = initial.clone();
+        after_cutoff.timestamp = "110".to_owned();
+        after_cutoff.bids = vec![level("0.35", "9"), level("0.3", "10"), level("0.2", "20")];
+        after_cutoff.hash = cutoff_hash.clone();
+        assert_eq!(
+            generate_orderbook_summary_hash(&after_cutoff).unwrap(),
+            cutoff_hash
+        );
+
+        let mut first_fragment = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &first_fragment);
+        let replay_prefix_hash = authority.calculate_hash().unwrap();
+        let mut final_fragment = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &final_fragment);
+        let final_hash = authority.calculate_hash().unwrap();
+        first_fragment.price_changes[0].hash = Some(final_hash.clone());
+        final_fragment.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&cutoff);
+        let _ = book.apply_price_change_checked(&first_fragment);
+        let _ = book.apply_price_change_checked(&final_fragment);
+        assert!(matches!(
+            book.complete_resync(&after_cutoff),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+        assert!(book.provisional_ws_prefixes.is_empty());
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: final_hash.clone(),
+            }
+        );
+        assert_eq!(
+            book.verified_ws_hash_chain()
+                .iter()
+                .map(|entry| (
+                    entry.hash.as_str(),
+                    entry.proof_created_at_ms,
+                    entry.valid_until_ms,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (cutoff_hash.as_str(), None, None),
+                (final_hash.as_str(), None, None),
+            ]
+        );
+        assert!(!book.rest_hash_is_prior_verified_ws_state(
+            "110",
+            &replay_prefix_hash,
+            &final_hash,
+        ));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pm_marketdata::{source_catalog_key, RedisCatalogDocument};
+use pm_marketdata::{redis::REDIS_VIEW_SCHEMA_VERSION, source_catalog_key, RedisCatalogDocument};
 use pm_validator::{
     ClobBookReader, ClobBookReaderConfig, MirrorValidator, RedisViewReaderClient, ValidatorConfig,
 };
@@ -471,7 +471,7 @@ fn validate_catalog(
     config: &Config,
     catalog: RedisCatalogDocument,
 ) -> Result<RedisCatalogDocument, String> {
-    if catalog.schema_version != 1 {
+    if catalog.schema_version != REDIS_VIEW_SCHEMA_VERSION {
         return Err(format!(
             "unsupported catalog schema {}",
             catalog.schema_version
@@ -817,7 +817,7 @@ mod tests {
         second_asset: &str,
     ) -> RedisCatalogDocument {
         RedisCatalogDocument {
-            schema_version: 1,
+            schema_version: REDIS_VIEW_SCHEMA_VERSION,
             source: "crypto-hourly".to_owned(),
             published_at_ms,
             markets: vec![catalog_market(condition_id, first_asset, second_asset)],
@@ -840,12 +840,15 @@ mod tests {
         let mut config = Config::load().expect("defaults are valid");
         config.publication_freshness = Duration::from_millis(100);
         let current = RedisCatalogDocument {
-            schema_version: 1,
+            schema_version: REDIS_VIEW_SCHEMA_VERSION,
             source: config.source.clone(),
             published_at_ms: unix_timestamp_ms(),
             markets: Vec::new(),
         };
         assert!(validate_catalog(&config, current.clone()).is_ok());
+        let mut old_schema = current.clone();
+        old_schema.schema_version = 1;
+        assert!(validate_catalog(&config, old_schema).is_err());
         let mut wrong = current.clone();
         wrong.source = "daily-temperature".to_owned();
         assert!(validate_catalog(&config, wrong).is_err());
@@ -857,7 +860,7 @@ mod tests {
     #[test]
     fn catalog_counts_outcomes_and_prunes_retired_comparisons() {
         let catalog = RedisCatalogDocument {
-            schema_version: 1,
+            schema_version: REDIS_VIEW_SCHEMA_VERSION,
             source: "crypto-hourly".to_owned(),
             published_at_ms: unix_timestamp_ms(),
             markets: vec![
@@ -885,7 +888,7 @@ mod tests {
     #[test]
     fn catalog_cache_rejects_late_older_or_ambiguous_same_timestamp_values() {
         let current = RedisCatalogDocument {
-            schema_version: 1,
+            schema_version: REDIS_VIEW_SCHEMA_VERSION,
             source: "crypto-hourly".to_owned(),
             published_at_ms: 200,
             markets: vec![catalog_market("current", "active-a", "active-b")],

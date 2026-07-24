@@ -25,7 +25,7 @@ use crate::metrics::MetricsHandle;
 use crate::ws::SharedBookSet;
 
 /// Schema version embedded in every v2 JSON materialized view.
-pub const REDIS_VIEW_SCHEMA_VERSION: u8 = 1;
+pub const REDIS_VIEW_SCHEMA_VERSION: u8 = 2;
 
 /// Redis key for one asset's top-of-book and consistency state.
 #[must_use]
@@ -236,7 +236,7 @@ pub struct RedisSnapshotDocument {
     pub sync_state: RedisSyncState,
     /// Full-book hash verified by `pm-orderbook`.
     pub last_verified_hash: String,
-    /// Current-session same-timestamp verified WS delta chain used to identify REST prefixes.
+    /// Current-session same-timestamp strong and time-bounded WS lineage for REST prefixes.
     pub verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
     /// Bids from best price to worst price.
     pub bids: Vec<BookLevel>,

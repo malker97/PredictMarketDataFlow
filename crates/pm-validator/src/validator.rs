@@ -3,7 +3,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
-use pm_orderbook::{generate_orderbook_summary_hash, VERIFIED_WS_HASH_CHAIN_CAPACITY};
+use pm_orderbook::{
+    generate_orderbook_summary_hash, INTRA_BATCH_PREFIX_PROOF_TTL_MS,
+    VERIFIED_WS_HASH_CHAIN_CAPACITY,
+};
 use thiserror::Error;
 
 use crate::clients::{RedisViewPayload, RedisViewReader, RestBookReader};
@@ -323,11 +326,19 @@ where
         let verified_chain_has_no_adjacent_duplicates = snapshot
             .verified_ws_hash_chain
             .windows(2)
-            .all(|pair| pair[0] != pair[1]);
+            .all(|pair| pair[0].timestamp != pair[1].timestamp || pair[0].hash != pair[1].hash);
         let verified_chain_tail_matches_current = snapshot
             .verified_ws_hash_chain
             .last()
             .is_none_or(|entry| entry.hash == snapshot.last_verified_hash);
+        let verified_chain_proof_metadata_valid = snapshot
+            .verified_ws_hash_chain
+            .iter()
+            .all(|entry| ws_hash_proof_metadata_is_valid(entry, snapshot.published_at_ms));
+        let verified_chain_tail_is_strong =
+            snapshot.verified_ws_hash_chain.last().is_none_or(|entry| {
+                entry.proof_created_at_ms.is_none() && entry.valid_until_ms.is_none()
+            });
 
         let mut view_invariant_failed = false;
         let mut invariant = |condition: bool, reason: &'static str| {
@@ -390,6 +401,14 @@ where
         invariant(
             verified_chain_tail_matches_current,
             "verified_ws_hash_chain_tail_mismatch",
+        );
+        invariant(
+            verified_chain_proof_metadata_valid,
+            "verified_ws_hash_chain_proof_metadata_invalid",
+        );
+        invariant(
+            verified_chain_tail_is_strong,
+            "verified_ws_hash_chain_tail_not_strong",
         );
         invariant(duplicate_view_bids.is_empty(), "view_duplicate_bid_price");
         invariant(duplicate_view_asks.is_empty(), "view_duplicate_ask_price");
@@ -568,7 +587,8 @@ where
                 || view_best_ask != rest_best_ask
                 || outcome.hashes.all_three_match != Some(true);
             if content_mismatch {
-                if rest_hash_is_strict_prior_verified_ws_state(&snapshot, &rest.hash) {
+                if rest_hash_is_strict_prior_verified_ws_state(&snapshot, &rest.hash, checked_at_ms)
+                {
                     outcome.content_comparison = ContentComparison::ReferenceStale;
                     push_reason(
                         &mut outcome.reason_codes,
@@ -793,13 +813,42 @@ fn is_lowercase_sha1(hash: &str) -> bool {
 fn rest_hash_is_strict_prior_verified_ws_state(
     snapshot: &ViewSnapshotDocument,
     rest_hash: &str,
+    checked_at_ms: u64,
 ) -> bool {
     rest_hash != snapshot.last_verified_hash
         && snapshot
             .verified_ws_hash_chain
             .iter()
             .take(snapshot.verified_ws_hash_chain.len().saturating_sub(1))
-            .any(|entry| entry.hash == rest_hash)
+            .any(|entry| entry.hash == rest_hash && ws_hash_proof_is_valid_at(entry, checked_at_ms))
+}
+
+fn ws_hash_proof_metadata_is_valid(
+    entry: &crate::model::VerifiedWsHashEntry,
+    published_at_ms: u64,
+) -> bool {
+    match (entry.proof_created_at_ms, entry.valid_until_ms) {
+        (None, None) => true,
+        (Some(created_at_ms), Some(valid_until_ms)) => {
+            created_at_ms <= published_at_ms
+                && valid_until_ms.checked_sub(created_at_ms)
+                    == Some(INTRA_BATCH_PREFIX_PROOF_TTL_MS)
+        }
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
+fn ws_hash_proof_is_valid_at(
+    entry: &crate::model::VerifiedWsHashEntry,
+    checked_at_ms: u64,
+) -> bool {
+    match (entry.proof_created_at_ms, entry.valid_until_ms) {
+        (None, None) => true,
+        (Some(created_at_ms), Some(valid_until_ms)) => {
+            created_at_ms <= checked_at_ms && checked_at_ms < valid_until_ms
+        }
+        (None, Some(_)) | (Some(_), None) => false,
+    }
 }
 
 fn push_reason(reasons: &mut Vec<String>, reason: &str) {

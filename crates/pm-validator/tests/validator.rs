@@ -12,7 +12,7 @@ use pm_validator::{
     RedisViewPayload, RedisViewReadFuture, RedisViewReader, ReportKind, RestBookReadError,
     RestBookReadFuture, RestBookReader, StateTransition, SummaryReport, ValidationOutcome,
     ValidatorConfig, ValidatorConfigError, Verdict, DEFAULT_EXCHANGE_FRESHNESS_MS,
-    DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS,
+    DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS, VIEW_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -145,7 +145,7 @@ fn synced_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPaylo
     RedisViewPayload {
         top_json: Some(
             json!({
-                "schema_version": 1,
+                "schema_version": VIEW_SCHEMA_VERSION,
                 "view_version": 42,
                 "asset_id": book.asset_id,
                 "condition_id": book.market,
@@ -163,7 +163,7 @@ fn synced_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPaylo
         ),
         snapshot_json: Some(
             json!({
-                "schema_version": 1,
+                "schema_version": VIEW_SCHEMA_VERSION,
                 "view_version": 42,
                 "asset_id": book.asset_id,
                 "condition_id": book.market,
@@ -434,6 +434,41 @@ async fn same_timestamp_rest_hash_at_strictly_prior_chain_entry_is_reference_sta
 }
 
 #[tokio::test]
+async fn derived_prefix_matches_before_but_not_at_its_exclusive_deadline() {
+    let rest = signed_book(10_000, "9");
+    let current = signed_book(10_000, "7");
+    let mut view = synced_view(&current, 10_050);
+    set_verified_ws_hash_chain(
+        &mut view,
+        json!([
+            {
+                "timestamp": rest.timestamp,
+                "hash": rest.hash,
+                "proof_created_at_ms": 10_000,
+                "valid_until_ms": 15_000,
+            },
+            {"timestamp": current.timestamp, "hash": current.hash},
+        ]),
+    );
+
+    let before = validator(Ok(view.clone()), Ok(rest.clone()), 10_000, 200)
+        .validate_asset_at(ASSET, 14_999)
+        .await;
+    assert_eq!(before.verdict, Verdict::ReferenceStale);
+    assert_eq!(before.content_comparison, ContentComparison::ReferenceStale);
+
+    let at_deadline = validator(Ok(view), Ok(rest), 10_000, 200)
+        .validate_asset_at(ASSET, 15_000)
+        .await;
+    assert_eq!(at_deadline.verdict, Verdict::Drift);
+    assert_eq!(at_deadline.content_comparison, ContentComparison::Mismatch);
+    assert!(!at_deadline
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_hash_matches_prior_verified_ws_state"));
+}
+
+#[tokio::test]
 async fn stale_view_keeps_view_stale_verdict_when_content_proves_rest_prefix() {
     let rest = signed_book(10_000, "9");
     let current = signed_book(10_000, "7");
@@ -531,8 +566,70 @@ async fn malformed_verified_ws_hash_chain_fails_closed_before_prefix_classificat
             ]),
         ),
         (
+            "verified_ws_hash_chain_adjacent_duplicate",
+            json!([
+                {
+                    "timestamp": current.timestamp,
+                    "hash": rest.hash,
+                    "proof_created_at_ms": 10_000,
+                    "valid_until_ms": 15_000,
+                },
+                {
+                    "timestamp": current.timestamp,
+                    "hash": rest.hash,
+                    "proof_created_at_ms": 10_001,
+                    "valid_until_ms": 15_001,
+                },
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
             "verified_ws_hash_chain_tail_mismatch",
             json!([{"timestamp": current.timestamp, "hash": rest.hash}]),
+        ),
+        (
+            "verified_ws_hash_chain_proof_metadata_invalid",
+            json!([
+                {
+                    "timestamp": current.timestamp,
+                    "hash": rest.hash,
+                    "proof_created_at_ms": 10_000,
+                },
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
+            "verified_ws_hash_chain_proof_metadata_invalid",
+            json!([
+                {
+                    "timestamp": current.timestamp,
+                    "hash": rest.hash,
+                    "proof_created_at_ms": 10_000,
+                    "valid_until_ms": 14_999,
+                },
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
+            "verified_ws_hash_chain_proof_metadata_invalid",
+            json!([
+                {
+                    "timestamp": current.timestamp,
+                    "hash": rest.hash,
+                    "proof_created_at_ms": 10_051,
+                    "valid_until_ms": 15_051,
+                },
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
+            "verified_ws_hash_chain_tail_not_strong",
+            json!([{
+                "timestamp": current.timestamp,
+                "hash": current.hash,
+                "proof_created_at_ms": 10_000,
+                "valid_until_ms": 15_000,
+            }]),
         ),
     ];
 
@@ -1107,6 +1204,45 @@ async fn synced_top_with_missing_snapshot_is_drift_not_self_reported_dirty() {
         .reason_codes
         .iter()
         .any(|reason| reason == "synced_view_snapshot_unusable"));
+}
+
+#[tokio::test]
+async fn v1_top_and_snapshot_are_rejected_fail_closed() {
+    let book = signed_book(10_000, "9");
+
+    let mut old_top_view = synced_view(&book, 10_050);
+    let mut old_top: Value =
+        serde_json::from_str(old_top_view.top_json.as_deref().expect("top exists"))
+            .expect("valid top");
+    old_top["schema_version"] = json!(1);
+    old_top_view.top_json = Some(old_top.to_string());
+    let old_top_outcome = validator(Ok(old_top_view), Ok(book.clone()), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(old_top_outcome.verdict, Verdict::Unavailable);
+    assert!(old_top_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "unsupported_top_schema"));
+
+    let mut old_snapshot_view = synced_view(&book, 10_050);
+    let mut old_snapshot: Value = serde_json::from_str(
+        old_snapshot_view
+            .snapshot_json
+            .as_deref()
+            .expect("snapshot exists"),
+    )
+    .expect("valid snapshot");
+    old_snapshot["schema_version"] = json!(1);
+    old_snapshot_view.snapshot_json = Some(old_snapshot.to_string());
+    let old_snapshot_outcome = validator(Ok(old_snapshot_view), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(old_snapshot_outcome.verdict, Verdict::Unavailable);
+    assert!(old_snapshot_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "unsupported_snapshot_schema"));
 }
 
 #[tokio::test]

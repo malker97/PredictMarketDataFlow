@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Redis materialized-view schema understood by this validator.
-pub const VIEW_SCHEMA_VERSION: u8 = 1;
+pub const VIEW_SCHEMA_VERSION: u8 = 2;
 
 /// Synchronization state carried by the Redis top document.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -33,11 +33,19 @@ pub struct ViewTopDocument {
     pub spread: Option<Price>,
 }
 
-/// One arrival-ordered WS delta state retained after full-summary hash verification.
+/// One arrival-ordered WS state retained after full-summary hash authorization.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct VerifiedWsHashEntry {
+    /// Exchange timestamp shared by the retained state and current snapshot.
     pub timestamp: String,
+    /// Locally recomputed full-summary hash for the retained state.
     pub hash: String,
+    /// Prefix-arrival wall time for derived proof; absent for strong proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_created_at_ms: Option<u64>,
+    /// Exclusive derived-proof deadline; absent for strong proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<u64>,
 }
 
 /// Redis full snapshot document consumed only after its top passes the Synced gate.

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::events::{BookEvent, MarketEvent, PriceChange, PriceChangeEvent, Side};
 use pm_core::types::rest::OrderBookResponse;
@@ -14,7 +14,8 @@ use pm_marketdata::{
     RestRequestPacer, ResyncTrigger, SharedBookSet, SharedConnectionState, WsCommand,
 };
 use pm_orderbook::{
-    generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
+    generate_orderbook_summary_hash, ApplyOutcome, BatchFinalizeOutcome, DirtyReason, SyncState,
+    SyncStateKind,
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -282,7 +283,7 @@ async fn prior_same_timestamp_ws_hash_is_reference_stale_not_a_rollback() {
         ));
     }
 
-    let client = RepeatingClient::new([after_first]);
+    let client = RepeatingClient::new([after_first.clone()]);
     let observer = client.clone();
     let (worker, metrics, mut resync, mut commands) =
         worker(client, books.clone(), connected_state());
@@ -300,6 +301,90 @@ async fn prior_same_timestamp_ws_hash_is_reference_stale_not_a_rollback() {
     let book = guard.get("asset-a").unwrap();
     assert_eq!(book.sync_state().kind(), SyncStateKind::Synced);
     assert_eq!(book.calculate_hash().unwrap(), final_state.hash);
+}
+
+#[tokio::test]
+async fn batch_prefix_is_temporarily_reference_stale_then_expires_and_requests_repair() {
+    let initial = snapshot("100", "10", "20");
+    let after_first = snapshot("110", "11", "20");
+    let after_second = snapshot("110", "11", "21");
+    let final_state = snapshot("110", "12", "21");
+    let books = books_with_snapshot(&initial);
+    let valid_until_ms = {
+        let mut guard = books.write();
+        let book = guard.get_mut("asset-a").unwrap();
+        for event in [
+            change("110", Side::Buy, "11", &final_state.hash),
+            change("110", Side::Sell, "21", &final_state.hash),
+            change("110", Side::Buy, "12", &final_state.hash),
+        ] {
+            assert!(matches!(
+                book.apply_price_change_checked(&event),
+                ApplyOutcome::Applied {
+                    verified: false,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: final_state.hash.clone(),
+            }
+        );
+        assert_eq!(
+            book.verified_ws_hash_chain()
+                .iter()
+                .map(|entry| entry.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                after_first.hash.as_str(),
+                after_second.hash.as_str(),
+                final_state.hash.as_str(),
+            ]
+        );
+        book.verified_ws_hash_chain()[0]
+            .valid_until_ms
+            .expect("derived prefix must carry an exclusive deadline")
+    };
+
+    let client = RepeatingClient::new([after_first.clone()]);
+    let (worker, metrics, mut resync, mut commands) =
+        worker(client, books.clone(), connected_state());
+    let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+    let task = tokio::spawn(worker.run(shutdown_receiver));
+    wait_until(|| metrics.snapshot().rest_audit.reference_stale > 0).await;
+    assert!(resync.try_recv().is_err());
+    assert!(commands.try_recv().is_err());
+
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        valid_until_ms.saturating_sub(now_ms).saturating_add(10),
+    ))
+    .await;
+    wait_until(|| metrics.snapshot().rest_audit.repair_requested > 0).await;
+    shutdown_sender.send(true).unwrap();
+    let report = task.await.unwrap();
+
+    assert!(report.reference_stale >= 1);
+    assert!(report.persistent_mismatch >= 1);
+    assert!(report.repair_requested >= 1);
+    assert!(matches!(
+        resync.try_recv().expect("expired prefix must request recovery").trigger,
+        ResyncTrigger::PersistentRestAudit { rest_hash, .. }
+            if rest_hash == after_first.hash
+    ));
+    assert!(matches!(commands.try_recv(), Ok(WsCommand::ForceReconnect)));
+    assert!(matches!(
+        books.read().get("asset-a").unwrap().sync_state(),
+        SyncState::Dirty { .. }
+    ));
 }
 
 #[tokio::test]

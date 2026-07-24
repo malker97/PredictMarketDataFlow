@@ -77,17 +77,21 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.2d | eadfd9e | soak 绑定 marketdata process/release continuity；daily journal 永久 breach latch |
 | T1.3g | c6a6dac | resync equal-cutoff 保留 proof-carrying WS lineage；REST prefix 不再误判 DRIFT |
 | T3.5b | 8bad2f8 | dashboard 临近到期快刷、结束时间排序、per-asset REST single-flight |
-| T3.5c | 本提交 | VM dashboard-only 发布、真实浏览器与 10-round continuity 验收 |
+| T3.5c | 95ff283 | VM dashboard-only 发布、真实浏览器与 10-round continuity 验收 |
+| T3.5d | 4937a51 | dashboard 近到期 10ms 前端轮询试验（服务端 cache 仍为 500ms）|
+| T1.3h | 本提交 | 5 秒 intra-batch prefix proof、schema v2 fail-closed consumer |
 
-### 进行中
-- **T3.2c**：T1.3g release 已部署，新 strict 窗口从 `2026-07-24T17:36:56Z` 开始，绑定
-  validator run `1784914616393-57244` 与 marketdata PID 48788 / InvocationID
-  `fa5cc5e363d642fbbe6e82d43e5011f3`。T3.5c 只替换 dashboard 后，18:41–18:45 UTC 的
-  rounds 130–139 共 240 validations，10/10 完整、24/24 checked，raw `DRIFT=0`、
-  `CONTENT_MISMATCH=0`、`non_resync_true_drift_count=0`；marketdata/validator/proof continuity
-  全通过。滚动 strict verdict 仍会因单轮 race coverage 未满而按设计保持 `REVIEW`。最早满 24h 时间为
-  `2026-07-25T17:36:56Z`，届时再做 duration/cadence/WS/recorder/Redis/strict coverage 终验。
-  卡：`docs/tasks/T3.2c-crypto-only-soak-v4.md`。
+### 进行中 / 下一步
+- **T3.2c 旧窗口已失效**：从 `2026-07-24T17:36:56Z` 开始的 T1.3g strict 窗口后来累计
+  `DRIFT=2`、`CONTENT_MISMATCH=2`、`non_resync_true_drift_count=2`，不能在原起点继续计为
+  24h PASS。19:15 UTC 事件是旧 WS session 的真实 stale mirror，T2.3c 两次确认、重连和 full
+  dump 修复正确；21:58 UTC 事件是 REST 命中同一 WS batch 未单独广告的短时 prefix，属于证明
+  缺口。两起事件的 byte-level RCA 与第二起修复记录在 T1.3h 卡。
+- **待确认发布**：T1.3h 本地完整门禁和回放已通过，但 schema 从 v1 升到 v2，禁止只滚动一个
+  组件。获得用户明确确认后，按“先停旧 validator/dashboard → 切换 v2 marketdata → 确认 v2
+  catalog/top/snapshot → 启动 v2 validator/dashboard”的完整流程发布，同时把 T3.5d 10ms
+  dashboard 作为 canary；随后建立全新的 strict 24h soak 起点。当前 VM 服务未因本次 RCA/
+  本地修复重启。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -102,17 +106,18 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
-- **T3.2**：等待当前干净 BTC/ETH 窗口跑满 24h 并执行独立终验（见 §6）。
+- **T3.2**：T1.3h 完整发布后重开干净 BTC/ETH 窗口，跑满 24h 并执行独立终验（见 §6）。
 - **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **soak v4（当前）**：T1.3g commit `c6a6dac` 的 VM-native release 为
+- **soak v4（已失效，服务仍运行供观测）**：T1.3g commit `c6a6dac` 的 VM-native release 为
   `/home/zhengmao/releases/polymarket-20260724T170151Z-t13g`，manifest SHA256
   `3b734e8d6adc8eb3d732555c01e41d0a2d8d14aaefdc05582575050545cb32b9`。旧失败窗口完整归档到
   `~/soak/pre-t13g-20260724T170806Z/`；未清 Redis，daily-temperature 全程 inactive。动态
   catalog 在切换时为 12 markets / 24 assets，crypto/validator/dashboard 与 health/verdict
-  timers 均 active，dashboard 为 `http://192.168.50.110:8080`。
+  timers 均 active，dashboard 为 `http://192.168.50.110:8080`。该窗口后来累计两次非 resync
+  DRIFT，不能继续作为 24h 验收窗口；RCA 期间没有重启 marketdata/validator/dashboard/Redis。
 - **T3.5b/T3.5c dashboard-only release**：T3.5b commit `8bad2f8` 在 VM fresh source/target
   原生构建，独立 release 为
   `/home/zhengmao/releases/polymarket-20260724T183600Z-t35b-dashboard`，manifest SHA256
@@ -122,22 +127,25 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   cache=500ms。marketdata/validator/timers/Redis 未重启，proof checksum 不变、breach absent；
   浏览器近档实测约 600ms、普通档约 2.1s，排序/trust/depth/outcome 切换全绿。详见
   `docs/tasks/T3.5c-dashboard-priority-refresh-deploy.md`。
+- **T3.5d 10ms trial（仅本地）**：commit `4937a51` 只把近到期前端 recursive timer 改为
+  settle 后 10ms；服务端 comparison cache 仍为 500ms，因此这不是 10ms REST freshness。由于
+  发布前基线发现上述两次 DRIFT，为避免高频请求污染 RCA，尚未部署；VM 仍运行 T3.5b 500ms
+  dashboard。
 - **T1.3g warmup**：归档于 `~/soak/warmup-t13g-20260724T173432Z/`，43 个完整 round / 1,032
   validations，raw `DRIFT=0`、`CONTENT_MISMATCH=0`、non-resync drift=0，所有 assets 都至少
   content-resolved 一次。高更新频率下没有单轮 24/24 resolved（最高 22/24），因此它只作为
   rolling/final verdict 条件，不作为起跑前置；最终 24h 验收仍不放宽。warmup 中一次 WS 重连/
   resync 波段在正式 START 前已恢复 24/24 Synced；正式 metrics baseline 冻结 `disconnects=1`，
   后续只计算窗口增量，recorder/Redis/recording failure baseline 全为 0。
-- **当前正式窗口**：起点 `2026-07-24T17:36:56Z`，validator run
+- **最近一次正式窗口（已失效）**：起点 `2026-07-24T17:36:56Z`，validator run
   `1784914616393-57244`；marketdata PID 48788 / InvocationID
   `fa5cc5e363d642fbbe6e82d43e5011f3` / `NRestarts=0`。continuity proof 为
   `~/soak/SOAK-MARKETDATA-PROOF.json`（mode `0444`，SHA256
   `e9309833ffa0843aedae4c5e442b1f35cf42f714772c7df1b8f941ae7ad123af`），journal backfill 至
   `2026-07-24T17:37:58Z`，daily entries=0；health 三项 continuity checks 全 true、breach absent。
-  T3.5c 切换后的 rounds 130–139 为 240 validations、raw DRIFT/MISMATCH/non-resync drift 全 0；
-  10/10 round 24/24 checked，HTTP 429/REST transport/source error 全 0。滚动裁决仍可能因最新轮
-  未全部 content-resolved 而保持 `RESULT: REVIEW`，这是正确 fail closed。最早完成时间
-  `2026-07-25T17:36:56Z`。
+  T3.5c 切换后的首 rounds 130–139 曾为 raw DRIFT/MISMATCH/non-resync drift 全 0，但后续在
+  19:15 UTC 与 21:58 UTC 各出现一次 DRIFT，累计核心计数变成 2，原最早完成时间随之作废。
+  下一次完整发布后必须重新生成 START/RUN/proof/baseline，并从新起点计算 86,400 秒。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
   新 24h crypto-only 窗口。

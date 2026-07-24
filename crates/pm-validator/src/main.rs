@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pm_validator::{
     ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter, MirrorValidator,
     RedisViewReaderClient, ReportKind, SummaryReport, ValidatorConfig,
-    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
+    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, VIEW_SCHEMA_VERSION,
 };
 use redis::AsyncCommands;
 use serde::Deserialize;
@@ -145,7 +145,7 @@ fn decode_catalog_assets(
     json: &str,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let catalog: CatalogDocument = serde_json::from_str(json)?;
-    if catalog.schema_version != 1 || catalog.source != source {
+    if catalog.schema_version != VIEW_SCHEMA_VERSION || catalog.source != source {
         return Err(format!(
             "catalog identity mismatch: schema={} source={}",
             catalog.schema_version, catalog.source
@@ -757,7 +757,7 @@ mod tests {
     #[test]
     fn catalog_decode_is_sorted_deduplicated_and_fail_closed() {
         let json = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": VIEW_SCHEMA_VERSION,
             "source": "crypto-hourly",
             "published_at_ms": 9_950,
             "markets": [
@@ -769,6 +769,11 @@ mod tests {
         assert_eq!(
             decode_catalog_assets("crypto-hourly", 100, 10_000, &json).unwrap(),
             vec!["1", "2", "3"]
+        );
+        let mut old_schema: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old_schema["schema_version"] = serde_json::json!(1);
+        assert!(
+            decode_catalog_assets("crypto-hourly", 100, 10_000, &old_schema.to_string()).is_err()
         );
         assert!(decode_catalog_assets("daily-temperature", 100, 10_000, &json).is_err());
         assert!(decode_catalog_assets("crypto-hourly", 49, 10_000, &json).is_err());

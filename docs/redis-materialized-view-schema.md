@@ -88,7 +88,7 @@ validator 或 dashboard。
 示例：
 
 ```json
-{"schema_version":1,"source":"crypto-hourly","published_at_ms":1784930000123,"markets":[{"condition_id":"0xabc","event_slug":"bitcoin-up-or-down-july-24-1pm-et","slug":"bitcoin-up-or-down-july-24-1pm-et","question":"Bitcoin Up or Down?","end_time":"2026-07-24T18:00:00Z","outcomes":[{"label":"Up","asset_id":"123"},{"label":"Down","asset_id":"456"}],"tick_size":"0.01","neg_risk":false}]}
+{"schema_version":2,"source":"crypto-hourly","published_at_ms":1784930000123,"markets":[{"condition_id":"0xabc","event_slug":"bitcoin-up-or-down-july-24-1pm-et","slug":"bitcoin-up-or-down-july-24-1pm-et","question":"Bitcoin Up or Down?","end_time":"2026-07-24T18:00:00Z","outcomes":[{"label":"Up","asset_id":"123"},{"label":"Down","asset_id":"456"}],"tick_size":"0.01","neg_risk":false}]}
 ```
 
 `markets` 按 `condition_id` 稳定排序；每个市场固定包含正、负两个 outcome，顺序分别为
@@ -102,12 +102,12 @@ Gamma 的 Yes/Up 与 No/Down。`tick_size` 保留原始十进制字符串，价�
 示例：
 
 ```json
-{"schema_version":1,"view_version":42,"asset_id":"123","condition_id":"0xabc","timestamp":"1784851200123","published_at_ms":1784851200456,"sync_state":"Synced","sync_reason":null,"dirty_for_ms":null,"last_verified_hash":"9d5...","best_bid":{"price":"0.49","size":"125.5"},"best_ask":{"price":"0.51","size":"80"},"spread":"0.02"}
+{"schema_version":2,"view_version":42,"asset_id":"123","condition_id":"0xabc","timestamp":"1784851200123","published_at_ms":1784851200456,"sync_state":"Synced","sync_reason":null,"dirty_for_ms":null,"last_verified_hash":"9d5...","best_bid":{"price":"0.49","size":"125.5"},"best_ask":{"price":"0.51","size":"80"},"spread":"0.02"}
 ```
 
 | 字段 | 类型 | 语义 |
 |---|---|---|
-| `schema_version` | integer | 当前为 `1` |
+| `schema_version` | integer | 当前为 `2` |
 | `view_version` | integer | publisher 进程内单调递增 revision；只用于关联同次 top/snapshot，不作为跨重启全局序号 |
 | `asset_id` | string | outcome token / asset id |
 | `condition_id` | string | Polymarket condition id |
@@ -142,7 +142,7 @@ Pending/Dirty/Resyncing top 的 `last_verified_hash` 固定为 null，避免把�
 示例：
 
 ```json
-{"schema_version":1,"view_version":42,"asset_id":"123","condition_id":"0xabc","timestamp":"1784851200123","published_at_ms":1784851200456,"sync_state":"Synced","last_verified_hash":"9d5...","verified_ws_hash_chain":[{"timestamp":"1784851200123","hash":"8c4..."},{"timestamp":"1784851200123","hash":"9d5..."}],"bids":[{"price":"0.49","size":"125.5"}],"asks":[{"price":"0.51","size":"80"}]}
+{"schema_version":2,"view_version":42,"asset_id":"123","condition_id":"0xabc","timestamp":"1784851200123","published_at_ms":1784851200456,"sync_state":"Synced","last_verified_hash":"9d5...","verified_ws_hash_chain":[{"timestamp":"1784851200123","hash":"8c4...","proof_created_at_ms":1784851200100,"valid_until_ms":1784851205100},{"timestamp":"1784851200123","hash":"9d5..."}],"bids":[{"price":"0.49","size":"125.5"}],"asks":[{"price":"0.51","size":"80"}]}
 ```
 
 snapshot 是单个预物化 JSON STRING，读侧使用一次 `GET` 即可取得完整 book，不再扫描
@@ -155,14 +155,41 @@ publisher 只从 `SyncState::Synced` 构造 snapshot；Pending/Dirty/Resyncing p
 `MGET`，再按本文开头的四项规则验证。
 
 `verified_ws_hash_chain` 是可选的兼容字段（旧文档缺失时按空数组读取），最多 64 项，按
-同一 WS session 内的到达顺序保存当前 timestamp 已通过完整 summary hash 的 delta 末态。
-非空时每项 timestamp 必须等于 snapshot timestamp、hash 必须是小写 SHA-1、相邻项不得
-重复，且链尾必须等于 `last_verified_hash`；任一不变量失败都必须 fail closed。REST 在同一
-timestamp 命中链尾之前的 hash，只能证明 REST 是已验证 WS 历史前缀，不得据此回滚 mirror。
-普通 REST/WS snapshot 或连接连续性断裂会清空该链。唯一例外是 current-session recovery
-buffer 未失效、且 buffered WS hash 与自验通过的 REST snapshot 在同一 timestamp 精确命中
-equal-cutoff：此时该 cutoff 可作为已验证 WS lineage anchor，之后成功 replay 的 delta 再按
-到达顺序追加。任意 snapshot 本身、失效/溢出的 buffer 或跨 session 事件都不能生成该证明。
+同一 WS session 内的到达顺序保存当前 timestamp 的 hash lineage。非空时每项 timestamp 必须
+等于 snapshot timestamp、hash 必须是小写 SHA-1、相邻 timestamp/hash 不得重复，且链尾必须
+等于 `last_verified_hash` 并是下述 strong proof；任一不变量失败都必须 fail closed。
+
+entry 有两种 proof 强度：
+
+- advertised WS final hash，以及 current-session、proof-carrying equal-cutoff anchor，是 strong
+  proof；两项时间字段都省略，不因 wall clock 过期。
+- live `Synced/Pending` 路径中，一个跨 frame batch 的中间 depth 没有自己的 advertised hash。
+  只有 batch-final `Hfinal` 在最终选定的 exact-wire `last_trade_price` metadata 下验证成功后，
+  才可把 arrival-ordered、由本地完整 summary 重算出的 prefix hash 暂时授权为 derived proof。
+  derived entry 必须同时携带 `proof_created_at_ms` 与 exclusive `valid_until_ms`，严格满足
+  `valid_until_ms - proof_created_at_ms == 5000`，且 `proof_created_at_ms <= published_at_ms`。
+
+schema v2 引入上述有期限的 derived proof 语义。旧 v1 消费者会忽略未知的时间字段，并把
+prefix hash 当成无期限 strong proof，因此 v2 producer 不得与 v1 validator/dashboard 同时
+运行。消费者必须拒绝不等于 `2` 的 catalog/top/snapshot；部署时先停旧消费者，再切换 v2
+marketdata，最后启动 v2 消费者，禁止混合版本滚动升级。
+
+REST 在同一 timestamp 命中链尾之前的 strong entry，或在
+`proof_created_at_ms <= checked_at_ms < valid_until_ms` 内命中 derived entry，才可证明 REST 是
+已授权的 WS 历史前缀。合法但已过期的 derived entry 只是不再参与 prefix 分类，不会使整个
+Synced view 失效；到达 `valid_until_ms` 的边界即失效。publisher heartbeat 只能原样重发 entry，
+不得用新的 `published_at_ms` 续期 proof；链尾 `Hfinal` 永远不得带 deadline。
+
+derived deadline 在 prefix 首次到达时固定，而不是在 batch finalize 时开始；相邻相同 hash
+去重保留最早 deadline，后续 strong proof 可把同一相邻 hash 升级为无期限。final mismatch、
+missing hash、snapshot、Dirty、continuity invalidation、失败 boundary 都清理 provisional proof。
+resync buffer 没有可信 arrival wall time，因此 replay 绝不生成 derived proof；replay 仍可保留
+既有 strong equal-cutoff anchor，并把成功验证的 advertised final hash 作为 strong tail。
+
+普通 REST/WS snapshot 或连接连续性断裂会清空该链。唯一 snapshot 相关例外仍是 current-session
+recovery buffer 未失效、且 buffered advertised WS hash 与自验通过的 REST snapshot 在同一
+timestamp 精确命中 equal-cutoff：此时该 cutoff 可作为 strong lineage anchor。任意 snapshot
+本身、失效/溢出的 buffer、derived replay prefix 或跨 session 事件都不能生成该证明。
 
 ## 健康 HASH
 
