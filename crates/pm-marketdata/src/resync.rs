@@ -17,7 +17,9 @@ use tokio::time::{sleep, sleep_until, Instant};
 
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
-use crate::ws::{NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet};
+use crate::ws::{
+    NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet, SharedConnectionState,
+};
 
 /// Public CLOB API origin used by [`ClobRestClient`] by default.
 pub const DEFAULT_CLOB_REST_BASE_URL: &str = "https://clob.polymarket.com";
@@ -169,6 +171,19 @@ impl Default for RestRateLimit {
     }
 }
 
+impl RestRateLimit {
+    fn spacing(self) -> Result<Duration, ResyncConfigError> {
+        if self.requests == 0 || self.period.is_zero() {
+            return Err(ResyncConfigError::InvalidRateLimit);
+        }
+        let spacing = self.period / self.requests;
+        if spacing.is_zero() {
+            return Err(ResyncConfigError::RateLimitTooFine);
+        }
+        Ok(spacing)
+    }
+}
+
 /// Retry, concurrency, and global pacing settings for [`ResyncWorker`].
 #[derive(Clone, Debug)]
 pub struct ResyncWorkerConfig {
@@ -242,14 +257,7 @@ impl ResyncWorkerConfig {
         if self.snapshot_rollback_retry_floor < MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR {
             return Err(ResyncConfigError::SnapshotRollbackRetryFloorTooSmall);
         }
-        if self.rate_limit.requests == 0 || self.rate_limit.period.is_zero() {
-            return Err(ResyncConfigError::InvalidRateLimit);
-        }
-        let spacing = self.rate_limit.period / self.rate_limit.requests;
-        if spacing.is_zero() {
-            return Err(ResyncConfigError::RateLimitTooFine);
-        }
-        Ok(spacing)
+        self.rate_limit.spacing()
     }
 }
 
@@ -370,20 +378,27 @@ impl ResyncRunReport {
 }
 
 #[derive(Debug)]
-struct GlobalPacer {
+pub struct RestRequestPacer {
     spacing: Duration,
     next_start: Mutex<Instant>,
 }
 
-impl GlobalPacer {
-    fn new(spacing: Duration) -> Self {
+impl RestRequestPacer {
+    /// Creates one evenly paced request-start budget shared by every CLOB REST caller.
+    pub fn new(rate_limit: RestRateLimit) -> Result<Self, ResyncConfigError> {
+        let spacing = rate_limit.spacing()?;
+        Ok(Self::from_spacing(spacing))
+    }
+
+    fn from_spacing(spacing: Duration) -> Self {
         Self {
             spacing,
             next_start: Mutex::new(Instant::now()),
         }
     }
 
-    async fn acquire(&self) {
+    /// Waits until the next globally budgeted REST start.
+    pub async fn acquire(&self) {
         let now = Instant::now();
         let start = {
             let mut next_start = self.next_start.lock().await;
@@ -400,9 +415,10 @@ impl GlobalPacer {
 struct WorkerContext<C, R> {
     client: Arc<C>,
     books: SharedBookSet,
+    connection_state: SharedConnectionState,
     recording: R,
     config: ResyncWorkerConfig,
-    pacer: Arc<GlobalPacer>,
+    pacer: Arc<RestRequestPacer>,
     redis_publisher: Option<RedisPublisherHandle>,
     metrics: MetricsHandle,
 }
@@ -415,6 +431,7 @@ where
         Self {
             client: Arc::clone(&self.client),
             books: self.books.clone(),
+            connection_state: self.connection_state.clone(),
             recording: self.recording.clone(),
             config: self.config.clone(),
             pacer: Arc::clone(&self.pacer),
@@ -434,10 +451,26 @@ where
     C: RestBookClient,
     R: RecordingHook + Clone + Sync,
 {
+    /// Creates a worker with an already-subscribed synthetic session for deterministic harnesses.
+    ///
+    /// Production callers must use [`Self::new`] and provide the live WS connection gate.
+    pub fn new_assuming_connected(
+        client: C,
+        books: SharedBookSet,
+        recording: R,
+        config: ResyncWorkerConfig,
+    ) -> Result<Self, ResyncConfigError> {
+        let connection_state = SharedConnectionState::new();
+        connection_state.on_connected();
+        connection_state.on_subscribe_success();
+        Self::new(client, books, connection_state, recording, config)
+    }
+
     /// Creates a worker attached to the same live books and recording stream as WebSocket ingest.
     pub fn new(
         client: C,
         books: SharedBookSet,
+        connection_state: SharedConnectionState,
         recording: R,
         config: ResyncWorkerConfig,
     ) -> Result<Self, ResyncConfigError> {
@@ -446,9 +479,10 @@ where
             context: WorkerContext {
                 client: Arc::new(client),
                 books,
+                connection_state,
                 recording,
                 config,
-                pacer: Arc::new(GlobalPacer::new(spacing)),
+                pacer: Arc::new(RestRequestPacer::from_spacing(spacing)),
                 redis_publisher: None,
                 metrics: MetricsRegistry::default().handle(),
             },
@@ -459,6 +493,13 @@ where
     #[must_use]
     pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
         self.context.metrics = metrics;
+        self
+    }
+
+    /// Replaces the worker-local pacer with a process-global budget shared with REST audit.
+    #[must_use]
+    pub fn with_rest_pacer(mut self, pacer: Arc<RestRequestPacer>) -> Self {
+        self.context.pacer = pacer;
         self
     }
 
@@ -621,8 +662,10 @@ where
         let mut last_error = String::new();
 
         for attempt in 1..=self.config.max_attempts {
-            match self.begin_attempt(&request) {
-                BeginAttempt::Ready => {}
+            let connection_generation = match self.begin_attempt(&request) {
+                BeginAttempt::Ready {
+                    connection_generation,
+                } => connection_generation,
                 BeginAttempt::AlreadySynced => {
                     result.outcome = ResyncAssetOutcome::AlreadySynced {
                         asset_id: request.asset_id,
@@ -648,9 +691,36 @@ where
                     };
                     return result;
                 }
-            }
+                BeginAttempt::ConnectionUnavailable { error } => {
+                    last_error = error;
+                    let retry_after = self.retry_after(attempt, false);
+                    self.log_retry(&request, attempt, retry_after, &last_error);
+                    if let Some(retry_after) = retry_after {
+                        sleep(retry_after).await;
+                    }
+                    continue;
+                }
+            };
 
             self.pacer.acquire().await;
+            let session_after_pacing = self.connection_state.snapshot();
+            if !session_after_pacing.permits_recovery()
+                || session_after_pacing.generation != connection_generation
+            {
+                last_error = format!(
+                    "REST recovery became obsolete while pacing: started={} current={} connected={} subscribed={}",
+                    connection_generation,
+                    session_after_pacing.generation,
+                    session_after_pacing.connected,
+                    session_after_pacing.subscribed
+                );
+                let retry_after = self.retry_after(attempt, true);
+                self.log_retry(&request, attempt, retry_after, &last_error);
+                if let Some(retry_after) = retry_after {
+                    sleep(retry_after).await;
+                }
+                continue;
+            }
             result.rest_attempts = result.rest_attempts.saturating_add(1);
             self.metrics.increment(Counter::ResyncRestAttempts);
             let response = self.client.get_book(&request.asset_id).await;
@@ -715,7 +785,7 @@ where
                 continue;
             }
 
-            match self.complete_attempt(&request, &snapshot) {
+            match self.complete_attempt(&request, &snapshot, connection_generation) {
                 CompleteAttempt::Synced => {
                     result.outcome = ResyncAssetOutcome::Synced {
                         asset_id: request.asset_id,
@@ -796,6 +866,16 @@ where
     }
 
     fn begin_attempt(&self, request: &ResyncRequest) -> BeginAttempt {
+        let connection = self.connection_state.read();
+        if !connection.permits_recovery() {
+            return BeginAttempt::ConnectionUnavailable {
+                error: format!(
+                    "REST recovery blocked by WebSocket gate: connected={} subscribed={} generation={}",
+                    connection.connected, connection.subscribed, connection.generation
+                ),
+            };
+        }
+        let connection_generation = connection.generation;
         let mut books = self.books.write();
         let Some(book) = books.get_mut(&request.asset_id) else {
             return BeginAttempt::MissingAsset;
@@ -832,7 +912,9 @@ where
         }
         if book.sync_state().kind() == SyncStateKind::Resyncing {
             self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
-            BeginAttempt::Ready
+            BeginAttempt::Ready {
+                connection_generation,
+            }
         } else {
             BeginAttempt::StaleRequest
         }
@@ -842,7 +924,20 @@ where
         &self,
         request: &ResyncRequest,
         snapshot: &OrderBookResponse,
+        connection_generation: u64,
     ) -> CompleteAttempt {
+        let connection = self.connection_state.read();
+        if !connection.permits_recovery() || connection.generation != connection_generation {
+            return CompleteAttempt::Superseded {
+                error: format!(
+                    "in-flight REST response crossed WebSocket generation: started={} current={} connected={} subscribed={}",
+                    connection_generation,
+                    connection.generation,
+                    connection.connected,
+                    connection.subscribed
+                ),
+            };
+        }
         let mut books = self.books.write();
         let Some(book) = books.get_mut(&request.asset_id) else {
             return CompleteAttempt::MissingAsset;
@@ -1078,13 +1173,14 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BeginAttempt {
-    Ready,
+    Ready { connection_generation: u64 },
     AlreadySynced,
     PendingHandoff,
     MissingAsset,
     StaleRequest,
+    ConnectionUnavailable { error: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

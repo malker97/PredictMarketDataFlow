@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use pm_core::types::events::{LastTradePriceEvent, MarketEvent, PriceChangeEvent};
@@ -168,6 +169,88 @@ pub struct ConnectionHealth {
     pub last_retry_delay: Option<Duration>,
 }
 
+/// Atomic snapshot of the transport session that may authorize a REST recovery commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionSession {
+    /// Monotonic process-local generation changed on every connect and disconnect boundary.
+    pub generation: u64,
+    /// Whether the transport is currently open.
+    pub connected: bool,
+    /// Whether the initial subscription was sent successfully on this generation.
+    pub subscribed: bool,
+}
+
+impl ConnectionSession {
+    /// Whether this exact session may authorize a recovery commit.
+    #[must_use]
+    pub const fn permits_recovery(self) -> bool {
+        self.connected && self.subscribed
+    }
+}
+
+/// Cloneable connection-generation gate shared by WS ingest, REST audit, and resync.
+#[derive(Clone, Debug, Default)]
+pub struct SharedConnectionState {
+    inner: Arc<RwLock<ConnectionSession>>,
+}
+
+impl SharedConnectionState {
+    /// Creates a disconnected generation-zero gate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns one internally consistent session snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> ConnectionSession {
+        *self.read()
+    }
+
+    /// Holds the session stable across an atomic recovery-state commit.
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, ConnectionSession> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Opens a new generation before any subscription can be authorized.
+    pub fn on_connected(&self) -> ConnectionSession {
+        let mut session = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.generation = session.generation.saturating_add(1);
+        session.connected = true;
+        session.subscribed = false;
+        *session
+    }
+
+    /// Authorizes recovery only after the current connection's initial subscription succeeds.
+    pub fn on_subscribe_success(&self) -> ConnectionSession {
+        let mut session = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if session.connected {
+            session.subscribed = true;
+        }
+        *session
+    }
+
+    /// Invalidates all in-flight recovery work before continuity is declared lost.
+    pub fn on_disconnected(&self) -> ConnectionSession {
+        let mut session = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.generation = session.generation.saturating_add(1);
+        session.connected = false;
+        session.subscribed = false;
+        *session
+    }
+}
+
 /// Pure reconnect state machine that cannot be reset by subscription success.
 #[derive(Clone, Copy, Debug)]
 pub struct ConnectionBackoff {
@@ -296,6 +379,17 @@ pub enum ResyncTrigger {
     MalformedEvent(Option<String>),
     /// The market was resolved and must no longer be treated as tradable.
     MarketResolved,
+    /// A periodic audit confirmed a trusted REST disagreement against an unchanged live book.
+    PersistentRestAudit {
+        /// Mirror timestamp captured before both audit samples.
+        local_timestamp: String,
+        /// Hash authorizing the captured mirror.
+        local_hash: String,
+        /// Timestamp carried by the repeated REST reference.
+        rest_timestamp: String,
+        /// Independently verified hash carried by the repeated REST reference.
+        rest_hash: String,
+    },
 }
 
 /// One deduplicated resync request exported to the later T2.3 worker.
@@ -462,6 +556,8 @@ pub struct ProtocolCounters {
 pub struct MarketWsProtocol {
     books: SharedBookSet,
     connection: ConnectionBackoff,
+    connection_state: SharedConnectionState,
+    fresh_session_snapshot_assets: BTreeSet<String>,
     counters: ProtocolCounters,
     resync_requests: VecDeque<ResyncRequest>,
     pending_resync_assets: BTreeSet<String>,
@@ -489,6 +585,8 @@ impl MarketWsProtocol {
         Self {
             books,
             connection: ConnectionBackoff::new(backoff, stable_connection_period),
+            connection_state: SharedConnectionState::new(),
+            fresh_session_snapshot_assets: BTreeSet::new(),
             counters: ProtocolCounters::default(),
             resync_requests: VecDeque::new(),
             pending_resync_assets: BTreeSet::new(),
@@ -542,6 +640,12 @@ impl MarketWsProtocol {
     #[must_use]
     pub fn shared_books(&self) -> SharedBookSet {
         self.books.clone()
+    }
+
+    /// Cloneable generation gate used to prevent cross-session REST recovery commits.
+    #[must_use]
+    pub fn shared_connection_state(&self) -> SharedConnectionState {
+        self.connection_state.clone()
     }
 
     /// Connection state.
@@ -598,6 +702,11 @@ impl MarketWsProtocol {
         diff: &SubscriptionDiff,
     ) -> Result<BookSetUpdate, BookSetError> {
         let update = self.books.write().apply_subscription_diff(diff)?;
+        for asset_id in &update.removed_assets {
+            self.fresh_session_snapshot_assets.remove(asset_id);
+        }
+        self.fresh_session_snapshot_assets
+            .extend(update.added_assets.iter().cloned());
         self.notify_assets(&update.added_assets, RedisPublishChange::StateChanged);
         if !diff.is_empty() {
             if let Some(publisher) = &self.redis_publisher {
@@ -609,6 +718,9 @@ impl MarketWsProtocol {
 
     /// Records an opened transport.
     pub fn on_connected(&mut self, now: Duration) {
+        self.connection_state.on_connected();
+        let assets = self.books.read().asset_ids();
+        self.fresh_session_snapshot_assets = assets.into_iter().collect();
         self.connection.on_connected(now);
     }
 
@@ -616,6 +728,7 @@ impl MarketWsProtocol {
     pub fn on_subscribe_success(&mut self, now: Duration) {
         self.increment_counter(Counter::WsSubscriptionSuccesses);
         self.connection.on_subscribe_success(now);
+        self.connection_state.on_subscribe_success();
     }
 
     /// Records a successful dynamic subscription message.
@@ -631,6 +744,8 @@ impl MarketWsProtocol {
     /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
         self.increment_counter(Counter::WsDisconnects);
+        self.connection_state.on_disconnected();
+        self.fresh_session_snapshot_assets.clear();
         let affected = self
             .books
             .write()
@@ -642,6 +757,8 @@ impl MarketWsProtocol {
 
     /// Records an intentional shutdown without changing the retry counter.
     pub fn on_intentional_disconnect(&mut self, now: Duration) {
+        self.connection_state.on_disconnected();
+        self.fresh_session_snapshot_assets.clear();
         self.connection.on_intentional_disconnect(now);
     }
 
@@ -918,6 +1035,7 @@ impl MarketWsProtocol {
             return;
         }
 
+        let fresh_session_snapshot = self.fresh_session_snapshot_assets.remove(&asset_id);
         let (outcome, dirty_reason, transition_error) = {
             let mut books = self.books.write();
             let book = books
@@ -925,7 +1043,12 @@ impl MarketWsProtocol {
                 .expect("mapping was checked immediately above");
             let counters_before = book.counters().clone();
             let before = book.sync_state().kind();
-            let result = if before == SyncStateKind::Resyncing {
+            let result = if fresh_session_snapshot
+                && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
+            {
+                book.complete_ws_session_snapshot(&snapshot)
+                    .map_err(|error| error.to_string())
+            } else if before == SyncStateKind::Resyncing {
                 book.complete_resync(&snapshot)
                     .map_err(|error| error.to_string())
             } else {

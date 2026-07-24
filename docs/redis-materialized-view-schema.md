@@ -128,6 +128,7 @@ Gamma 的 Yes/Up 与 No/Down。`tick_size` 保留原始十进制字符串，价�
 - `disconnected`
 - `snapshot_rollback`：`current_timestamp`、`snapshot_timestamp`
 - `external_mark`
+- `persistent_rest_mismatch`：`local_timestamp`、`local_hash`、`rest_timestamp`、`rest_hash`
 - `missing_hash`
 - `hash_unavailable`：`detail`
 - `conflicting_hashes`：`first`、`second`
@@ -141,7 +142,7 @@ Pending/Dirty/Resyncing top 的 `last_verified_hash` 固定为 null，避免把�
 示例：
 
 ```json
-{"schema_version":1,"view_version":42,"asset_id":"123","condition_id":"0xabc","timestamp":"1784851200123","published_at_ms":1784851200456,"sync_state":"Synced","last_verified_hash":"9d5...","bids":[{"price":"0.49","size":"125.5"}],"asks":[{"price":"0.51","size":"80"}]}
+{"schema_version":1,"view_version":42,"asset_id":"123","condition_id":"0xabc","timestamp":"1784851200123","published_at_ms":1784851200456,"sync_state":"Synced","last_verified_hash":"9d5...","verified_ws_hash_chain":[{"timestamp":"1784851200123","hash":"8c4..."},{"timestamp":"1784851200123","hash":"9d5..."}],"bids":[{"price":"0.49","size":"125.5"}],"asks":[{"price":"0.51","size":"80"}]}
 ```
 
 snapshot 是单个预物化 JSON STRING，读侧使用一次 `GET` 即可取得完整 book，不再扫描
@@ -152,6 +153,13 @@ publisher 只从 `SyncState::Synced` 构造 snapshot；Pending/Dirty/Resyncing p
 同一 asset 的 Synced top 与 snapshot 通过一个原子 Redis transaction 写入，并共享
 `view_version`、`timestamp` 和 `last_verified_hash`。建议读侧对两个 key 使用同一次
 `MGET`，再按本文开头的四项规则验证。
+
+`verified_ws_hash_chain` 是可选的兼容字段（旧文档缺失时按空数组读取），最多 64 项，按
+同一 WS session 内的到达顺序保存当前 timestamp 已通过完整 summary hash 的 delta 末态。
+非空时每项 timestamp 必须等于 snapshot timestamp、hash 必须是小写 SHA-1、相邻项不得
+重复，且链尾必须等于 `last_verified_hash`；任一不变量失败都必须 fail closed。REST 在同一
+timestamp 命中链尾之前的 hash，只能证明 REST 是已验证 WS 历史前缀，不得据此回滚 mirror。
+完整 snapshot 或连接连续性断裂会清空该链。
 
 ## 健康 HASH
 

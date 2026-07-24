@@ -22,6 +22,17 @@ import json
 import sys
 import time
 
+VALID_VERDICTS = {
+    "EXACT",
+    "REFERENCE_STALE",
+    "DRIFT",
+    "VIEW_DIRTY",
+    "VIEW_STALE",
+    "UNAVAILABLE",
+    "RACE_INCONCLUSIVE",
+}
+VALID_CONTENT = {"EXACT", "REFERENCE_STALE", "MISMATCH", "NOT_COMPARABLE"}
+
 (
     path,
     start,
@@ -95,18 +106,11 @@ try:
                 round_number = record.get("round")
                 sequence = record.get("sequence")
                 event_id = record.get("event_id")
-                if verdict not in {
-                    "EXACT",
-                    "DRIFT",
-                    "VIEW_DIRTY",
-                    "VIEW_STALE",
-                    "UNAVAILABLE",
-                    "RACE_INCONCLUSIVE",
-                }:
+                if verdict not in VALID_VERDICTS:
                     malformed_record_count += 1
                 else:
                     verdict_counts[verdict] += 1
-                if content not in {"EXACT", "MISMATCH", "NOT_COMPARABLE"}:
+                if content not in VALID_CONTENT:
                     malformed_record_count += 1
                 else:
                     content_counts[content] += 1
@@ -120,16 +124,13 @@ try:
                     and type(sequence) is int
                     and sequence > 0
                     and event_id == f"{run_id}:{sequence}"
-                    and verdict
-                    in {
-                        "EXACT",
-                        "DRIFT",
-                        "VIEW_DIRTY",
-                        "VIEW_STALE",
-                        "UNAVAILABLE",
-                        "RACE_INCONCLUSIVE",
-                    }
-                    and content in {"EXACT", "MISMATCH", "NOT_COMPARABLE"}
+                    and verdict in VALID_VERDICTS
+                    and content in VALID_CONTENT
+                    and (verdict != "REFERENCE_STALE" or content == "REFERENCE_STALE")
+                    and (
+                        content != "REFERENCE_STALE"
+                        or verdict in {"REFERENCE_STALE", "VIEW_STALE"}
+                    )
                 )
                 if validation_schema_valid:
                     window_validations.append(
@@ -165,9 +166,10 @@ print(
     f"run_ids={len(window_run_ids)}  malformed={malformed_record_count}"
 )
 print(
-    "EXACT={exact}  VIEW_DIRTY={dirty}  VIEW_STALE={stale}  "
+    "EXACT={exact}  REFERENCE_STALE={reference_stale}  VIEW_DIRTY={dirty}  VIEW_STALE={stale}  "
     "RACE_INCONCLUSIVE={race}  UNAVAILABLE={unavailable}".format(
         exact=verdict_counts["EXACT"],
+        reference_stale=verdict_counts["REFERENCE_STALE"],
         dirty=verdict_counts["VIEW_DIRTY"],
         stale=verdict_counts["VIEW_STALE"],
         race=verdict_counts["RACE_INCONCLUSIVE"],
@@ -176,9 +178,11 @@ print(
 )
 print(f"DRIFT={verdict_counts['DRIFT']}")
 print(
-    "CONTENT_EXACT={exact}  CONTENT_MISMATCH={mismatch}  "
+    "CONTENT_EXACT={exact}  CONTENT_REFERENCE_STALE={reference_stale}  "
+    "CONTENT_MISMATCH={mismatch}  "
     "NOT_COMPARABLE={not_comparable}".format(
         exact=content_counts["EXACT"],
+        reference_stale=content_counts["REFERENCE_STALE"],
         mismatch=content_counts["MISMATCH"],
         not_comparable=content_counts["NOT_COMPARABLE"],
     )
@@ -230,9 +234,12 @@ else:
     checked = coverage.get("checked_asset_count", 0)
     comparable = coverage.get("content_comparable_asset_count", 0)
     exact = coverage.get("content_exact_asset_count", 0)
+    reference_stale = coverage.get("content_reference_stale_asset_count")
+    resolved = coverage.get("content_resolved_asset_count")
     mismatch = coverage.get("content_mismatch_asset_count", 0)
     missing_value = coverage.get("missing_asset_ids")
     non_comparable_value = coverage.get("non_comparable_asset_ids")
+    reference_stale_assets_value = coverage.get("reference_stale_asset_ids")
     mismatched_assets_value = coverage.get("mismatch_asset_ids")
     duplicate_assets_value = coverage.get("duplicate_asset_ids")
     asset_lists_valid = all(
@@ -240,13 +247,22 @@ else:
         for value in (
             missing_value,
             non_comparable_value,
+            reference_stale_assets_value,
             mismatched_assets_value,
             duplicate_assets_value,
         )
     )
     coverage_counts_valid = all(
-        type(value) is int
-        for value in (expected, checked, comparable, exact, mismatch)
+        type(value) is int and value >= 0
+        for value in (
+            expected,
+            checked,
+            comparable,
+            exact,
+            reference_stale,
+            resolved,
+            mismatch,
+        )
     )
     expected_asset_ids_valid = (
         isinstance(expected_asset_ids, list)
@@ -256,6 +272,9 @@ else:
     missing = missing_value if asset_lists_valid else []
     non_comparable = (
         non_comparable_value if asset_lists_valid else []
+    )
+    reference_stale_assets = (
+        reference_stale_assets_value if asset_lists_valid else []
     )
     mismatched_assets = (
         mismatched_assets_value if asset_lists_valid else []
@@ -269,17 +288,22 @@ else:
         and coverage.get("catalog_refresh_succeeded") is True
         and coverage.get("complete") is True
         and coverage.get("all_catalog_assets_content_comparable") is True
-        and coverage.get("all_catalog_assets_content_exact") is True
+        and coverage.get("all_catalog_assets_content_resolved") is True
         and expected > 0
         and len(expected_asset_ids) == expected
         and checked == expected
         and comparable == expected
-        and exact == expected
+        and resolved == expected
+        and resolved == exact + reference_stale
+        and comparable == resolved + mismatch
+        and reference_stale == len(reference_stale_assets)
         and mismatch == 0
         and not missing
         and not non_comparable
         and not mismatched_assets
         and not duplicate_assets
+        and len(set(reference_stale_assets)) == len(reference_stale_assets)
+        and set(reference_stale_assets).issubset(set(expected_asset_ids))
     )
     summary_covers_tail = (
         latest_summary_index is not None
@@ -318,6 +342,16 @@ else:
     latest_round_raw_assets = [
         validation["asset_id"] for validation in latest_round_validations
     ]
+    latest_round_raw_exact = [
+        validation["asset_id"]
+        for validation in latest_round_validations
+        if validation["content"] == "EXACT"
+    ]
+    latest_round_raw_reference_stale = [
+        validation["asset_id"]
+        for validation in latest_round_validations
+        if validation["content"] == "REFERENCE_STALE"
+    ]
     raw_round_reconciled = (
         expected_asset_ids_valid
         and type(coverage_round) is int
@@ -327,12 +361,18 @@ else:
         and collections.Counter(latest_round_raw_assets)
         == collections.Counter(expected_asset_ids)
         and all(
-            validation["content"] == "EXACT"
+            validation["content"] in {"EXACT", "REFERENCE_STALE"}
             for validation in latest_round_validations
         )
+        and len(latest_round_raw_exact) == exact
+        and len(latest_round_raw_reference_stale) == reference_stale
+        and collections.Counter(latest_round_raw_reference_stale)
+        == collections.Counter(reference_stale_assets)
+        and len(latest_round_validations) == resolved
     )
     expected_summary_counts = {
         "exact": verdict_counts["EXACT"],
+        "reference_stale": verdict_counts["REFERENCE_STALE"],
         "drift": verdict_counts["DRIFT"],
         "view_dirty": verdict_counts["VIEW_DIRTY"],
         "view_stale": verdict_counts["VIEW_STALE"],
@@ -379,13 +419,16 @@ else:
     )
     print(
         "latest round: round={round}  catalog_ok={catalog}  expected={expected}  "
-        "checked={checked}  comparable={comparable}  exact={exact}  mismatch={mismatch}".format(
+        "checked={checked}  comparable={comparable}  exact={exact}  "
+        "reference_stale={reference_stale}  resolved={resolved}  mismatch={mismatch}".format(
             round=coverage.get("round", "NA"),
             catalog=coverage.get("catalog_refresh_succeeded", False),
             expected=expected,
             checked=checked,
             comparable=comparable,
             exact=exact,
+            reference_stale=reference_stale,
+            resolved=resolved,
             mismatch=mismatch,
         )
     )
@@ -393,6 +436,10 @@ else:
     print(
         "non-comparable assets: "
         + (",".join(non_comparable) if non_comparable else "-")
+    )
+    print(
+        "reference-stale assets: "
+        + (",".join(reference_stale_assets) if reference_stale_assets else "-")
     )
     print(
         "mismatched assets: "
@@ -426,7 +473,7 @@ else:
     if not summary_matches_current_process:
         reasons.append("latest_summary_not_from_current_validator_process")
     if not coverage_ok:
-        reasons.append("latest_catalog_round_not_all_content_exact")
+        reasons.append("latest_catalog_round_not_all_content_resolved")
     if not strict_soak_valid:
         reasons.append("strict_soak_assessment_failed")
 
@@ -445,7 +492,7 @@ elif reasons:
     print("review reasons: " + ",".join(reasons))
     print("RESULT: REVIEW")
 else:
-    print("RESULT: PASS-SO-FAR (latest catalog round is complete and content-exact)")
+    print("RESULT: PASS-SO-FAR (latest catalog round is complete and content-resolved)")
 PY
 then
     :

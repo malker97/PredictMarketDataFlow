@@ -128,9 +128,9 @@ impl HistoryTracker {
                         self.longest_completed_true_drift_ms =
                             self.longest_completed_true_drift_ms.max(previous_duration);
                     }
-                    let recovered = (outcome.verdict == Verdict::Exact)
+                    let recovered = verdict_is_content_resolved(outcome.verdict)
                         .then_some(previous.verdict)
-                        .filter(|verdict| *verdict != Verdict::Exact);
+                        .filter(|verdict| !verdict_is_content_resolved(*verdict));
                     (
                         if recovered.is_some() {
                             StateTransition::Recovered
@@ -213,6 +213,12 @@ impl HistoryTracker {
             .filter(|(_, comparison)| **comparison == ContentComparison::Mismatch)
             .map(|(asset_id, _)| asset_id.clone())
             .collect::<Vec<_>>();
+        let reference_stale_asset_ids = active_round
+            .checked
+            .iter()
+            .filter(|(_, comparison)| **comparison == ContentComparison::ReferenceStale)
+            .map(|(asset_id, _)| asset_id.clone())
+            .collect::<Vec<_>>();
         let duplicate_asset_ids = active_round
             .duplicate_asset_ids
             .iter()
@@ -223,9 +229,12 @@ impl HistoryTracker {
             .values()
             .filter(|comparison| **comparison == ContentComparison::Exact)
             .count();
+        let content_reference_stale_asset_count = reference_stale_asset_ids.len();
+        let content_resolved_asset_count =
+            content_exact_asset_count.saturating_add(content_reference_stale_asset_count);
         let content_mismatch_asset_count = mismatch_asset_ids.len();
         let content_comparable_asset_count =
-            content_exact_asset_count.saturating_add(content_mismatch_asset_count);
+            content_resolved_asset_count.saturating_add(content_mismatch_asset_count);
         let expected_asset_count = expected_asset_ids.len();
         let checked_asset_count = active_round.checked.len();
         let complete = missing_asset_ids.is_empty()
@@ -239,6 +248,9 @@ impl HistoryTracker {
         let all_catalog_assets_content_exact = all_catalog_assets_content_comparable
             && content_exact_asset_count == expected_asset_count
             && content_mismatch_asset_count == 0;
+        let all_catalog_assets_content_resolved = all_catalog_assets_content_comparable
+            && content_resolved_asset_count == expected_asset_count
+            && content_mismatch_asset_count == 0;
         let coverage = RoundCoverage {
             round,
             started_at_ms: active_round.started_at_ms,
@@ -249,14 +261,18 @@ impl HistoryTracker {
             checked_asset_count,
             content_comparable_asset_count,
             content_exact_asset_count,
+            content_reference_stale_asset_count,
+            content_resolved_asset_count,
             content_mismatch_asset_count,
             missing_asset_ids,
             non_comparable_asset_ids,
+            reference_stale_asset_ids,
             mismatch_asset_ids,
             duplicate_asset_ids,
             complete,
             all_catalog_assets_content_comparable,
             all_catalog_assets_content_exact,
+            all_catalog_assets_content_resolved,
         };
         self.latest_round = Some(coverage.clone());
         Some(coverage)
@@ -273,6 +289,7 @@ impl HistoryTracker {
         let total_checks = self
             .counts
             .exact
+            .saturating_add(self.counts.reference_stale)
             .saturating_add(self.counts.drift)
             .saturating_add(self.counts.view_dirty)
             .saturating_add(self.counts.view_stale)
@@ -299,7 +316,7 @@ impl HistoryTracker {
         let strict_latest_round_pass = self
             .latest_round
             .as_ref()
-            .is_some_and(|round| round.all_catalog_assets_content_exact);
+            .is_some_and(|round| round.all_catalog_assets_content_resolved);
         SummaryReport {
             record_type: "summary".to_owned(),
             report_kind,
@@ -321,13 +338,17 @@ impl HistoryTracker {
             current_verdicts,
             latest_round: self.latest_round.clone(),
             soak: SoakAssessment {
-                criterion: "non_resync_true_drift_count == 0 and latest catalog round is complete with every asset content-exact".to_owned(),
+                criterion: "non_resync_true_drift_count == 0 and latest catalog round is complete with every asset content-resolved (EXACT or REFERENCE_STALE)".to_owned(),
                 non_resync_true_drift_count: self.counts.drift,
                 drift_free,
                 pass: drift_free && strict_latest_round_pass,
             },
         }
     }
+}
+
+fn verdict_is_content_resolved(verdict: Verdict) -> bool {
+    matches!(verdict, Verdict::Exact | Verdict::ReferenceStale)
 }
 
 /// Failure while serializing or appending a JSONL record.

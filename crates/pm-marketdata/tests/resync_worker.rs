@@ -14,7 +14,7 @@ use pm_marketdata::{
     DiscoveryHealth, EventDisposition, HealthPolicy, MarketSource, MarketWsProtocol,
     MetricsRegistry, RecordingHook, RecordingHookError, RestBookClient, RestBookPayload,
     RestClientError, RestRateLimit, ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker,
-    ResyncWorkerConfig, RuntimeHealthSnapshot, SharedBookSet,
+    ResyncWorkerConfig, RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
@@ -246,6 +246,13 @@ impl RecordingHook for MemoryRecorder {
     }
 }
 
+fn connected_session() -> SharedConnectionState {
+    let state = SharedConnectionState::new();
+    state.on_connected();
+    state.on_subscribe_success();
+    state
+}
+
 fn response_queue(items: impl IntoIterator<Item = MockResponse>) -> VecDeque<MockResponse> {
     items.into_iter().collect()
 }
@@ -262,8 +269,13 @@ async fn successful_resync_uses_t13_hash_path_and_records_rest_book() {
     );
     let client = MockRestClient::new(responses);
     let recorder = MemoryRecorder::default();
-    let worker = ResyncWorker::new(client, books.clone(), recorder.clone(), worker_config(2, 3))
-        .expect("worker config must be valid");
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        recorder.clone(),
+        worker_config(2, 3),
+    )
+    .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
     sender
         .send(request(asset_id, market))
@@ -305,7 +317,7 @@ async fn rest_status_and_decode_failures_retry_then_stop_dirty_at_the_bound() {
     );
     let client = MockRestClient::new(responses);
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -351,7 +363,7 @@ async fn hash_failure_retries_and_never_fakes_a_clean_transition() {
         ]),
     );
     let client = MockRestClient::new(responses);
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -446,7 +458,7 @@ async fn new_asset_deltas_before_rest_recover_from_proof_carrying_buffer() {
     );
     let client = MockRestClient::new(responses);
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -526,7 +538,7 @@ async fn disconnect_invalidates_buffered_proof_before_rest_worker_recovery() {
         asset_id.clone(),
         response_queue([RestBookPayload::from_snapshot(baseline)]),
     );
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         MockRestClient::new(responses),
         books.clone(),
         MemoryRecorder::default(),
@@ -581,7 +593,7 @@ async fn failed_higher_snapshot_raises_the_retry_floor() {
             RestBookPayload::from_snapshot(recovered.clone()),
         ]),
     );
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         MockRestClient::new(responses),
         books.clone(),
         MemoryRecorder::default(),
@@ -660,7 +672,7 @@ async fn equal_timestamp_old_snapshot_retries_until_hash_matches() {
     );
     let client = MockRestClient::new(responses);
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -721,7 +733,7 @@ async fn persistent_stale_snapshot_requeues_then_recovers_when_rest_catches_up()
     let client = MockRestClient::new(responses);
     let observer = client.clone();
     let metrics = MetricsRegistry::default();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -831,7 +843,7 @@ async fn queued_and_inflight_assets_are_deduplicated_under_the_concurrency_cap()
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
     let max_active = Arc::clone(&client.max_active);
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books,
         MemoryRecorder::default(),
@@ -888,8 +900,9 @@ async fn global_rate_limiter_evenly_paces_request_starts() {
         },
         ..worker_config(4, 1)
     };
-    let worker = ResyncWorker::new(client, books, MemoryRecorder::default(), config)
-        .expect("worker config must be valid");
+    let worker =
+        ResyncWorker::new_assuming_connected(client, books, MemoryRecorder::default(), config)
+            .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in &mappings {
         sender.send(request(asset_id, market)).unwrap();
@@ -939,8 +952,9 @@ async fn ws_increment_during_inflight_resync_is_buffered_and_replayed() {
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
     let recorder = MemoryRecorder::default();
-    let worker = ResyncWorker::new(client, books.clone(), recorder, worker_config(1, 1))
-        .expect("worker config must be valid");
+    let worker =
+        ResyncWorker::new_assuming_connected(client, books.clone(), recorder, worker_config(1, 1))
+            .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
     drop(sender);
@@ -1049,7 +1063,7 @@ async fn ws_snapshot_and_verified_delta_supersede_inflight_rest_response() {
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -1158,7 +1172,7 @@ async fn ws_recovery_makes_inflight_rest_error_obsolete_without_exhaustion() {
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -1238,7 +1252,7 @@ async fn pending_ws_batch_supersedes_inflight_rest_without_being_dirtied() {
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -1338,7 +1352,7 @@ async fn pending_ws_batch_makes_inflight_mapping_failure_obsolete() {
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -1416,6 +1430,146 @@ async fn pending_ws_batch_makes_inflight_mapping_failure_obsolete() {
     assert_eq!(book.calculate_hash().unwrap(), final_state.hash);
 }
 
+#[tokio::test]
+async fn disconnected_connection_gate_never_starts_rest_or_restores_synced() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+            market, asset_id, "100", "0.4",
+        ))]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        SharedConnectionState::new(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(observer.call_count(), 0);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Exhausted { attempts: 1, .. }]
+    ));
+    assert_ne!(
+        books.read().get(asset_id).unwrap().sync_state().kind(),
+        SyncStateKind::Synced
+    );
+}
+
+#[tokio::test]
+async fn rest_response_from_an_old_connection_generation_is_never_installed() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+            market, asset_id, "100", "0.4",
+        ))]),
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let connection = connected_session();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        connection.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    while observer.active.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    connection.on_disconnected();
+    connection.on_connected();
+    connection.on_subscribe_success();
+    gate.add_permits(1);
+    let report = run.await.unwrap();
+
+    assert_eq!(observer.call_count(), 1);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Exhausted { attempts: 1, .. }]
+    ));
+    assert_ne!(
+        books.read().get(asset_id).unwrap().sync_state().kind(),
+        SyncStateKind::Synced
+    );
+}
+
+#[tokio::test]
+async fn recovery_retries_on_the_new_generation_after_rejecting_old_response() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let recovered = signed_snapshot(market, asset_id, "100", "0.4");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(recovered.clone()),
+            RestBookPayload::from_snapshot(recovered.clone()),
+        ]),
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let connection = connected_session();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        connection.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 2),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while observer.active.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first REST attempt must start");
+    connection.on_disconnected();
+    connection.on_connected();
+    connection.on_subscribe_success();
+    gate.add_permits(2);
+    let report = run.await.unwrap();
+
+    assert_eq!(observer.call_count(), 2);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 2, .. }]
+    ));
+    let guard = books.read();
+    let book = guard.get(asset_id).unwrap();
+    assert!(book.sync_state().is_synced());
+    assert_eq!(book.calculate_hash().unwrap(), recovered.hash);
+}
+
 #[tokio::test(start_paused = true)]
 async fn new_fault_supersedes_inflight_rest_and_retries_from_current_fence() {
     let (books, mappings) = shared_books(1);
@@ -1448,7 +1602,7 @@ async fn new_fault_supersedes_inflight_rest_and_retries_from_current_fence() {
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),
@@ -1579,7 +1733,7 @@ async fn incomplete_replay_batch_hands_off_pending_without_false_mismatch() {
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
     let observer = client.clone();
-    let worker = ResyncWorker::new(
+    let worker = ResyncWorker::new_assuming_connected(
         client,
         books.clone(),
         MemoryRecorder::default(),

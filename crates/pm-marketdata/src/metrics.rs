@@ -177,6 +177,14 @@ pub(crate) enum Counter {
     ResyncOutcomeMissingAsset,
     ResyncOutcomeStaleRequest,
     ResyncOutcomeExhausted,
+    RestAuditChecked,
+    RestAuditExact,
+    RestAuditReferenceStale,
+    RestAuditInconclusive,
+    RestAuditPersistentMismatch,
+    RestAuditRepairRequested,
+    RestAuditObsolete,
+    RestAuditFailures,
     ExchangeTimestampMissing,
     ExchangeClockSkewSamples,
 }
@@ -381,6 +389,16 @@ impl MetricsRegistry {
                 outcome_missing_asset: counters.load(Counter::ResyncOutcomeMissingAsset),
                 outcome_stale_request: counters.load(Counter::ResyncOutcomeStaleRequest),
                 outcome_exhausted: counters.load(Counter::ResyncOutcomeExhausted),
+            },
+            rest_audit: RestAuditMetrics {
+                checked: counters.load(Counter::RestAuditChecked),
+                exact: counters.load(Counter::RestAuditExact),
+                reference_stale: counters.load(Counter::RestAuditReferenceStale),
+                inconclusive: counters.load(Counter::RestAuditInconclusive),
+                persistent_mismatch: counters.load(Counter::RestAuditPersistentMismatch),
+                repair_requested: counters.load(Counter::RestAuditRepairRequested),
+                obsolete: counters.load(Counter::RestAuditObsolete),
+                failures: counters.load(Counter::RestAuditFailures),
             },
             redis: self.inner.redis.snapshot(),
             latency: LatencyMetricsSnapshot {
@@ -613,6 +631,27 @@ pub struct ResyncMetrics {
     pub outcome_exhausted: u64,
 }
 
+/// Periodic REST audit classifications and repair-trigger outcomes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RestAuditMetrics {
+    /// Synced assets selected for one audit request.
+    pub checked: u64,
+    /// Trusted REST samples exactly matching the captured mirror.
+    pub exact: u64,
+    /// REST samples proven to be an earlier state in the current WS hash chain.
+    pub reference_stale: u64,
+    /// Older, incomparable, transient, or not-yet-confirmed observations.
+    pub inconclusive: u64,
+    /// Two spaced references confirmed one unchanged cross-source mismatch.
+    pub persistent_mismatch: u64,
+    /// Persistent mismatches that atomically dirtied a book and queued recovery.
+    pub repair_requested: u64,
+    /// Candidates invalidated by a book or connection-generation change.
+    pub obsolete: u64,
+    /// REST transport, mapping, hash, semantic, recorder, or channel failures.
+    pub failures: u64,
+}
+
 /// Read-side percentile result for one bounded latency window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct LatencyHistogramSnapshot {
@@ -666,6 +705,8 @@ pub struct MetricsSnapshot {
     pub recorder: RecorderMetrics,
     /// T2.3 recovery activity.
     pub resync: ResyncMetrics,
+    /// Periodic REST reference audits.
+    pub rest_audit: RestAuditMetrics,
     /// T2.4's existing publisher counters, shared rather than duplicated.
     pub redis: RedisPublisherMetrics,
     /// Four bounded latency windows.

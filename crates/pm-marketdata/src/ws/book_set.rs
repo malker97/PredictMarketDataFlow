@@ -236,7 +236,7 @@ impl BookSet {
         let mut affected = Vec::with_capacity(self.books.len());
         for (asset_id, book) in &mut self.books {
             book.invalidate_resync_replay_proof();
-            book.mark_dirty(reason.clone());
+            book.mark_dirty_preserving_verified_floor(reason.clone());
             affected.push(asset_id.clone());
         }
         affected
@@ -274,7 +274,7 @@ impl BookSet {
             let asset_id = asset_id.as_ref();
             if let Some(book) = self.books.get_mut(asset_id) {
                 book.invalidate_resync_replay_proof();
-                book.mark_dirty(reason.clone());
+                book.mark_dirty_preserving_verified_floor(reason.clone());
                 affected.insert(asset_id.to_owned());
             }
         }

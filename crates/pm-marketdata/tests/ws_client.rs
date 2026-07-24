@@ -124,6 +124,33 @@ fn install_initial_books(protocol: &mut MarketWsProtocol) {
 }
 
 #[test]
+fn connection_generation_changes_only_at_transport_boundaries() {
+    let mut protocol = protocol_with_market();
+    let state = protocol.shared_connection_state();
+    assert_eq!(state.snapshot().generation, 0);
+    assert!(!state.snapshot().permits_recovery());
+
+    protocol.on_connected(Duration::from_secs(1));
+    let connected = state.snapshot();
+    assert_eq!(connected.generation, 1);
+    assert!(connected.connected);
+    assert!(!connected.subscribed);
+
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let subscribed = state.snapshot();
+    assert_eq!(subscribed.generation, 1);
+    assert!(subscribed.permits_recovery());
+
+    protocol.on_disconnected(Duration::from_secs(3));
+    let disconnected = state.snapshot();
+    assert_eq!(disconnected.generation, 2);
+    assert!(!disconnected.permits_recovery());
+
+    protocol.on_connected(Duration::from_secs(4));
+    assert_eq!(state.snapshot().generation, 3);
+}
+
+#[test]
 fn builds_initial_and_dynamic_subscription_messages_from_sorted_assets() {
     let options = SubscriptionOptions::default();
     let initial =
@@ -263,6 +290,80 @@ fn disconnect_marks_all_affected_books_dirty_and_queues_resync() {
             .map(|request| request.asset_id.as_str())
             .collect::<Vec<_>>(),
         vec!["10", "11", "20", "21"]
+    );
+}
+
+#[test]
+fn first_full_dump_of_new_generation_recovers_dirty_books_and_only_that_dump_arbitrates() {
+    let mut protocol = protocol_with_market();
+    install_initial_books(&mut protocol);
+    let unchanged = signed_snapshot(
+        MARKET_A,
+        ASSET_A_NO,
+        "1000",
+        vec![level("0.4", "100"), level("0.3", "100")],
+        vec![level("0.6", "100"), level("0.7", "100")],
+    );
+    let replacement = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.45", "80"), level("0.3", "100")],
+        vec![level("0.55", "90"), level("0.7", "100")],
+    );
+
+    protocol.on_disconnected(Duration::from_secs(1));
+    protocol.on_connected(Duration::from_secs(2));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+
+    for snapshot in [&unchanged, &replacement] {
+        let report = protocol.handle_json_value(book_event_value(snapshot));
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::Book {
+                outcome: ApplyOutcome::Applied { verified: true, .. },
+                ..
+            }]
+        ));
+    }
+    {
+        let books = protocol.books();
+        assert_eq!(
+            books.get(ASSET_A_NO).unwrap().calculate_hash().unwrap(),
+            unchanged.hash
+        );
+        assert_eq!(
+            books.get(ASSET_A_YES).unwrap().calculate_hash().unwrap(),
+            replacement.hash
+        );
+    }
+
+    let same_session_conflict = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.46", "81"), level("0.3", "100")],
+        vec![level("0.54", "91"), level("0.7", "100")],
+    );
+    protocol
+        .shared_books()
+        .write()
+        .get_mut(ASSET_A_YES)
+        .unwrap()
+        .mark_dirty_preserving_verified_floor(DirtyReason::ExternalMark);
+    let report = protocol.handle_json_value(book_event_value(&same_session_conflict));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Rejected { .. },
+            ..
+        }]
+    ));
+    let books = protocol.books();
+    assert!(!books.get(ASSET_A_YES).unwrap().sync_state().is_synced());
+    assert_eq!(
+        books.get(ASSET_A_YES).unwrap().calculate_hash().unwrap(),
+        replacement.hash
     );
 }
 

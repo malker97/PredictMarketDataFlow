@@ -5,6 +5,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use pm_marketdata::{
     discover_markets, init_tracing, parse_gamma_page, run_periodic_metrics_summary,
@@ -12,8 +13,8 @@ use pm_marketdata::{
     DiscoveryHealth, DiscoveryRunner, DiscoveryUpdate, GammaClient, MarketSource, MarketWsClient,
     MetricsRegistry, NoopLatencyObserver, NoopRecordingHook, RedisEnqueueResult,
     RedisMaterializedViewClient, RedisPublisher, RedisPublisherHandle, RedisPublisherReport,
-    ResyncRunReport, ResyncWorker, RunnerError, RuntimeHealthSnapshot, TungsteniteTransport,
-    WsCommand, WsRunError,
+    RestAuditRecoveryChannels, RestAuditReport, RestAuditWorker, RestRequestPacer, ResyncRunReport,
+    ResyncWorker, RunnerError, RuntimeHealthSnapshot, TungsteniteTransport, WsCommand, WsRunError,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -47,6 +48,7 @@ enum StopReason {
     DiscoveryEnded,
     WebSocketEnded,
     ResyncEnded,
+    RestAuditEnded,
     PublisherEnded,
 }
 
@@ -169,12 +171,30 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
     )?
     .with_metrics(metrics.clone());
     let books = ws.protocol().shared_books();
+    let connection_state = ws.protocol().shared_connection_state();
+    let rest_pacer = Arc::new(RestRequestPacer::new(
+        config.resync_worker_config().rate_limit,
+    )?);
+    let (resync_sender, _resync_receiver) = mpsc::unbounded_channel();
+    let (ws_command_sender, _ws_command_receiver) = mpsc::channel(1);
+    let _audit = RestAuditWorker::new(
+        clob.clone(),
+        books.clone(),
+        connection_state.clone(),
+        RestAuditRecoveryChannels::new(resync_sender, ws_command_sender),
+        NoopRecordingHook,
+        rest_pacer.clone(),
+        config.rest_audit_config(),
+    )?
+    .with_metrics(metrics.clone());
     let _resync = ResyncWorker::new(
         clob,
         books,
+        connection_state,
         NoopRecordingHook,
         config.resync_worker_config(),
     )?
+    .with_rest_pacer(rest_pacer)
     .with_metrics(metrics);
     if let Some(redis_url) = &config.redis_url {
         let _redis = RedisMaterializedViewClient::from_url(redis_url)?;
@@ -227,6 +247,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     let metrics = metrics_registry.handle();
     let gamma = GammaClient::new_for_source(config.gamma_client_config(), config.source)?;
     let clob = ClobRestClient::new(config.clob_rest_client_config())?;
+    let rest_pacer = Arc::new(RestRequestPacer::new(
+        config.resync_worker_config().rate_limit,
+    )?);
     let redis_client = config
         .redis_url
         .as_deref()
@@ -265,6 +288,8 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         }
     };
     let shared_books = ws_client.protocol().shared_books();
+    let shared_connection_state = ws_client.protocol().shared_connection_state();
+    let (ws_command_sender, mut ws_command_receiver) = mpsc::channel(32);
 
     let (mut publisher_handle, mut publisher_task) = match redis_client {
         Some(client) => {
@@ -295,12 +320,15 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     }
 
     let mut resync_worker = match ResyncWorker::new(
-        clob,
+        clob.clone(),
         shared_books.clone(),
+        shared_connection_state.clone(),
         recorder.clone(),
         config.resync_worker_config(),
     ) {
-        Ok(worker) => worker.with_metrics(metrics.clone()),
+        Ok(worker) => worker
+            .with_rest_pacer(rest_pacer.clone())
+            .with_metrics(metrics.clone()),
         Err(error) => {
             drop(ws_client);
             drop(publisher_handle.take());
@@ -319,6 +347,34 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         resync_worker = resync_worker.with_redis_publisher(publisher.clone());
     }
 
+    let mut rest_audit = match RestAuditWorker::new(
+        clob,
+        shared_books.clone(),
+        shared_connection_state,
+        RestAuditRecoveryChannels::new(resync_sender.clone(), ws_command_sender.clone()),
+        recorder.clone(),
+        rest_pacer,
+        config.rest_audit_config(),
+    ) {
+        Ok(worker) => worker.with_metrics(metrics.clone()),
+        Err(error) => {
+            drop(ws_client);
+            drop(publisher_handle.take());
+            if let Some(task) = publisher_task.take() {
+                let _ = task.await;
+            }
+            return fail_after_recorder_setup(
+                recorder,
+                recorder_writer,
+                format!("failed to construct REST audit worker: {error}"),
+            )
+            .await;
+        }
+    };
+    if let Some(publisher) = publisher_handle.as_ref() {
+        rest_audit = rest_audit.with_redis_publisher(publisher.clone());
+    }
+
     let discovery_backoff = BackoffPolicy::new(
         config.discovery_backoff_initial,
         config.discovery_backoff_max,
@@ -334,7 +390,8 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         metrics_shutdown_receiver,
     ));
     let resync_task = tokio::spawn(resync_worker.run(resync_receiver));
-    let (ws_command_sender, mut ws_command_receiver) = mpsc::channel(32);
+    let (rest_audit_shutdown_sender, rest_audit_shutdown_receiver) = watch::channel(false);
+    let mut rest_audit_task = tokio::spawn(rest_audit.run(rest_audit_shutdown_receiver));
     let mut ws_task = tokio::spawn(async move { ws_client.run(&mut ws_command_receiver).await });
     let (discovery_update_sender, mut discovery_updates) = mpsc::channel(8);
     let mut discovery_task =
@@ -357,6 +414,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     tokio::pin!(signal);
     let mut discovery_outcome = None;
     let mut ws_outcome = None;
+    let mut rest_audit_outcome = None;
     let mut signal_error = None;
 
     let stop_reason = loop {
@@ -377,6 +435,10 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             result = &mut ws_task => {
                 ws_outcome = Some(result);
                 break StopReason::WebSocketEnded;
+            }
+            result = &mut rest_audit_task => {
+                rest_audit_outcome = Some(result);
+                break StopReason::RestAuditEnded;
             }
             update = discovery_updates.recv() => {
                 match update {
@@ -407,6 +469,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
                 );
                 if resync_task.is_finished() {
                     break StopReason::ResyncEnded;
+                }
+                if rest_audit_task.is_finished() {
+                    break StopReason::RestAuditEnded;
                 }
                 if publisher_task
                     .as_ref()
@@ -453,7 +518,23 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         &mut errors,
     );
 
-    // 2. Ask the WebSocket task to send a best-effort close and then join it.
+    // 2. Stop the auditor first so it cannot queue recovery or reconnect during shutdown.
+    let _ = rest_audit_shutdown_sender.send(true);
+    if rest_audit_outcome.is_none() {
+        rest_audit_outcome = Some(rest_audit_task.await);
+    }
+    match rest_audit_outcome {
+        Some(Ok(report)) => {
+            if stop_reason == StopReason::RestAuditEnded {
+                errors.push("REST audit ended before shutdown was requested".to_owned());
+            }
+            log_rest_audit_report(&report, config.source.as_str());
+        }
+        Some(Err(error)) => errors.push(format!("REST audit task failed: {error}")),
+        None => errors.push("REST audit produced no join outcome".to_owned()),
+    }
+
+    // 3. Ask the WebSocket task to send a best-effort close and then join it.
     if ws_outcome.is_none() {
         if ws_command_sender.send(WsCommand::Shutdown).await.is_err() {
             errors.push("market WebSocket command channel closed during shutdown".to_owned());
@@ -467,7 +548,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         &mut errors,
     );
 
-    // 3. Closing the last request sender makes T2.3 drain queued and in-flight resync work.
+    // 4. Closing the last request sender makes T2.3 drain queued and in-flight resync work.
     drop(resync_sender);
     match resync_task.await {
         Ok(report) => {
@@ -495,7 +576,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         publisher_handle.as_ref(),
     );
 
-    // 4. Every recorder clone is now gone; await both the writer task and its final flush.
+    // 5. Every recorder clone is now gone; await both the writer task and its final flush.
     match recorder_writer.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => errors.push(format!(
@@ -504,7 +585,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         Err(error) => errors.push(format!("recorder writer task failed: {error}")),
     }
 
-    // 5. Dropping the last publisher handle closes its channel; join its final drain/report.
+    // 6. Dropping the last publisher handle closes its channel; join its final drain/report.
     drop(publisher_handle.take());
     if let Some(task) = publisher_task.take() {
         match task.await {
@@ -640,6 +721,23 @@ fn log_resync_report(report: &ResyncRunReport, source: &str) {
         recording_failures = report.recording_failures,
         outcomes = report.outcomes.len(),
         "resync worker drained"
+    );
+}
+
+fn log_rest_audit_report(report: &RestAuditReport, source: &str) {
+    tracing::info!(
+        component = "rest_audit",
+        source,
+        event_type = "shutdown_report",
+        checked = report.checked,
+        exact = report.exact,
+        reference_stale = report.reference_stale,
+        inconclusive = report.inconclusive,
+        persistent_mismatch = report.persistent_mismatch,
+        repair_requested = report.repair_requested,
+        obsolete = report.obsolete,
+        failures = report.failures,
+        "periodic REST audit stopped"
     );
 }
 

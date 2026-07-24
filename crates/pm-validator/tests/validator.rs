@@ -171,12 +171,21 @@ fn synced_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPaylo
                 "published_at_ms": published_at_ms,
                 "sync_state": "Synced",
                 "last_verified_hash": book.hash,
+                "verified_ws_hash_chain": [],
                 "bids": bids,
                 "asks": asks,
             })
             .to_string(),
         ),
     }
+}
+
+fn set_verified_ws_hash_chain(view: &mut RedisViewPayload, chain: Value) {
+    let mut snapshot: Value =
+        serde_json::from_str(view.snapshot_json.as_deref().expect("snapshot exists"))
+            .expect("valid snapshot");
+    snapshot["verified_ws_hash_chain"] = chain;
+    view.snapshot_json = Some(snapshot.to_string());
 }
 
 fn dirty_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPayload {
@@ -331,6 +340,174 @@ async fn injected_drift_marks_synced_but_different_view_as_critical() {
     assert_eq!(outcome.diff.levels.len(), 1);
     assert_eq!(outcome.diff.levels[0].view_size.as_deref(), Some("7"));
     assert_eq!(outcome.diff.levels[0].rest_size.as_deref(), Some("9"));
+}
+
+#[tokio::test]
+async fn same_timestamp_rest_hash_at_strictly_prior_chain_entry_is_reference_stale() {
+    let rest = signed_book(10_000, "9");
+    let current = signed_book(10_000, "7");
+    let mut view = synced_view(&current, 10_050);
+    set_verified_ws_hash_chain(
+        &mut view,
+        json!([
+            {"timestamp": rest.timestamp, "hash": rest.hash},
+            {"timestamp": current.timestamp, "hash": current.hash},
+        ]),
+    );
+
+    let inspection = validator(Ok(view), Ok(rest.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+    let outcome = &inspection.outcome;
+
+    assert_eq!(outcome.verdict, Verdict::ReferenceStale);
+    assert_eq!(
+        outcome.content_comparison,
+        ContentComparison::ReferenceStale
+    );
+    assert_eq!(outcome.severity, pm_validator::Severity::Warning);
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_hash_matches_prior_verified_ws_state"));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "full_depth_mismatch"));
+    let chain = &inspection
+        .view_snapshot
+        .as_ref()
+        .expect("decoded snapshot")
+        .verified_ws_hash_chain;
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].hash, rest.hash);
+}
+
+#[tokio::test]
+async fn stale_view_keeps_view_stale_verdict_when_content_proves_rest_prefix() {
+    let rest = signed_book(10_000, "9");
+    let current = signed_book(10_000, "7");
+    let mut view = synced_view(&current, 10_050);
+    set_verified_ws_hash_chain(
+        &mut view,
+        json!([
+            {"timestamp": rest.timestamp, "hash": rest.hash},
+            {"timestamp": current.timestamp, "hash": current.hash},
+        ]),
+    );
+
+    let outcome = validator(Ok(view), Ok(rest), 50, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewStale);
+    assert_eq!(
+        outcome.content_comparison,
+        ContentComparison::ReferenceStale
+    );
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_exchange_timestamp_stale"));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_hash_matches_prior_verified_ws_state"));
+}
+
+#[tokio::test]
+async fn same_timestamp_unknown_rest_hash_remains_true_drift() {
+    let rest = signed_book(10_000, "9");
+    let prior = signed_book(10_000, "6");
+    let current = signed_book(10_000, "7");
+    let mut view = synced_view(&current, 10_050);
+    set_verified_ws_hash_chain(
+        &mut view,
+        json!([
+            {"timestamp": prior.timestamp, "hash": prior.hash},
+            {"timestamp": current.timestamp, "hash": current.hash},
+        ]),
+    );
+
+    let outcome = validator(Ok(view), Ok(rest), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+
+    assert_eq!(outcome.verdict, Verdict::Drift);
+    assert_eq!(outcome.content_comparison, ContentComparison::Mismatch);
+    assert!(!outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_hash_matches_prior_verified_ws_state"));
+}
+
+#[tokio::test]
+async fn malformed_verified_ws_hash_chain_fails_closed_before_prefix_classification() {
+    let rest = signed_book(10_000, "9");
+    let prior = signed_book(10_000, "6");
+    let current = signed_book(10_000, "7");
+    let mut too_long = (0..64)
+        .map(|index| {
+            if index % 2 == 0 {
+                json!({"timestamp": current.timestamp, "hash": rest.hash})
+            } else {
+                json!({"timestamp": current.timestamp, "hash": prior.hash})
+            }
+        })
+        .collect::<Vec<_>>();
+    too_long.push(json!({"timestamp": current.timestamp, "hash": current.hash}));
+    let cases = [
+        ("verified_ws_hash_chain_too_long", Value::Array(too_long)),
+        (
+            "verified_ws_hash_chain_timestamp_mismatch",
+            json!([
+                {"timestamp": "9999", "hash": rest.hash},
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
+            "verified_ws_hash_chain_hash_invalid",
+            json!([
+                {"timestamp": current.timestamp, "hash": "not-a-sha1"},
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
+            "verified_ws_hash_chain_adjacent_duplicate",
+            json!([
+                {"timestamp": current.timestamp, "hash": rest.hash},
+                {"timestamp": current.timestamp, "hash": rest.hash},
+                {"timestamp": current.timestamp, "hash": current.hash},
+            ]),
+        ),
+        (
+            "verified_ws_hash_chain_tail_mismatch",
+            json!([{"timestamp": current.timestamp, "hash": rest.hash}]),
+        ),
+    ];
+
+    for (expected_reason, chain) in cases {
+        let mut view = synced_view(&current, 10_050);
+        set_verified_ws_hash_chain(&mut view, chain);
+        let outcome = validator(Ok(view), Ok(rest.clone()), 1_000, 200)
+            .validate_asset_at(ASSET, 10_100)
+            .await;
+
+        assert_eq!(outcome.verdict, Verdict::Drift, "case {expected_reason}");
+        assert_eq!(
+            outcome.content_comparison,
+            ContentComparison::NotComparable,
+            "case {expected_reason}"
+        );
+        assert!(
+            outcome
+                .reason_codes
+                .iter()
+                .any(|reason| reason == expected_reason),
+            "missing reason {expected_reason}: {:?}",
+            outcome.reason_codes
+        );
+    }
 }
 
 #[tokio::test]
@@ -928,6 +1105,11 @@ fn legacy_summary_without_round_coverage_cannot_gain_strict_evidence() {
     let object = legacy.as_object_mut().expect("summary is an object");
     object.remove("latest_round");
     object
+        .get_mut("counts")
+        .and_then(Value::as_object_mut)
+        .expect("counts is an object")
+        .remove("reference_stale");
+    object
         .get_mut("soak")
         .and_then(Value::as_object_mut)
         .expect("soak is an object")
@@ -937,6 +1119,7 @@ fn legacy_summary_without_round_coverage_cannot_gain_strict_evidence() {
         serde_json::from_value(legacy).expect("legacy summary remains readable");
 
     assert!(decoded.latest_round.is_none());
+    assert_eq!(decoded.counts.reference_stale, 0);
     assert!(!decoded.soak.drift_free);
     assert!(!decoded.soak.pass);
 }
@@ -995,7 +1178,102 @@ async fn latest_catalog_round_requires_every_asset_to_be_content_exact() {
     assert!(coverage.complete);
     assert!(coverage.all_catalog_assets_content_comparable);
     assert!(coverage.all_catalog_assets_content_exact);
+    assert!(coverage.all_catalog_assets_content_resolved);
     assert!(summary.soak.pass);
+}
+
+#[tokio::test]
+async fn exact_and_reference_stale_are_both_resolved_without_hiding_mismatch() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("resolved-round", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1", "asset-2"],
+        vec![
+            outcome_for_asset(
+                &exact,
+                "asset-1",
+                21_001,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+            outcome_for_asset(
+                &exact,
+                "asset-2",
+                21_002,
+                Verdict::ReferenceStale,
+                ContentComparison::ReferenceStale,
+            ),
+        ],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert_eq!(coverage.content_comparable_asset_count, 2);
+    assert_eq!(coverage.content_exact_asset_count, 1);
+    assert_eq!(coverage.content_reference_stale_asset_count, 1);
+    assert_eq!(coverage.content_resolved_asset_count, 2);
+    assert_eq!(coverage.content_mismatch_asset_count, 0);
+    assert_eq!(coverage.reference_stale_asset_ids, vec!["asset-2"]);
+    assert!(coverage.mismatch_asset_ids.is_empty());
+    assert!(coverage.all_catalog_assets_content_comparable);
+    assert!(!coverage.all_catalog_assets_content_exact);
+    assert!(coverage.all_catalog_assets_content_resolved);
+    assert_eq!(summary.counts.exact, 1);
+    assert_eq!(summary.counts.reference_stale, 1);
+    assert_eq!(summary.total_checks, 2);
+    assert_eq!(summary.true_drift_checks, 0);
+    assert!(summary.soak.drift_free);
+    assert!(summary.soak.pass);
+}
+
+#[tokio::test]
+async fn legacy_round_coverage_without_resolution_fields_defaults_to_unresolved() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("legacy-round", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1"],
+        vec![outcome_for_asset(
+            &exact,
+            "asset-1",
+            21_001,
+            Verdict::Exact,
+            ContentComparison::Exact,
+        )],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+    let mut legacy = serde_json::to_value(summary).expect("summary serializes");
+    let coverage = legacy
+        .get_mut("latest_round")
+        .and_then(Value::as_object_mut)
+        .expect("coverage is an object");
+    for field in [
+        "content_reference_stale_asset_count",
+        "content_resolved_asset_count",
+        "reference_stale_asset_ids",
+        "all_catalog_assets_content_resolved",
+    ] {
+        coverage.remove(field);
+    }
+
+    let decoded: SummaryReport =
+        serde_json::from_value(legacy).expect("legacy coverage remains readable");
+    let coverage = decoded.latest_round.expect("coverage remains present");
+    assert_eq!(coverage.content_reference_stale_asset_count, 0);
+    assert_eq!(coverage.content_resolved_asset_count, 0);
+    assert!(coverage.reference_stale_asset_ids.is_empty());
+    assert!(!coverage.all_catalog_assets_content_resolved);
 }
 
 #[tokio::test]
@@ -1162,6 +1440,9 @@ async fn every_non_comparable_or_mismatched_asset_blocks_latest_round_pass() {
                 assert_eq!(coverage.content_mismatch_asset_count, 1);
                 assert!(coverage.non_comparable_asset_ids.is_empty());
                 assert_eq!(coverage.mismatch_asset_ids, vec!["asset-2"]);
+            }
+            ContentComparison::ReferenceStale => {
+                unreachable!("case table only contains failure modes")
             }
             ContentComparison::Exact => unreachable!("case table only contains failure modes"),
         }

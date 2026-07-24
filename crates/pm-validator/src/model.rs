@@ -33,6 +33,13 @@ pub struct ViewTopDocument {
     pub spread: Option<Price>,
 }
 
+/// One arrival-ordered WS delta state retained after full-summary hash verification.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct VerifiedWsHashEntry {
+    pub timestamp: String,
+    pub hash: String,
+}
+
 /// Redis full snapshot document consumed only after its top passes the Synced gate.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ViewSnapshotDocument {
@@ -44,6 +51,9 @@ pub struct ViewSnapshotDocument {
     pub published_at_ms: u64,
     pub sync_state: ViewSyncState,
     pub last_verified_hash: String,
+    /// Current-session, current-timestamp verified WS states, oldest to newest.
+    #[serde(default)]
+    pub verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
     pub bids: Vec<BookLevel>,
     pub asks: Vec<BookLevel>,
 }
@@ -53,6 +63,7 @@ pub struct ViewSnapshotDocument {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Verdict {
     Exact,
+    ReferenceStale,
     Drift,
     ViewDirty,
     ViewStale,
@@ -72,6 +83,8 @@ pub enum ContentComparison {
     NotComparable,
     /// Full depth, top of book, and all trusted hashes agree.
     Exact,
+    /// Books differ, but REST exactly matches a strictly prior verified WS state.
+    ReferenceStale,
     /// Comparable books differ in depth, top of book, or hash.
     Mismatch,
 }
@@ -221,10 +234,12 @@ pub struct ValidationEvent {
     pub outcome: ValidationOutcome,
 }
 
-/// Explicit counters for all five primary results plus race inconclusive.
+/// Explicit counters for every mutually exclusive validator result.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct VerdictCounts {
     pub exact: u64,
+    #[serde(default)]
+    pub reference_stale: u64,
     pub drift: u64,
     pub view_dirty: u64,
     pub view_stale: u64,
@@ -244,21 +259,32 @@ pub struct RoundCoverage {
     pub checked_asset_count: usize,
     pub content_comparable_asset_count: usize,
     pub content_exact_asset_count: usize,
+    #[serde(default)]
+    pub content_reference_stale_asset_count: usize,
+    #[serde(default)]
+    pub content_resolved_asset_count: usize,
     pub content_mismatch_asset_count: usize,
     pub missing_asset_ids: Vec<String>,
     pub non_comparable_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub reference_stale_asset_ids: Vec<String>,
     pub mismatch_asset_ids: Vec<String>,
     #[serde(default)]
     pub duplicate_asset_ids: Vec<String>,
     pub complete: bool,
     pub all_catalog_assets_content_comparable: bool,
     pub all_catalog_assets_content_exact: bool,
+    #[serde(default)]
+    pub all_catalog_assets_content_resolved: bool,
 }
 
 impl VerdictCounts {
     pub(crate) fn increment(&mut self, verdict: Verdict) {
         match verdict {
             Verdict::Exact => self.exact = self.exact.saturating_add(1),
+            Verdict::ReferenceStale => {
+                self.reference_stale = self.reference_stale.saturating_add(1);
+            }
             Verdict::Drift => self.drift = self.drift.saturating_add(1),
             Verdict::ViewDirty => self.view_dirty = self.view_dirty.saturating_add(1),
             Verdict::ViewStale => self.view_stale = self.view_stale.saturating_add(1),

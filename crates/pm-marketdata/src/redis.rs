@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::{BookLevel, Price};
-use pm_orderbook::{DirtyReason, OrderBook, SyncState, SyncStateKind};
+use pm_orderbook::{DirtyReason, OrderBook, SyncState, SyncStateKind, VerifiedWsHashEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -154,6 +154,17 @@ pub enum RedisSyncReason {
     },
     /// An upper layer explicitly invalidated the book.
     ExternalMark,
+    /// A low-rate audit proved that REST and an unchanged Synced mirror persistently disagreed.
+    PersistentRestMismatch {
+        /// Timestamp of the captured mirror.
+        local_timestamp: String,
+        /// Hash authorizing the captured mirror.
+        local_hash: String,
+        /// Timestamp of the repeated REST reference.
+        rest_timestamp: String,
+        /// Independently verified REST hash.
+        rest_hash: String,
+    },
     /// A state-changing event omitted its hash.
     MissingHash,
     /// Required metadata for hash calculation was unavailable.
@@ -225,6 +236,8 @@ pub struct RedisSnapshotDocument {
     pub sync_state: RedisSyncState,
     /// Full-book hash verified by `pm-orderbook`.
     pub last_verified_hash: String,
+    /// Current-session same-timestamp verified WS delta chain used to identify REST prefixes.
+    pub verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
     /// Bids from best price to worst price.
     pub bids: Vec<BookLevel>,
     /// Asks from best price to worst price.
@@ -1478,6 +1491,7 @@ fn materialize_asset(
                 published_at_ms,
                 sync_state: RedisSyncState::Synced,
                 last_verified_hash,
+                verified_ws_hash_chain: book.verified_ws_hash_chain().iter().cloned().collect(),
                 bids: book.bids_by_depth().collect(),
                 asks: book.asks_by_depth().collect(),
             };
@@ -1607,6 +1621,17 @@ fn materialized_dirty_reason(reason: &DirtyReason) -> RedisSyncReason {
             snapshot_timestamp: snapshot_timestamp.clone(),
         },
         DirtyReason::ExternalMark => RedisSyncReason::ExternalMark,
+        DirtyReason::PersistentRestMismatch {
+            local_timestamp,
+            local_hash,
+            rest_timestamp,
+            rest_hash,
+        } => RedisSyncReason::PersistentRestMismatch {
+            local_timestamp: local_timestamp.clone(),
+            local_hash: local_hash.clone(),
+            rest_timestamp: rest_timestamp.clone(),
+            rest_hash: rest_hash.clone(),
+        },
         DirtyReason::MissingHash => RedisSyncReason::MissingHash,
         DirtyReason::HashUnavailable { detail } => RedisSyncReason::HashUnavailable {
             detail: detail.clone(),

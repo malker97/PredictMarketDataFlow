@@ -29,8 +29,9 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 ## 4. 里程碑 1 范围与验收
 只做**数据层**：mirror orderbook + Redis 物化视图 + 健康监控。信号/下单是 M2/M3。
 **验收标准**：① 全部单测/回放测试通过；② 24h soak 非 resync 窗口真漂移 = 0，且最新
-catalog round 的全部 assets 都有 raw 对账的 content-exact 证据；③ MarketData 旧根因有回归
-测试覆盖；④ Redis 视图与 health key 正常；⑤ AWS 与本地 mirror 部署跑通。
+catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` 或已证明的
+`REFERENCE_STALE`）证据；③ MarketData 旧根因有回归测试覆盖；④ Redis 视图与 health key
+正常；⑤ AWS 与本地 mirror 部署跑通。
 
 ## 5. 任务台账
 
@@ -70,17 +71,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-exact 证据；③ M
 | T2.4d | 9e24e09 | source-scoped Redis catalog（当前 market/slug/outcome 权威清单）|
 | T3.5 | 870857f | validator inspection + 动态 catalog assets + LAN dashboard |
 | T1.3f | 1ee7a6a | proof-carrying 旧 REST replay；continuity-gap proof invalidation |
-| T3.1d | （本提交） | stale-independent 内容比较；strict catalog/raw round coverage |
+| T3.1d | 10de209 | stale-independent 内容比较；strict catalog/raw round coverage |
+| T2.3c | （本提交） | periodic REST audit；WS hash lineage；generation-gated 主动恢复 |
 
 ### 进行中
-- **T2.3c**：严格 validator 捕获持续 same-timestamp mirror/REST mismatch；实现低 QPS 周期
-  REST audit，对 persistent reference 做 fail-closed 主动 repair。卡：
-  `docs/tasks/T2.3c-periodic-rest-audit-repair.md`。
 - **T3.5a**：dashboard REST depth 方向、Dirty retained snapshot 与跨 asset stale UI 修复。
   卡：`docs/tasks/T3.5a-dashboard-truth-rendering.md`。
 - **T3.2c**：T3.1d 已部署，严格窗口从 `2026-07-24T08:59:36Z` 开始并绑定 run
   `1784883576466-25841`；第 7 轮捕获真实 DRIFT，故该窗口永久不合格。完成主动 repair 后需
-  再次归档/重置并跑满。卡：
+  在 T3.5a 后统一部署 T2.3c/T3.5a，再次归档/重置并跑满。卡：
   `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
@@ -126,17 +125,13 @@ catalog round 的全部 assets 都有 raw 对账的 content-exact 证据；③ M
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
 2. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-3. **quiet-book 主动 repair 缺口**：T3.1d 已证明 WS 最后验证末态可能与持续 REST reference
-   在同 timestamp 分叉，且没有后续 WS hash 触发自愈。现场差异为 ask `0.99` 大小
-   `102022.49` vs `97022.49`，hash `e042…` vs `10ba…`。T2.3c 需补低 QPS persistent
-   reference audit/repair，修复前 strict soak 保持 REVIEW。
-4. **dashboard truth rendering**：REST 原始数组方向与 mirror 相反，当前 UI 把 worst 档当 best；
+3. **dashboard truth rendering**：REST 原始数组方向与 mirror 相反，当前 UI 把 worst 档当 best；
    Dirty retained snapshot 和跨 asset stale 数据也可能被画成当前 book。T3.5a 已另卡。
-5. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+4. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-6. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+5. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）

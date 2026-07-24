@@ -3,7 +3,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
-use pm_orderbook::generate_orderbook_summary_hash;
+use pm_orderbook::{generate_orderbook_summary_hash, VERIFIED_WS_HASH_CHAIN_CAPACITY};
 use thiserror::Error;
 
 use crate::clients::{RedisViewPayload, RedisViewReader, RestBookReader};
@@ -296,6 +296,25 @@ where
         outcome.diff.view_snapshot_best_bid = view_best_bid;
         outcome.diff.view_snapshot_best_ask = view_best_ask;
 
+        let verified_chain_within_capacity =
+            snapshot.verified_ws_hash_chain.len() <= VERIFIED_WS_HASH_CHAIN_CAPACITY;
+        let verified_chain_timestamps_match = snapshot
+            .verified_ws_hash_chain
+            .iter()
+            .all(|entry| entry.timestamp == snapshot.timestamp);
+        let verified_chain_hashes_valid = snapshot
+            .verified_ws_hash_chain
+            .iter()
+            .all(|entry| is_lowercase_sha1(&entry.hash));
+        let verified_chain_has_no_adjacent_duplicates = snapshot
+            .verified_ws_hash_chain
+            .windows(2)
+            .all(|pair| pair[0] != pair[1]);
+        let verified_chain_tail_matches_current = snapshot
+            .verified_ws_hash_chain
+            .last()
+            .is_none_or(|entry| entry.hash == snapshot.last_verified_hash);
+
         let mut view_invariant_failed = false;
         let mut invariant = |condition: bool, reason: &'static str| {
             if !condition {
@@ -337,6 +356,26 @@ where
         invariant(
             top.last_verified_hash.as_deref() == Some(snapshot.last_verified_hash.as_str()),
             "view_hash_association_mismatch",
+        );
+        invariant(
+            verified_chain_within_capacity,
+            "verified_ws_hash_chain_too_long",
+        );
+        invariant(
+            verified_chain_timestamps_match,
+            "verified_ws_hash_chain_timestamp_mismatch",
+        );
+        invariant(
+            verified_chain_hashes_valid,
+            "verified_ws_hash_chain_hash_invalid",
+        );
+        invariant(
+            verified_chain_has_no_adjacent_duplicates,
+            "verified_ws_hash_chain_adjacent_duplicate",
+        );
+        invariant(
+            verified_chain_tail_matches_current,
+            "verified_ws_hash_chain_tail_mismatch",
         );
         invariant(duplicate_view_bids.is_empty(), "view_duplicate_bid_price");
         invariant(duplicate_view_asks.is_empty(), "view_duplicate_ask_price");
@@ -513,14 +552,27 @@ where
                 || view_best_bid != rest_best_bid
                 || view_best_ask != rest_best_ask
                 || outcome.hashes.all_three_match != Some(true);
-            outcome.content_comparison = if content_mismatch {
-                ContentComparison::Mismatch
-            } else {
-                ContentComparison::Exact
-            };
             if content_mismatch {
+                if rest_hash_is_strict_prior_verified_ws_state(&snapshot, &rest.hash) {
+                    outcome.content_comparison = ContentComparison::ReferenceStale;
+                    push_reason(
+                        &mut outcome.reason_codes,
+                        "rest_hash_matches_prior_verified_ws_state",
+                    );
+                    return completed!(
+                        outcome,
+                        if view_stale {
+                            Verdict::ViewStale
+                        } else {
+                            Verdict::ReferenceStale
+                        },
+                        monotonic_start.elapsed(),
+                    );
+                }
+                outcome.content_comparison = ContentComparison::Mismatch;
                 return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
             }
+            outcome.content_comparison = ContentComparison::Exact;
             return completed!(
                 outcome,
                 if view_stale {
@@ -643,7 +695,9 @@ fn finish(
     outcome.verdict = verdict;
     outcome.severity = match verdict {
         Verdict::Exact => Severity::Info,
-        Verdict::ViewDirty | Verdict::RaceInconclusive => Severity::Warning,
+        Verdict::ReferenceStale | Verdict::ViewDirty | Verdict::RaceInconclusive => {
+            Severity::Warning
+        }
         Verdict::ViewStale | Verdict::Unavailable => Severity::Error,
         Verdict::Drift => Severity::Critical,
     };
@@ -689,6 +743,25 @@ fn pair_equal(left: &Option<String>, right: &Option<String>) -> Option<bool> {
         (Some(left), Some(right)) => Some(left == right),
         _ => None,
     }
+}
+
+fn is_lowercase_sha1(hash: &str) -> bool {
+    hash.len() == 40
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn rest_hash_is_strict_prior_verified_ws_state(
+    snapshot: &ViewSnapshotDocument,
+    rest_hash: &str,
+) -> bool {
+    rest_hash != snapshot.last_verified_hash
+        && snapshot
+            .verified_ws_hash_chain
+            .iter()
+            .take(snapshot.verified_ws_hash_chain.len().saturating_sub(1))
+            .any(|entry| entry.hash == rest_hash)
 }
 
 fn push_reason(reasons: &mut Vec<String>, reason: &str) {

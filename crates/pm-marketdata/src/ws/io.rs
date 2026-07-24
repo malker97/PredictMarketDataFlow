@@ -458,6 +458,8 @@ impl MarketWsConfig {
 pub enum WsCommand {
     /// Apply one exact T2.1 hot-reload diff.
     ApplySubscriptionDiff(SubscriptionDiff),
+    /// Close the current transport and establish a fresh subscribed generation.
+    ForceReconnect,
     /// Stop after a best-effort graceful close.
     Shutdown,
 }
@@ -656,6 +658,7 @@ where
                         self.protocol.apply_subscription_diff(&diff)?;
                         continue;
                     }
+                    Some(WsCommand::ForceReconnect) => continue,
                     Some(WsCommand::Shutdown) | None => return Ok(()),
                 }
             }
@@ -774,6 +777,10 @@ where
                                 let _ = self.transport.send(OutboundMessage::Close).await;
                                 return Ok(ConnectedExit::NoSubscriptions);
                             }
+                        }
+                        Some(WsCommand::ForceReconnect) => {
+                            let _ = self.transport.send(OutboundMessage::Close).await;
+                            return Ok(ConnectedExit::Disconnected);
                         }
                         Some(WsCommand::Shutdown) | None => {
                             let _ = self.transport.send(OutboundMessage::Close).await;
@@ -1000,6 +1007,7 @@ where
                         Some(WsCommand::ApplySubscriptionDiff(diff)) => {
                             self.protocol.apply_subscription_diff(&diff)?;
                         }
+                        Some(WsCommand::ForceReconnect) => return Ok(RetryWait::Retry),
                         Some(WsCommand::Shutdown) | None => return Ok(RetryWait::Shutdown),
                     }
                 }

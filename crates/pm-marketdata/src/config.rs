@@ -14,6 +14,7 @@ use crate::gamma::{default_end_window, GammaClientConfig};
 use crate::metrics::{HealthPolicy, MetricsConfig, SloThresholds};
 use crate::observability::LogFormat;
 use crate::redis::RedisPublisherConfig;
+use crate::rest_audit::RestAuditConfig;
 use crate::resync::{
     ClobRestClientConfig, RestRateLimit, ResyncWorkerConfig, MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR,
 };
@@ -22,7 +23,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 53] = [
+const FIELD_ENV: [(&str, &str); 55] = [
     ("source", "PM_MD_SOURCE"),
     ("crypto_symbols", "PM_MD_CRYPTO_SYMBOLS"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
@@ -70,6 +71,11 @@ const FIELD_ENV: [(&str, &str); 53] = [
     ),
     ("resync_rate_requests", "PM_MD_RESYNC_RATE_REQUESTS"),
     ("resync_rate_period_ms", "PM_MD_RESYNC_RATE_PERIOD_MS"),
+    ("rest_audit_interval_ms", "PM_MD_REST_AUDIT_INTERVAL_MS"),
+    (
+        "rest_audit_confirmation_ms",
+        "PM_MD_REST_AUDIT_CONFIRMATION_MS",
+    ),
     ("redis_channel_capacity", "PM_MD_REDIS_CHANNEL_CAPACITY"),
     ("redis_coalesce_ms", "PM_MD_REDIS_COALESCE_MS"),
     ("redis_top_ttl_secs", "PM_MD_REDIS_TOP_TTL_SECS"),
@@ -190,6 +196,10 @@ pub struct DaemonConfig {
     pub resync_rate_requests: u32,
     /// REST pacing period.
     pub resync_rate_period: Duration,
+    /// Delay between round-robin periodic REST audit requests.
+    pub rest_audit_interval: Duration,
+    /// Minimum delay between identical references used to prove persistence.
+    pub rest_audit_confirmation_interval: Duration,
     /// Redis publisher channel capacity.
     pub redis_channel_capacity: usize,
     /// Redis intent coalescing window.
@@ -240,6 +250,7 @@ impl Default for DaemonConfig {
         let ws = MarketWsConfig::default();
         let clob = ClobRestClientConfig::default();
         let resync = ResyncWorkerConfig::default();
+        let rest_audit = RestAuditConfig::default();
         let redis = RedisPublisherConfig::default();
         let metrics = MetricsConfig::default();
         let health = HealthPolicy::default();
@@ -276,6 +287,8 @@ impl Default for DaemonConfig {
             resync_snapshot_rollback_retry_floor: resync.snapshot_rollback_retry_floor,
             resync_rate_requests: resync.rate_limit.requests,
             resync_rate_period: resync.rate_limit.period,
+            rest_audit_interval: rest_audit.interval,
+            rest_audit_confirmation_interval: rest_audit.confirmation_interval,
             redis_channel_capacity: redis.channel_capacity,
             redis_coalesce_window: redis.coalesce_window,
             redis_top_ttl: redis.top_ttl,
@@ -409,6 +422,15 @@ impl DaemonConfig {
         }
     }
 
+    /// Low-rate periodic REST audit timing.
+    #[must_use]
+    pub const fn rest_audit_config(&self) -> RestAuditConfig {
+        RestAuditConfig {
+            interval: self.rest_audit_interval,
+            confirmation_interval: self.rest_audit_confirmation_interval,
+        }
+    }
+
     /// Source-scoped Redis publisher settings.
     #[must_use]
     pub fn redis_publisher_config(&self) -> RedisPublisherConfig {
@@ -533,6 +555,14 @@ impl DaemonConfig {
         insert!(
             "resync_rate_period_ms",
             duration_ms(self.resync_rate_period)
+        );
+        insert!(
+            "rest_audit_interval_ms",
+            duration_ms(self.rest_audit_interval)
+        );
+        insert!(
+            "rest_audit_confirmation_ms",
+            duration_ms(self.rest_audit_confirmation_interval)
         );
         insert!("redis_channel_capacity", self.redis_channel_capacity);
         insert!("redis_coalesce_ms", duration_ms(self.redis_coalesce_window));
@@ -662,6 +692,12 @@ impl DaemonConfig {
             "resync_rate_period_ms" => {
                 self.resync_rate_period = parse_millis(field, value)?;
             }
+            "rest_audit_interval_ms" => {
+                self.rest_audit_interval = parse_millis(field, value)?;
+            }
+            "rest_audit_confirmation_ms" => {
+                self.rest_audit_confirmation_interval = parse_millis(field, value)?;
+            }
             "redis_channel_capacity" => {
                 self.redis_channel_capacity = parse_number(field, value)?;
             }
@@ -782,6 +818,11 @@ impl DaemonConfig {
                 "resync rate-limit spacing must be at least one nanosecond",
             ));
         }
+        require_duration("rest_audit_interval_ms", self.rest_audit_interval)?;
+        require_duration(
+            "rest_audit_confirmation_ms",
+            self.rest_audit_confirmation_interval,
+        )?;
         require_nonzero(
             "redis_channel_capacity",
             usize_u64(self.redis_channel_capacity),
@@ -1274,6 +1315,53 @@ mod tests {
         assert!(error
             .to_string()
             .contains("batch_finalize_after_ms must be greater than zero"));
+    }
+
+    #[test]
+    fn rest_audit_timing_defaults_configures_and_rejects_zero() {
+        let defaults = DaemonConfig::from_layers(None, &[]).expect("valid defaults");
+        assert_eq!(defaults.rest_audit_interval, Duration::from_secs(1));
+        assert_eq!(
+            defaults.rest_audit_confirmation_interval,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            defaults.rest_audit_config(),
+            RestAuditConfig {
+                interval: Duration::from_secs(1),
+                confirmation_interval: Duration::from_secs(5),
+            }
+        );
+
+        let configured = DaemonConfig::from_layers(
+            Some(
+                r#"
+                rest_audit_interval_ms = 1250
+                rest_audit_confirmation_ms = 7500
+                "#,
+            ),
+            &[("rest_audit_interval_ms", "1500")],
+        )
+        .expect("valid REST audit timing");
+        assert_eq!(configured.rest_audit_interval, Duration::from_millis(1500));
+        assert_eq!(
+            configured.rest_audit_confirmation_interval,
+            Duration::from_millis(7500)
+        );
+        assert_eq!(configured.redacted_json()["rest_audit_interval_ms"], 1500);
+        assert_eq!(
+            configured.redacted_json()["rest_audit_confirmation_ms"],
+            7500
+        );
+
+        for field in ["rest_audit_interval_ms", "rest_audit_confirmation_ms"] {
+            let input = format!("{field} = 0");
+            let error = DaemonConfig::from_layers(Some(&input), &[])
+                .expect_err("zero REST audit timing must fail");
+            assert!(error
+                .to_string()
+                .contains(&format!("{field} must be greater than zero")));
+        }
     }
 
     #[test]

@@ -17,7 +17,8 @@ pub use io::{
 };
 pub use protocol::{
     initial_subscription_message, subscription_update_message, ConnectionBackoff, ConnectionHealth,
-    ControlMessage, EventDisposition, FrameReport, MarketWsProtocol, ProtocolCounters,
-    ResyncRequest, ResyncTrigger, SubscriptionMessageError, SubscriptionOperation,
-    SubscriptionOptions, DEFAULT_MARKET_WS_ENDPOINT,
+    ConnectionSession, ControlMessage, EventDisposition, FrameReport, MarketWsProtocol,
+    ProtocolCounters, ResyncRequest, ResyncTrigger, SharedConnectionState,
+    SubscriptionMessageError, SubscriptionOperation, SubscriptionOptions,
+    DEFAULT_MARKET_WS_ENDPOINT,
 };

@@ -14,7 +14,7 @@ use pm_core::types::events::{
 };
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, LastTradePrice, Price, Size};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 pub mod replay;
@@ -24,6 +24,9 @@ pub mod replay;
 /// The queue allocates on demand. Overflow fails closed and advances the next snapshot floor
 /// rather than dropping one delta and pretending continuity.
 pub const RESYNC_DELTA_BUFFER_CAPACITY: usize = 1_024;
+
+/// Maximum same-timestamp verified WS delta states retained for REST-prefix arbitration.
+pub const VERIFIED_WS_HASH_CHAIN_CAPACITY: usize = 64;
 
 /// Common read-only view over a complete WebSocket or REST book snapshot.
 ///
@@ -287,6 +290,17 @@ pub enum DirtyReason {
     },
     /// An upper layer explicitly invalidated the book.
     ExternalMark,
+    /// Two spaced, self-verified REST audits disagreed with an unchanged Synced mirror.
+    PersistentRestMismatch {
+        /// Mirror timestamp captured before both REST samples.
+        local_timestamp: String,
+        /// Hash authorizing the captured mirror.
+        local_hash: String,
+        /// Timestamp carried by the repeated REST reference.
+        rest_timestamp: String,
+        /// Independently verified hash carried by the repeated REST reference.
+        rest_hash: String,
+    },
     /// A state-changing event did not carry a hash.
     MissingHash,
     /// A hash was present but required summary metadata was unavailable.
@@ -408,6 +422,11 @@ pub enum TransitionError {
         /// State in which the invalid call was made.
         current: SyncStateKind,
     },
+    /// A connection-scoped WS snapshot was offered while the book was already safe to read.
+    WsSessionSnapshotRequiresRecovery {
+        /// State in which the invalid call was made.
+        current: SyncStateKind,
+    },
 }
 
 impl fmt::Display for TransitionError {
@@ -420,6 +439,12 @@ impl fmt::Display for TransitionError {
                 write!(
                     formatter,
                     "complete_resync requires Resyncing, found {current:?}"
+                )
+            }
+            Self::WsSessionSnapshotRequiresRecovery { current } => {
+                write!(
+                    formatter,
+                    "complete_ws_session_snapshot requires Dirty or Resyncing, found {current:?}"
                 )
             }
         }
@@ -514,6 +539,12 @@ enum HashResolution {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerificationOrigin {
+    Snapshot,
+    WsDelta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LevelOrder {
     Ascending,
     Descending,
@@ -593,6 +624,15 @@ struct ResyncTickSizeFence {
     order_ambiguous: bool,
 }
 
+/// One arrival-ordered WS delta state retained after full-summary hash verification.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct VerifiedWsHashEntry {
+    /// Exchange timestamp attached to the verified state.
+    pub timestamp: String,
+    /// Full-summary hash that verified the state.
+    pub hash: String,
+}
+
 /// Aggregated bid and ask state for one outcome asset.
 ///
 /// Ordinary read methods remain available while Pending, Dirty, or Resyncing for observability.
@@ -617,6 +657,7 @@ pub struct OrderBook {
     resync_replay_proof_invalidated: bool,
     resync_tick_size_fence: Option<ResyncTickSizeFence>,
     last_event_hash: Option<String>,
+    verified_ws_hash_chain: VecDeque<VerifiedWsHashEntry>,
     bids: BTreeMap<Price, Size>,
     asks: BTreeMap<Price, Size>,
     bid_hash_order: LevelOrder,
@@ -645,6 +686,7 @@ impl Default for OrderBook {
             resync_replay_proof_invalidated: false,
             resync_tick_size_fence: None,
             last_event_hash: None,
+            verified_ws_hash_chain: VecDeque::new(),
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
             bid_hash_order: LevelOrder::Descending,
@@ -881,9 +923,7 @@ impl OrderBook {
             } => {
                 self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
-                self.sync_state = SyncState::Synced {
-                    last_verified_hash: hash,
-                };
+                self.set_synced(hash, VerificationOrigin::WsDelta);
                 ApplyOutcome::Applied {
                     levels: matching_count,
                     verified: true,
@@ -1086,6 +1126,25 @@ impl OrderBook {
         };
     }
 
+    /// Marks a verified live view dirty while retaining its exact `(timestamp, hash)` floor.
+    ///
+    /// Use this only for upper-layer continuity gaps. Internal verification failures must use
+    /// [`Self::mark_dirty`] so an unsuccessfully installed candidate cannot become recovery proof.
+    pub fn mark_dirty_preserving_verified_floor(&mut self, reason: DirtyReason) {
+        let verified_floor = match (&self.sync_state, self.timestamp.as_deref()) {
+            (SyncState::Synced { last_verified_hash }, Some(timestamp))
+                if self.calculate_hash().as_deref() == Ok(last_verified_hash.as_str()) =>
+            {
+                Some((timestamp.to_owned(), last_verified_hash.clone()))
+            }
+            _ => None,
+        };
+        self.mark_dirty(reason);
+        if let Some((timestamp, expected_hash)) = verified_floor {
+            self.observe_resync_depth_fence(&timestamp, Some(&expected_hash));
+        }
+    }
+
     /// Invalidates proof that the current recovery queue continuously covers an older snapshot.
     ///
     /// Transport/session gaps and unparseable targeted frames must call this even if the book is
@@ -1093,6 +1152,7 @@ impl OrderBook {
     /// snapshot can clear the invalidation fence.
     pub fn invalidate_resync_replay_proof(&mut self) {
         self.resync_replay_proof_invalidated = true;
+        self.verified_ws_hash_chain.clear();
     }
 
     /// Starts a controlled resync from Dirty.
@@ -1144,6 +1204,46 @@ impl OrderBook {
             candidate.sync_state,
             SyncState::Synced { .. } | SyncState::Pending { .. }
         ) {
+            *self = candidate;
+        } else {
+            self.absorb_failed_resync_attempt(&candidate);
+        }
+        Ok(outcome)
+    }
+
+    /// Installs the first full book from a newly connected WS subscription.
+    ///
+    /// A transport boundary invalidates buffered incremental proof, but the new connection's
+    /// self-verifying full snapshot establishes a fresh continuity root. Unlike REST recovery, it
+    /// may therefore arbitrate a different hash at the same timestamp. It may never move the
+    /// timestamp backward, and a failed hash or metadata check leaves the prior book fail-closed.
+    pub fn complete_ws_session_snapshot(
+        &mut self,
+        snapshot: &(impl BookSnapshot + ?Sized),
+    ) -> Result<ApplyOutcome, TransitionError> {
+        if !matches!(
+            self.sync_state,
+            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
+        ) {
+            return Err(TransitionError::WsSessionSnapshotRequiresRecovery {
+                current: self.sync_state.kind(),
+            });
+        }
+
+        let mut candidate = self.clone();
+        candidate.resync_events.clear();
+        candidate.resync_observed_hash = None;
+        candidate.resync_floor_requires_proof = false;
+        candidate.resync_replay_proof_invalidated = false;
+        candidate.resync_tick_size_fence = None;
+        let epoch = candidate
+            .resync_observed_watermark
+            .clone()
+            .or_else(|| candidate.timestamp.clone())
+            .unwrap_or_default();
+        candidate.sync_state = SyncState::Resyncing { epoch };
+        let outcome = candidate.install_resync_snapshot(snapshot);
+        if matches!(candidate.sync_state, SyncState::Synced { .. }) {
             *self = candidate;
         } else {
             self.absorb_failed_resync_attempt(&candidate);
@@ -1281,6 +1381,68 @@ impl OrderBook {
     #[must_use]
     pub fn last_event_hash(&self) -> Option<&str> {
         self.last_event_hash.as_deref()
+    }
+
+    /// Returns the current-session, current-timestamp chain of verified WS delta states.
+    #[must_use]
+    pub const fn verified_ws_hash_chain(&self) -> &VecDeque<VerifiedWsHashEntry> {
+        &self.verified_ws_hash_chain
+    }
+
+    /// Whether `reference_hash` is a strictly earlier state in the current verified WS chain.
+    ///
+    /// The chain must end at the book's current verified hash, preventing a stale entry from a
+    /// different timestamp, snapshot origin, or disconnected session from proving REST staleness.
+    #[must_use]
+    pub fn rest_hash_is_prior_verified_ws_state(
+        &self,
+        timestamp: &str,
+        reference_hash: &str,
+        current_hash: &str,
+    ) -> bool {
+        let Some(tail) = self.verified_ws_hash_chain.back() else {
+            return false;
+        };
+        if self.timestamp.as_deref() != Some(timestamp)
+            || tail.timestamp != timestamp
+            || tail.hash != current_hash
+            || reference_hash == current_hash
+        {
+            return false;
+        }
+        self.verified_ws_hash_chain
+            .iter()
+            .take(self.verified_ws_hash_chain.len().saturating_sub(1))
+            .any(|entry| entry.timestamp == timestamp && entry.hash == reference_hash)
+    }
+
+    /// Fails closed after a persistent REST disagreement if the audit capture is still current.
+    ///
+    /// The current verified `(timestamp, hash)` is retained as the recovery floor. Consequently a
+    /// normal REST resync cannot silently install a different same-timestamp state; a newer
+    /// snapshot or a hash-proved replay is required.
+    pub fn mark_persistent_rest_mismatch(
+        &mut self,
+        expected_timestamp: &str,
+        expected_hash: &str,
+        rest_timestamp: impl Into<String>,
+        rest_hash: impl Into<String>,
+    ) -> bool {
+        let capture_matches = self.timestamp.as_deref() == Some(expected_timestamp)
+            && matches!(
+                &self.sync_state,
+                SyncState::Synced { last_verified_hash } if last_verified_hash == expected_hash
+            );
+        if !capture_matches {
+            return false;
+        }
+        self.mark_dirty_preserving_verified_floor(DirtyReason::PersistentRestMismatch {
+            local_timestamp: expected_timestamp.to_owned(),
+            local_hash: expected_hash.to_owned(),
+            rest_timestamp: rest_timestamp.into(),
+            rest_hash: rest_hash.into(),
+        });
+        true
     }
 
     /// Returns the bid map in ascending numeric key order.
@@ -1707,9 +1869,7 @@ impl OrderBook {
             } => {
                 self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
-                self.sync_state = SyncState::Synced {
-                    last_verified_hash: hash,
-                };
+                self.set_synced(hash, VerificationOrigin::Snapshot);
                 ApplyOutcome::Applied {
                     levels,
                     verified: true,
@@ -1759,9 +1919,7 @@ impl OrderBook {
             } => {
                 self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
-                self.sync_state = SyncState::Synced {
-                    last_verified_hash: hash.clone(),
-                };
+                self.set_synced(hash.clone(), VerificationOrigin::WsDelta);
                 BatchFinalizeOutcome::Verified { hash }
             }
             HashResolution::Mismatched { actual } => {
@@ -1998,6 +2156,36 @@ impl OrderBook {
         }
     }
 
+    fn set_synced(&mut self, hash: String, origin: VerificationOrigin) {
+        if origin == VerificationOrigin::Snapshot {
+            self.verified_ws_hash_chain.clear();
+        } else if let Some(timestamp) = self.timestamp.clone() {
+            if self
+                .verified_ws_hash_chain
+                .back()
+                .is_some_and(|entry| entry.timestamp != timestamp)
+            {
+                self.verified_ws_hash_chain.clear();
+            }
+            let is_duplicate = self
+                .verified_ws_hash_chain
+                .back()
+                .is_some_and(|entry| entry.timestamp == timestamp && entry.hash == hash);
+            if !is_duplicate {
+                if self.verified_ws_hash_chain.len() >= VERIFIED_WS_HASH_CHAIN_CAPACITY {
+                    self.verified_ws_hash_chain.pop_front();
+                }
+                self.verified_ws_hash_chain.push_back(VerifiedWsHashEntry {
+                    timestamp,
+                    hash: hash.clone(),
+                });
+            }
+        }
+        self.sync_state = SyncState::Synced {
+            last_verified_hash: hash,
+        };
+    }
+
     fn add_pending_last_trade_candidates(&mut self, price: Price) {
         for candidate in LastTradePrice::candidates_from_event_price(price) {
             Self::push_unique_candidate(&mut self.pending_last_trade_candidates, candidate);
@@ -2023,7 +2211,11 @@ fn non_empty_hash(hash: Option<&str>) -> Option<&str> {
     hash.filter(|value| !value.is_empty())
 }
 
-fn compare_timestamps(left: &str, right: &str) -> Option<Ordering> {
+/// Compares numeric millisecond or canonical ISO-8601 exchange timestamps without guessing.
+///
+/// Returns `None` when either value is outside those two explicitly supported domains.
+#[must_use]
+pub fn compare_timestamps(left: &str, right: &str) -> Option<Ordering> {
     match (left.parse::<u128>(), right.parse::<u128>()) {
         (Ok(left), Ok(right)) => Some(left.cmp(&right)),
         _ if looks_like_canonical_iso8601(left) && looks_like_canonical_iso8601(right) => {
@@ -4044,6 +4236,90 @@ mod tests {
             .last_trade_price_wire()
             .unwrap()
             .wire_eq(price("0.770").into()));
+    }
+
+    #[test]
+    fn current_session_ws_hash_chain_proves_only_a_strict_prior_state() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        let first_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(first_hash.clone());
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &second);
+        let second_hash = authority.calculate_hash().unwrap();
+        second.price_changes[0].hash = Some(second_hash.clone());
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        assert!(matches!(
+            book.apply_price_change_checked(&first),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(matches!(
+            book.apply_price_change_checked(&second),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &second_hash, &second_hash));
+
+        book.invalidate_resync_replay_proof();
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+    }
+
+    #[test]
+    fn continuity_gap_cannot_accept_a_conflicting_same_timestamp_snapshot() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let conflicting =
+            signed_snapshot("100", vec![level("0.4", "40")], vec![level("0.6", "60")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+
+        book.mark_dirty_preserving_verified_floor(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        assert!(matches!(
+            book.complete_resync(&conflicting),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+    }
+
+    #[test]
+    fn fresh_ws_session_snapshot_arbitrates_same_timestamp_without_rest_rollback_escape() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let fresh_ws = signed_snapshot("100", vec![level("0.4", "40")], vec![level("0.6", "60")]);
+
+        let mut rest_path = OrderBook::from_book_snapshot(&initial);
+        rest_path.mark_dirty_preserving_verified_floor(DirtyReason::Disconnected);
+        rest_path.begin_resync("100").unwrap();
+        assert!(matches!(
+            rest_path.complete_resync(&fresh_ws),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(!rest_path.sync_state().is_synced());
+        assert_eq!(rest_path.calculate_hash().unwrap(), initial.hash);
+
+        let mut ws_path = OrderBook::from_book_snapshot(&initial);
+        ws_path.mark_dirty_preserving_verified_floor(DirtyReason::Disconnected);
+        assert!(matches!(
+            ws_path.complete_ws_session_snapshot(&fresh_ws),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(ws_path.sync_state().is_synced());
+        assert_eq!(ws_path.calculate_hash().unwrap(), fresh_ws.hash);
+        assert!(ws_path.verified_ws_hash_chain().is_empty());
     }
 
     #[test]

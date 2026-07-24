@@ -8,6 +8,7 @@ pub mod gamma;
 pub mod metrics;
 pub mod observability;
 pub mod redis;
+pub mod rest_audit;
 pub mod resync;
 pub mod runner;
 pub mod ws;
@@ -23,7 +24,7 @@ pub use metrics::{
     run_periodic_metrics_summary, ComponentHealthState, DiscoveryMetrics, HealthPolicy,
     LatencyHistogramSnapshot, LatencyMetricsSnapshot, LatencyStage, MetricsConfig,
     MetricsConfigError, MetricsHandle, MetricsRegistry, MetricsSnapshot, OrderBookMetrics,
-    RecorderMetrics, ResyncMetrics, RuntimeHealthSnapshot, SloThresholds,
+    RecorderMetrics, RestAuditMetrics, ResyncMetrics, RuntimeHealthSnapshot, SloThresholds,
 };
 pub use observability::{
     init_tracing, init_tracing_from_env, LogFormat, LOG_FORMAT_ENV, TRACING_FIELD_CONVENTIONS,
@@ -37,19 +38,23 @@ pub use redis::{
     RedisSnapshotDocument, RedisSnapshotWrite, RedisSyncReason, RedisSyncState, RedisTopDocument,
     RedisViewClient, RedisViewError, RedisViewFuture,
 };
+pub use rest_audit::{
+    RestAuditConfig, RestAuditConfigError, RestAuditRecoveryChannels, RestAuditReport,
+    RestAuditWorker, DEFAULT_REST_AUDIT_CONFIRMATION_INTERVAL, DEFAULT_REST_AUDIT_INTERVAL,
+};
 pub use resync::{
     ClobRestClient, ClobRestClientConfig, RestBookClient, RestBookPayload, RestClientError,
-    RestRateLimit, ResyncAssetOutcome, ResyncConfigError, ResyncRunReport, ResyncWorker,
-    ResyncWorkerConfig, DEFAULT_CLOB_REST_BASE_URL,
+    RestRateLimit, RestRequestPacer, ResyncAssetOutcome, ResyncConfigError, ResyncRunReport,
+    ResyncWorker, ResyncWorkerConfig, DEFAULT_CLOB_REST_BASE_URL,
 };
 pub use runner::{DiscoveryRunner, DiscoveryUpdate, RunnerError};
 pub use ws::{
     initial_subscription_message, subscription_update_message, AsyncJsonlRecorder, BookSet,
-    BookSetError, BookSetUpdate, ConnectionBackoff, ConnectionHealth, ControlMessage,
-    EventDisposition, FrameReport, InboundMessage, LatencyObservation, LatencyObserver,
-    MarketWsClient, MarketWsConfig, MarketWsProtocol, NoopLatencyObserver, NoopRecordingHook,
-    OutboundMessage, ProtocolCounters, RecordingHook, RecordingHookError, ResyncRequest,
-    ResyncTrigger, SharedBookSet, SubscriptionMessageError, SubscriptionOperation,
-    SubscriptionOptions, TransportError, TungsteniteTransport, WsCommand, WsRunError, WsTransport,
-    DEFAULT_MARKET_WS_ENDPOINT, DEFAULT_RECORDING_ROTATION_BYTES,
+    BookSetError, BookSetUpdate, ConnectionBackoff, ConnectionHealth, ConnectionSession,
+    ControlMessage, EventDisposition, FrameReport, InboundMessage, LatencyObservation,
+    LatencyObserver, MarketWsClient, MarketWsConfig, MarketWsProtocol, NoopLatencyObserver,
+    NoopRecordingHook, OutboundMessage, ProtocolCounters, RecordingHook, RecordingHookError,
+    ResyncRequest, ResyncTrigger, SharedBookSet, SharedConnectionState, SubscriptionMessageError,
+    SubscriptionOperation, SubscriptionOptions, TransportError, TungsteniteTransport, WsCommand,
+    WsRunError, WsTransport, DEFAULT_MARKET_WS_ENDPOINT, DEFAULT_RECORDING_ROTATION_BYTES,
 };
