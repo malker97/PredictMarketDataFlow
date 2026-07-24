@@ -307,6 +307,8 @@ async fn inspection_returns_the_exact_documents_used_for_classification() {
         .await;
 
     assert_eq!(inspection.outcome.verdict, Verdict::Exact);
+    assert!(inspection.view_snapshot_trusted);
+    assert!(inspection.rest_book_trusted);
     assert_eq!(
         inspection.view_top.as_ref().expect("decoded top").asset_id,
         ASSET
@@ -320,6 +322,54 @@ async fn inspection_returns_the_exact_documents_used_for_classification() {
         book.bids
     );
     assert_eq!(inspection.rest_book, Some(book));
+}
+
+#[tokio::test]
+async fn inspection_snapshot_trust_is_proof_carrying_and_fail_closed() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+
+    let mut internally_consistent_drift = synced_view(&book, 10_050);
+    change_view_bid_size(&mut internally_consistent_drift, "7");
+    let drift = validator(
+        Ok(internally_consistent_drift),
+        Ok(book.clone()),
+        1_000,
+        200,
+    )
+    .inspect_asset_at(ASSET, 10_100)
+    .await;
+
+    let dirty = validator(Ok(dirty_view(&book, 10_050)), Ok(book.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+
+    let mut broken_association = synced_view(&book, 10_050);
+    let mut snapshot: Value = serde_json::from_str(
+        broken_association
+            .snapshot_json
+            .as_deref()
+            .expect("snapshot exists"),
+    )
+    .expect("valid snapshot");
+    snapshot["view_version"] = json!(43);
+    broken_association.snapshot_json = Some(snapshot.to_string());
+    let broken = validator(Ok(broken_association), Ok(book), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+
+    assert_eq!(exact.outcome.verdict, Verdict::Exact);
+    assert!(exact.view_snapshot_trusted);
+    assert_eq!(drift.outcome.verdict, Verdict::Drift);
+    assert!(drift.view_snapshot_trusted);
+    assert_eq!(dirty.outcome.verdict, Verdict::ViewDirty);
+    assert!(!dirty.view_snapshot_trusted);
+    assert!(dirty.rest_book_trusted);
+    assert_eq!(broken.outcome.verdict, Verdict::Drift);
+    assert!(!broken.view_snapshot_trusted);
+    assert!(broken.rest_book_trusted);
 }
 
 #[tokio::test]
@@ -1064,18 +1114,20 @@ async fn internally_unverifiable_rest_reference_is_unavailable_not_daemon_drift(
     let valid_book = signed_book(10_000, "9");
     let mut invalid_rest = valid_book.clone();
     invalid_rest.hash = "not-the-calculated-hash".to_owned();
-    let outcome = validator(
+    let inspection = validator(
         Ok(synced_view(&valid_book, 10_050)),
         Ok(invalid_rest),
         1_000,
         200,
     )
-    .validate_asset_at(ASSET, 10_100)
+    .inspect_asset_at(ASSET, 10_100)
     .await;
+    let outcome = &inspection.outcome;
 
     assert_eq!(outcome.verdict, Verdict::Unavailable);
     assert_eq!(outcome.content_comparison, ContentComparison::NotComparable);
     assert_eq!(outcome.hashes.rest_reported_calculated_match, Some(false));
+    assert!(!inspection.rest_book_trusted);
 }
 
 #[tokio::test]

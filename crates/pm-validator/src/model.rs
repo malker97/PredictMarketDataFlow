@@ -192,6 +192,12 @@ pub struct ValidationOutcome {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ValidationInspection {
     pub outcome: ValidationOutcome,
+    /// True only after the decoded top/snapshot pair passes every validator invariant.
+    #[serde(default)]
+    pub view_snapshot_trusted: bool,
+    /// True only after the REST book independently passes identity, time, hash, and level checks.
+    #[serde(default)]
+    pub rest_book_trusted: bool,
     pub view_top: Option<ViewTopDocument>,
     pub view_snapshot: Option<ViewSnapshotDocument>,
     pub rest_book: Option<OrderBookResponse>,

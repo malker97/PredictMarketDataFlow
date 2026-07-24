@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -167,29 +167,41 @@ impl AppState {
         };
         let catalog: RedisCatalogDocument = serde_json::from_str(&json)
             .map_err(|error| format!("catalog decode failed: {error}"))?;
-        let catalog = validate_catalog(&self.config, catalog)?;
-        *self.catalog.lock().await = Some(Cached {
+        let candidate = validate_catalog(&self.config, catalog)?;
+        let mut cache = self.catalog.lock().await;
+        if let Some(current) = cache.as_ref() {
+            if !catalog_candidate_can_replace(&current.value, &candidate) {
+                return Ok(current.value.clone());
+            }
+        }
+        *cache = Some(Cached {
             loaded_at: Instant::now(),
-            value: catalog.clone(),
+            value: candidate.clone(),
         });
-        Ok(catalog)
+        let mut comparisons = self.comparisons.lock().await;
+        retain_catalog_comparisons(&mut comparisons, &candidate);
+        Ok(candidate)
     }
 
     async fn comparison(&self, asset_id: &str) -> Result<Value, ApiError> {
         let catalog = self.catalog().await.map_err(ApiError::unavailable)?;
-        if !catalog
-            .markets
-            .iter()
-            .flat_map(|market| market.outcomes.iter())
-            .any(|outcome| outcome.asset_id == asset_id)
-        {
+        if !catalog_contains_asset(&catalog, asset_id) {
             return Err(ApiError::not_found(
                 "asset is not present in the current catalog",
             ));
         }
         {
-            let cache = self.comparisons.lock().await;
-            if let Some(cached) = cache.get(asset_id) {
+            let catalog = self.catalog.lock().await;
+            if !catalog
+                .as_ref()
+                .is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id))
+            {
+                return Err(ApiError::not_found(
+                    "asset is not present in the current catalog",
+                ));
+            }
+            let comparisons = self.comparisons.lock().await;
+            if let Some(cached) = comparisons.get(asset_id) {
                 if cached.loaded_at.elapsed() <= self.config.comparison_cache {
                     return Ok(cached.value.clone());
                 }
@@ -203,6 +215,15 @@ impl AppState {
         let inspection = self.validator.inspect_asset(asset_id).await;
         let value = serde_json::to_value(inspection)
             .map_err(|error| ApiError::internal(error.to_string()))?;
+        let catalog = self.catalog.lock().await;
+        let asset_is_current = catalog
+            .as_ref()
+            .is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id));
+        if !asset_is_current {
+            return Err(ApiError::not_found(
+                "asset left the catalog while comparison was running",
+            ));
+        }
         self.comparisons.lock().await.insert(
             asset_id.to_owned(),
             Cached {
@@ -240,7 +261,7 @@ impl AppState {
             "checked_at_ms": unix_timestamp_ms(),
             "catalog_published_at_ms": catalog.published_at_ms,
             "market_count": catalog.markets.len(),
-            "asset_count": catalog.markets.len().saturating_mul(2),
+            "asset_count": catalog_asset_count(&catalog),
             "components": components,
         }))
     }
@@ -392,6 +413,42 @@ fn validate_catalog(
     Ok(catalog)
 }
 
+fn catalog_asset_count(catalog: &RedisCatalogDocument) -> usize {
+    catalog
+        .markets
+        .iter()
+        .map(|market| market.outcomes.len())
+        .sum()
+}
+
+fn catalog_candidate_can_replace(
+    current: &RedisCatalogDocument,
+    candidate: &RedisCatalogDocument,
+) -> bool {
+    candidate.published_at_ms > current.published_at_ms || candidate == current
+}
+
+fn catalog_contains_asset(catalog: &RedisCatalogDocument, asset_id: &str) -> bool {
+    catalog
+        .markets
+        .iter()
+        .flat_map(|market| market.outcomes.iter())
+        .any(|outcome| outcome.asset_id == asset_id)
+}
+
+fn retain_catalog_comparisons<T>(
+    comparisons: &mut HashMap<String, T>,
+    catalog: &RedisCatalogDocument,
+) {
+    let active_assets: HashSet<&str> = catalog
+        .markets
+        .iter()
+        .flat_map(|market| market.outcomes.iter())
+        .map(|outcome| outcome.asset_id.as_str())
+        .collect();
+    comparisons.retain(|asset_id, _| active_assets.contains(asset_id.as_str()));
+}
+
 struct HttpResponse {
     status: u16,
     content_type: &'static str,
@@ -484,6 +541,32 @@ fn unix_timestamp_ms() -> u64 {
 mod tests {
     use super::*;
 
+    fn catalog_market(
+        condition_id: &str,
+        first_asset: &str,
+        second_asset: &str,
+    ) -> pm_marketdata::RedisCatalogMarket {
+        pm_marketdata::RedisCatalogMarket {
+            condition_id: condition_id.to_owned(),
+            event_slug: "event".to_owned(),
+            slug: format!("market-{condition_id}"),
+            question: "question".to_owned(),
+            end_time: None,
+            outcomes: [
+                pm_marketdata::RedisCatalogOutcome {
+                    label: "Yes".to_owned(),
+                    asset_id: first_asset.to_owned(),
+                },
+                pm_marketdata::RedisCatalogOutcome {
+                    label: "No".to_owned(),
+                    asset_id: second_asset.to_owned(),
+                },
+            ],
+            tick_size: Some("0.01".to_owned()),
+            neg_risk: Some(false),
+        }
+    }
+
     #[test]
     fn catalog_validation_is_source_schema_and_freshness_fail_closed() {
         let mut config = Config::load().expect("defaults are valid");
@@ -501,5 +584,58 @@ mod tests {
         let mut stale = current;
         stale.published_at_ms = unix_timestamp_ms().saturating_sub(101);
         assert!(validate_catalog(&config, stale).is_err());
+    }
+
+    #[test]
+    fn catalog_counts_outcomes_and_prunes_retired_comparisons() {
+        let catalog = RedisCatalogDocument {
+            schema_version: 1,
+            source: "crypto-hourly".to_owned(),
+            published_at_ms: unix_timestamp_ms(),
+            markets: vec![
+                catalog_market("one", "active-a", "active-b"),
+                catalog_market("two", "active-c", "active-d"),
+            ],
+        };
+        let mut comparisons = HashMap::from([
+            ("active-a".to_owned(), 1),
+            ("active-d".to_owned(), 2),
+            ("retired".to_owned(), 3),
+        ]);
+
+        assert_eq!(catalog_asset_count(&catalog), 4);
+        assert!(catalog_contains_asset(&catalog, "active-c"));
+        assert!(!catalog_contains_asset(&catalog, "retired"));
+        retain_catalog_comparisons(&mut comparisons, &catalog);
+
+        assert_eq!(comparisons.len(), 2);
+        assert_eq!(comparisons.get("active-a"), Some(&1));
+        assert_eq!(comparisons.get("active-d"), Some(&2));
+        assert!(!comparisons.contains_key("retired"));
+    }
+
+    #[test]
+    fn catalog_cache_rejects_late_older_or_ambiguous_same_timestamp_values() {
+        let current = RedisCatalogDocument {
+            schema_version: 1,
+            source: "crypto-hourly".to_owned(),
+            published_at_ms: 200,
+            markets: vec![catalog_market("current", "active-a", "active-b")],
+        };
+        let mut older = current.clone();
+        older.published_at_ms = 199;
+        older.markets = vec![catalog_market("retired", "retired-a", "retired-b")];
+        let mut same_timestamp_conflict = current.clone();
+        same_timestamp_conflict.markets = older.markets.clone();
+        let mut newer = current.clone();
+        newer.published_at_ms = 201;
+
+        assert!(!catalog_candidate_can_replace(&current, &older));
+        assert!(!catalog_candidate_can_replace(
+            &current,
+            &same_timestamp_conflict
+        ));
+        assert!(catalog_candidate_can_replace(&current, &current));
+        assert!(catalog_candidate_can_replace(&current, &newer));
     }
 }

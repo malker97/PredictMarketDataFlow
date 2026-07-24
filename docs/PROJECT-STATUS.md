@@ -72,14 +72,14 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.5 | 870857f | validator inspection + 动态 catalog assets + LAN dashboard |
 | T1.3f | 1ee7a6a | proof-carrying 旧 REST replay；continuity-gap proof invalidation |
 | T3.1d | 10de209 | stale-independent 内容比较；strict catalog/raw round coverage |
-| T2.3c | （本提交） | periodic REST audit；WS hash lineage；generation-gated 主动恢复 |
+| T2.3c | 4b0dfbe | periodic REST audit；WS hash lineage；generation-gated 主动恢复 |
+| T3.5a | （本提交） | dashboard 双侧 trust gate；canonical depth；catalog/selection 竞态修复 |
 
 ### 进行中
-- **T3.5a**：dashboard REST depth 方向、Dirty retained snapshot 与跨 asset stale UI 修复。
-  卡：`docs/tasks/T3.5a-dashboard-truth-rendering.md`。
-- **T3.2c**：T3.1d 已部署，严格窗口从 `2026-07-24T08:59:36Z` 开始并绑定 run
-  `1784883576466-25841`；第 7 轮捕获真实 DRIFT，故该窗口永久不合格。完成主动 repair 后需
-  在 T3.5a 后统一部署 T2.3c/T3.5a，再次归档/重置并跑满。卡：
+- **T3.2c**：T2.3c/T3.5a 已统一部署。旧失败窗口已归档；新 strict 窗口从
+  `2026-07-24T13:52:41Z` 开始并绑定 run `1784901161061-33098` / MainPID 33098。部署前
+  warmup 10 rounds / 280 validations 与早期正式 10 rounds / 280 validations 均为 DRIFT=0、
+  CONTENT_MISMATCH=0；24h 尚未跑满。卡：
   `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
@@ -100,13 +100,13 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **soak v4（当前）**：BTC/ETH 12 markets / 24 assets，crypto/validator/dashboard active，
-  daily-temperature inactive；dashboard `http://192.168.50.110:8080`。T3.1d release 为
-  `/home/zhengmao/releases/polymarket-20260724T085923Z-t31d`，旧产物归档
-  `~/soak/pre-t31d-20260724T085923Z/`；窗口起点 `2026-07-24T08:59:36Z`，绑定
-  `SOAK-RUN-ID=1784883576466-25841`。未重启 marketdata、未清 Redis。第 7 轮已捕获并持续
-  复现 1 条 same-timestamp full-depth/hash mismatch，因此当前裁决为 REVIEW，不能作为 24h
-  通过窗口。
+- **soak v4（当前）**：BTC/ETH 动态 catalog 当前 14 markets / 28 assets，crypto/validator/
+  dashboard active，daily-temperature inactive；dashboard `http://192.168.50.110:8080`。
+  T2.3c/T3.5a release 为
+  `/home/zhengmao/releases/polymarket-20260724T134427Z-t23c-t35a`，旧失败窗口归档到
+  `~/soak/pre-t23c-t35a-20260724T134504Z/`，warmup 归档到
+  `~/soak/warmup-t23c-t35a-20260724T135218Z/`。正式窗口起点
+  `2026-07-24T13:52:41Z`，绑定 `SOAK-RUN-ID=1784901161061-33098`；未清 Redis。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
   新 24h crypto-only 窗口。
@@ -125,13 +125,11 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
 2. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-3. **dashboard truth rendering**：REST 原始数组方向与 mirror 相反，当前 UI 把 worst 档当 best；
-   Dirty retained snapshot 和跨 asset stale 数据也可能被画成当前 book。T3.5a 已另卡。
-4. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+3. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-5. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+4. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）

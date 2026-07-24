@@ -12,21 +12,23 @@
 - **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 stopped；钱包私钥仅存该 EBS，terminate 前需确认备份。
 
 ## 当前状态一句话
-里程碑 1 数据层：T1.3d 与 T3.1c 已分别提交为 `2992422` / `b7c38f3`；全仓 172 tests
-全绿，录制回放 hash 失败保持 29。干净 soak v3 早期外部裁决口径
-`non_resync_true_drift_count = 0`，但 T3.1b/T1.3d/T3.1c 尚未部署。原授权队列剩余：
-24h soak → AWS 部署对比；低优先观测补全已定界为 T1.4b 并 defer 出 M1。
+里程碑 1 数据层：T2.3c `4b0dfbe` 与 T3.5a（本提交）已部署到 Proxmox release
+`polymarket-20260724T134427Z-t23c-t35a`；全仓 227 Rust tests + 6 Node tests 全绿，录制回放
+保持 `39912/34/3822`。动态 catalog 当前 14 markets / 28 assets，28/28 API 与真实浏览器验收
+通过。新 strict soak 从 `2026-07-24T13:52:41Z` 起，run `1784901161061-33098`；早期正式
+10 轮 / 280 validations 为 raw DRIFT=0、CONTENT_MISMATCH=0，尚未跑满 24h。
 
 ## 剩余任务队列（按序，一次一个）
-1. **T3.2 干净 soak 跑满 24h** — 需先获准 SSH，迁移 VM split freshness，并从新切换点重开 24h 窗口。验收 `non_resync_true_drift_count == 0`。
-2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
+1. **T3.2d marketdata continuity proof** — 在不重启当前服务的前提下，把正式窗口绑定到
+   marketdata InvocationID/MainPID/live binary SHA，并持续证明 daily-temperature 未运行。
+2. **T3.2 干净 soak 跑满 24h** — 当前窗口继续跑；终验见下方完整标准。
+3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
 
 另卡但不自动插队：**T1.4b** causal live apply/resync journal（bug #4，低优先，已 defer）
 与 **T1.3e** resync attempt ownership hardening；后者当前 singleton + per-asset dedupe 下
 不可达。两者均需用户另行决定是否激活。
 
-（已完成：T1.1d `1ce34ed`、T1.1e `f40d6db`、T1.3c `3a25978`、T3.1b `b339808`、
-T1.3d `2992422`、T3.1c `b7c38f3`。）
+（近期已完成：T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、T3.5a 本提交。）
 
 ## 铁律
 - 所有 cargo 命令加 `--offline`（sandbox 无 crates.io，依赖已预取）。
@@ -50,10 +52,10 @@ T1.3d `2992422`、T3.1c `b7c38f3`。）
 掌握架构、已完成任务台账、剩余队列、工作协议与环境约束。
 
 然后按 ORCHESTRATION-HANDOFF.md 的「剩余任务队列」逐个推进（一次一个，做完提交再下一个）：
-1. T3.2 干净 24h soak（SSH/重启前先向用户申请许可）
-2. T3.4 AWS 部署与两地延迟对比（生产机操作前先向用户申请许可）
-（T1.1d/T1.1e/T1.3c/T3.1b/T1.3d/T3.1c 已提交，无需再做；T1.3e 是另卡
-hardening；bug #4 已定界为 T1.4b 并 defer。两者不自动扩入本轮。）
+1. T3.2d marketdata process/deployment continuity proof（不重启当前窗口）
+2. T3.2 干净 24h soak 跑满并按完整标准终验
+3. T3.4 AWS 部署与两地延迟对比（生产机操作前先向用户申请许可）
+（T2.3c/T3.5a 已部署；T1.3e 是另卡 hardening；bug #4 已定界为 T1.4b 并 defer。）
 
 铁律：
 - 所有 cargo 命令加 --offline（sandbox 无 crates.io，依赖已预取）。
@@ -64,6 +66,10 @@ hardening；bug #4 已定界为 T1.4b 并 defer。两者不自动扩入本轮。
 - SSH 生产机、密钥、Redis FLUSHALL、terminate 实例等敏感操作先问用户。
 - 发现超范围的真 bug 只报告另开卡，不顺手扩大改动。
 
-验收总标准：24h soak 的 non_resync_true_drift_count == 0（VM 自监控在 ~/soak/SOAK-VERDICT.txt）。
+验收总标准：窗口持续不少于 86,400 秒；raw DRIFT=0、CONTENT_MISMATCH=0、
+non_resync_true_drift_count=0；最新动态 catalog round 全 assets raw-reconciled 且
+content-resolved（EXACT 或有 lineage 证明的 REFERENCE_STALE）；marketdata/validator 进程和
+部署身份连续，crypto/Redis/recorder 健康，daily-temperature 全程 inactive。VM 滚动证据在
+`~/soak/SOAK-VERDICT.txt`、`validation.jsonl`、`health-log.jsonl` 与 process sidecar。
 先告诉我你读完后对当前状态的理解和你打算先做哪个任务，再动手。
 ```

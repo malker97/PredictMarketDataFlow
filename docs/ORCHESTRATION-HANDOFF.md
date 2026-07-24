@@ -33,16 +33,15 @@
 ## 剩余任务队列（按序）
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
-T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c（本提交）。T2.3c 后
-workspace 224 tests 与离线门禁全绿；同一录制回放 `39912/34/3822` 不变。T1.3f/T3.1d 已
-部署到 VM，strict validator 不再允许 stale/缺覆盖产生 false PASS。
+T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
+T3.5a（本提交）。T3.5a 后 workspace 227 tests、Node 6 tests 与离线门禁全绿；同一录制回放
+`39912/34/3822` 不变。T2.3c/T3.5a 已部署到 VM，28/28 API 与真实浏览器验收通过。
 
-1. **T3.5a dashboard truth rendering** — 修 REST depth 方向、Dirty retained snapshot、跨
-   asset stale UI 与 catalog rollover。卡：`docs/tasks/T3.5a-dashboard-truth-rendering.md`。
-2. **T3.2c 干净 soak 跑满 24h** — 当前 strict 窗口从
-   `2026-07-24T08:59:36Z` 起并绑定 `1784883576466-25841`，但第 7 轮已有 raw
-   DRIFT/MISMATCH，永久不合格。完成 repair 后归档并重置，不要把任意早期 PASS-SO-FAR 当终验。
-3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+1. **T3.2c 干净 soak 跑满 24h** — 当前 strict 窗口从
+   `2026-07-24T13:52:41Z` 起并绑定 `1784901161061-33098` / MainPID 33098。早期 10 轮 / 280
+   validations 的 raw DRIFT=0、CONTENT_MISMATCH=0；必须跑满后再判终验，任意早期
+   PASS-SO-FAR 都不等于 24h。
+2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 
@@ -56,13 +55,27 @@ workspace 224 tests 与离线门禁全绿；同一录制回放 `39912/34/3822` �
   与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
 ## 部署到 VM（soak 用）
-本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制。流程：
+本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制，也不能使用只覆盖单组件的
+`infra/deploy.sh` 代替完整 release 切换。最小安全流程：
 ```
 rsync -az --delete --exclude target --exclude reference --exclude .git --exclude data \
   <repo>/ zhengmao@192.168.50.110:~/polymarket/
-ssh zhengmao@192.168.50.110 'cd ~/polymarket && ~/.cargo/bin/cargo build --release'
-# 装二进制 → systemctl restart pm-marketdata@<source> pm-soak-validator
+ssh zhengmao@192.168.50.110 \
+  'cd ~/polymarket && ~/.cargo/bin/cargo build --release --offline \
+   -p pm-marketdata -p pm-validator -p pm-dashboard'
 ```
+构建后须把三个二进制、unit、soak script 与 SHA256 放进同一 release/rollback 目录。切换顺序：
+
+1. 停 verdict/health timers，再停 validator、dashboard、crypto marketdata；Redis 不停、不清，
+   daily-temperature 不启动。
+2. 完整归档旧 validation/health/start/run/verdict sidecar；安装三个新二进制并校验 live SHA。
+3. 只启动 crypto marketdata，等 discovery/WS healthy + stable、动态 catalog 全 assets Synced；
+   再启动 dashboard，完成全 catalog API/浏览器验收。
+4. validator 先跑不带 START/RUN sidecar 的 warmup；归档 warmup 后从空输出原子写 START，启动
+   validator，以首条 JSON 的 run_id 绑定 MainPID，再恢复 timers。
+5. soak 还须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口
+   失效。具体卡：`docs/tasks/T3.2d-marketdata-continuity-proof.md`。
+
 systemd unit 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；开机自启需操作员显式 `systemctl add-wants`。
 
 ## 验收总标准（M1 完成的定义）

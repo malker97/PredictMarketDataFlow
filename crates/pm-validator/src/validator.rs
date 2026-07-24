@@ -130,6 +130,7 @@ where
         let started_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
         let (view_result, rest_result) =
             tokio::join!(self.redis.read_view(asset_id), self.rest.get_book(asset_id));
+        let checked_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
         let inspection = InspectionSources {
             view_top: view_result
                 .as_ref()
@@ -143,12 +144,23 @@ where
                 .and_then(|json| serde_json::from_str(json).ok()),
             rest_book: rest_result.as_ref().ok().cloned(),
         };
+        let rest_book_trusted = rest_result
+            .as_ref()
+            .ok()
+            .is_some_and(|book| rest_book_is_trusted(book, asset_id, checked_at_ms));
+        let mut view_snapshot_trusted = false;
         macro_rules! completed {
             ($outcome:expr, $verdict:expr, $elapsed:expr $(,)?) => {
-                finish_inspection($outcome, $verdict, $elapsed, &inspection)
+                finish_inspection(
+                    $outcome,
+                    $verdict,
+                    $elapsed,
+                    view_snapshot_trusted,
+                    rest_book_trusted,
+                    &inspection,
+                )
             };
         }
-        let checked_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
         let mut outcome = ValidationOutcome {
             asset_id: asset_id.to_owned(),
             started_at_ms,
@@ -212,6 +224,8 @@ where
                     outcome,
                     Verdict::Unavailable,
                     monotonic_start.elapsed(),
+                    view_snapshot_trusted,
+                    rest_book_trusted,
                     &inspection,
                 );
             }
@@ -411,6 +425,7 @@ where
         if view_invariant_failed {
             return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
         }
+        view_snapshot_trusted = true;
 
         let Some(view_timestamp_ms) = view_timestamp_ms else {
             return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
@@ -709,14 +724,37 @@ fn finish_inspection(
     outcome: ValidationOutcome,
     verdict: Verdict,
     elapsed: Duration,
+    view_snapshot_trusted: bool,
+    rest_book_trusted: bool,
     sources: &InspectionSources,
 ) -> ValidationInspection {
     ValidationInspection {
         outcome: finish(outcome, verdict, elapsed),
+        view_snapshot_trusted,
+        rest_book_trusted,
         view_top: sources.view_top.clone(),
         view_snapshot: sources.view_snapshot.clone(),
         rest_book: sources.rest_book.clone(),
     }
+}
+
+fn rest_book_is_trusted(book: &OrderBookResponse, asset_id: &str, checked_at_ms: u64) -> bool {
+    if book.asset_id != asset_id || book.market.is_empty() || book.hash.is_empty() {
+        return false;
+    }
+    let timestamp_is_valid = book
+        .timestamp
+        .parse::<u64>()
+        .is_ok_and(|timestamp| timestamp <= checked_at_ms);
+    if !timestamp_is_valid {
+        return false;
+    }
+    if generate_orderbook_summary_hash(book).ok().as_deref() != Some(book.hash.as_str()) {
+        return false;
+    }
+    let (_, duplicate_bids) = level_map(&book.bids);
+    let (_, duplicate_asks) = level_map(&book.asks);
+    duplicate_bids.is_empty() && duplicate_asks.is_empty()
 }
 
 fn update_hash_relations(hashes: &mut HashComparison) {

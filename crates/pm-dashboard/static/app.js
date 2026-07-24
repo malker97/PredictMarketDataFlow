@@ -1,27 +1,505 @@
 "use strict";
-const state={catalog:null,health:null,selected:null,inspection:null,full:false,failures:0};
-const $=id=>document.getElementById(id);
-const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
-const short=v=>v?`${v.slice(0,8)}…${v.slice(-6)}`:"—";
-const age=v=>{if(!v)return"—";const d=Date.now()-Number(v);if(d<0)return"future";if(d<1000)return`${d} ms`;if(d<60000)return`${Math.floor(d/1000)} s`;return`${Math.floor(d/60000)} min`};
-async function api(path){const r=await fetch(path,{cache:"no-store"});const body=await r.json().catch(()=>({error:`HTTP ${r.status}`}));if(!r.ok)throw new Error(body.error||`HTTP ${r.status}`);return body}
-async function refreshCatalog(){try{state.catalog=await api("/api/v1/catalog");state.failures=0;$("catalog-error").classList.add("hidden");renderCatalog();if(!state.selected){const first=state.catalog.markets[0]?.outcomes[0];if(first)selectAsset(state.catalog.markets[0],first)}}catch(e){state.failures++;$("catalog-error").textContent=e.message;$("catalog-error").classList.remove("hidden");setHealth(false,e.message)}}
-async function refreshHealth(){try{state.health=await api("/api/v1/health");const values=Object.values(state.health.components||{});const good=values.length===3&&values.every(v=>["healthy","connected"].includes((v.state||"").toLowerCase()));setHealth(good,good?"healthy":"degraded");$("source").textContent=state.health.source;renderMetrics()}catch(e){setHealth(false,e.message)}}
-function setHealth(good,label){const p=$("health-pill");p.className=`pill ${good?"good":"bad"}`;p.innerHTML="";p.append(el("i"));p.append(document.createTextNode(label))}
-function renderCatalog(){const root=$("catalog");root.innerHTML="";const query=$("search").value.trim().toLowerCase();const groups=new Map();for(const market of state.catalog.markets){const hay=[market.event_slug,market.slug,market.question,...market.outcomes.map(x=>x.asset_id)].join(" ").toLowerCase();if(query&&!hay.includes(query))continue;if(!groups.has(market.event_slug))groups.set(market.event_slug,[]);groups.get(market.event_slug).push(market)}for(const [eventSlug,markets] of groups){const group=el("section","event-group");group.append(el("div","event-label",eventSlug));for(const market of markets){group.append(el("div","market-label",market.question||market.slug));for(const outcome of market.outcomes){const b=el("button","outcome-button"+(state.selected?.outcome.asset_id===outcome.asset_id?" active":""));b.type="button";b.append(el("span","outcome-tag",outcome.label.toUpperCase()));b.append(el("span","",short(outcome.asset_id)));b.append(el("em","","›"));b.onclick=()=>selectAsset(market,outcome);group.append(b)}}root.append(group)}$("market-count").textContent=`${state.catalog.markets.length} markets · ${state.catalog.markets.length*2} assets`;$("source").textContent=state.catalog.source}
-function selectAsset(market,outcome){state.selected={market,outcome};state.inspection=null;renderCatalog();$("empty").classList.add("hidden");$("inspection").classList.remove("hidden");$("event-slug").textContent=market.event_slug;$("question").textContent=market.question||market.slug;$("asset-meta").textContent=`${outcome.label} · ${outcome.asset_id}`;setLoading();refreshComparison()}
-function setLoading(){$("inspection").classList.add("loading");const v=$("verdict");v.className="verdict neutral";v.querySelector("strong").textContent="LOADING"}
-async function refreshComparison(){if(!state.selected||document.hidden)return;const asset=state.selected.outcome.asset_id;try{const result=await api(`/api/v1/assets/${asset}/comparison`);if(state.selected?.outcome.asset_id!==asset)return;state.inspection=result;state.failures=0;renderInspection()}catch(e){state.failures++;renderInspectionError(e.message)}}
-function renderInspection(){const i=state.inspection,o=i.outcome;$("inspection").classList.remove("loading");const verdict=o.verdict.toLowerCase();const v=$("verdict");v.className=`verdict ${verdict}`;v.querySelector("strong").textContent=o.verdict;const rr=$("reason-row");rr.innerHTML="";(o.reason_codes.length?o.reason_codes:["no differences detected"]).forEach(x=>rr.append(el("span","reason",x)));renderMetrics();$("mirror-stamp").textContent=`published ${age(o.view_published_at_ms)} ago`;$("rest-stamp").textContent=`checked ${age(o.checked_at_ms)} ago`;renderBook($("mirror-book"),i.view_snapshot?.asks||[],i.view_snapshot?.bids||[]);renderBook($("rest-book"),i.rest_book?.asks||[],i.rest_book?.bids||[]);$("raw").textContent=JSON.stringify(i,null,2)}
-function renderInspectionError(message){$("inspection").classList.remove("loading");const v=$("verdict");v.className="verdict unavailable";v.querySelector("strong").textContent="UNAVAILABLE";$("reason-row").innerHTML="";$("reason-row").append(el("span","reason",message));$("mirror-book").innerHTML="";$("mirror-book").append(el("div","error-panel",message));$("rest-book").innerHTML=""}
-function renderMetrics(){const root=$("metrics");root.innerHTML="";const o=state.inspection?.outcome;const metrics=[
-  ["Mirror exchange ts",o?.view_timestamp||"—"],["REST exchange ts",o?.rest_timestamp||"—"],
-  ["Timestamp delta",o?.timestamp_delta_ms===null||o?.timestamp_delta_ms===undefined?"—":`${o.timestamp_delta_ms} ms`],["Validation latency",o?`${o.elapsed_ms} ms`:"—"],
-  ["View version",o?.view_version??"—"],["View state",o?.view_sync_state||"—"],
-  ["Content comparison",o?.content_comparison||"—"],["Hash agreement",o?.hashes?.all_three_match===true?"3 / 3 match":o?.hashes?.all_three_match===false?"mismatch":"—"],["Publication age",o?age(o.view_published_at_ms):"—"]];
-for(const [label,value] of metrics){const card=el("div","metric");card.append(el("small","",label));card.append(el("strong","",String(value)));root.append(card)}}
-function decimalUnits(value){const [whole="0",fraction=""]=String(value).split(".");const digits=(whole+fraction.padEnd(18,"0").slice(0,18)).replace(/^\+/,"");try{return BigInt(digits||"0")}catch{return 0n}}
-function renderBook(root,asks,bids){root.innerHTML="";if(!asks.length&&!bids.length){root.append(el("div","book-empty","No usable book returned"));return}const limit=state.full?Infinity:20;const shownAsks=asks.slice(0,limit).reverse();const shownBids=bids.slice(0,limit);const sizes=[...shownAsks,...shownBids].map(x=>decimalUnits(x.size));const max=sizes.reduce((a,b)=>a>b?a:b,1n);root.append(bookHead());for(const x of shownAsks)root.append(levelRow(x,"ask",max));const bestAsk=asks[0]?.price||"—",bestBid=bids[0]?.price||"—";const mid=el("div","mid");mid.append(el("span","",`bid ${bestBid}`));mid.append(el("span","",`ask ${bestAsk}`));root.append(mid);for(const x of shownBids)root.append(levelRow(x,"bid",max))}
-function bookHead(){const n=el("div","book-head");n.append(el("span","","PRICE"));n.append(el("span","","SIZE"));return n}
-function levelRow(x,side,max){const n=el("div",`level ${side}`);const percent=decimalUnits(x.size)*100n/max;n.style.setProperty("--depth",`${percent<2n?2n:percent}%`);n.append(el("span","",String(x.price)));n.append(el("span","",String(x.size)));return n}
-$("search").addEventListener("input",renderCatalog);$("refresh").onclick=()=>{refreshCatalog();refreshHealth();refreshComparison()};$("full-depth").onchange=e=>{state.full=e.target.checked;if(state.inspection)renderInspection()};document.addEventListener("visibilitychange",()=>{if(!document.hidden){refreshCatalog();refreshHealth();refreshComparison()}});setInterval(()=>$("clock").textContent=new Date().toLocaleTimeString([], {hour12:false}),1000);setInterval(()=>{if(!document.hidden)refreshCatalog()},30000);setInterval(()=>{if(!document.hidden)refreshHealth()},30000);setInterval(()=>{if(!document.hidden)refreshComparison()},2000);refreshCatalog();refreshHealth();
+
+const state = {
+  catalog: null,
+  health: null,
+  selected: null,
+  inspection: null,
+  full: false,
+  failures: 0,
+  catalogRequest: 0,
+  selectionGeneration: 0,
+  comparisonInFlight: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, value) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (value !== undefined) node.textContent = value;
+  return node;
+};
+
+const short = (value) => (value ? `${value.slice(0, 8)}…${value.slice(-6)}` : "—");
+
+function age(value) {
+  if (!value) return "—";
+  const difference = Date.now() - Number(value);
+  if (difference < 0) return "future";
+  if (difference < 1_000) return `${difference} ms`;
+  if (difference < 60_000) return `${Math.floor(difference / 1_000)} s`;
+  return `${Math.floor(difference / 60_000)} min`;
+}
+
+async function api(path) {
+  const response = await fetch(path, { cache: "no-store" });
+  const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+  if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+  return body;
+}
+
+function decimalUnits(value) {
+  const match = /^\+?(\d+)(?:\.(\d+))?$/.exec(String(value));
+  if (!match || (match[2] || "").length > 18) {
+    throw new TypeError(`invalid fixed-point decimal: ${value}`);
+  }
+  const fraction = (match[2] || "").padEnd(18, "0");
+  return BigInt(`${match[1]}${fraction}`);
+}
+
+function compareDecimal(left, right) {
+  const leftUnits = decimalUnits(left);
+  const rightUnits = decimalUnits(right);
+  if (leftUnits < rightUnits) return -1;
+  if (leftUnits > rightUnits) return 1;
+  return 0;
+}
+
+function bookModel(asks = [], bids = [], limit = 20) {
+  const canonicalAsks = [...asks].sort((left, right) =>
+    compareDecimal(left.price, right.price),
+  );
+  const canonicalBids = [...bids].sort((left, right) =>
+    compareDecimal(right.price, left.price),
+  );
+  return {
+    bestAsk: canonicalAsks[0] || null,
+    bestBid: canonicalBids[0] || null,
+    canonicalAsks,
+    canonicalBids,
+    shownAsks: canonicalAsks.slice(0, limit).reverse(),
+    shownBids: canonicalBids.slice(0, limit),
+  };
+}
+
+function catalogAssetCount(catalog) {
+  return (catalog?.markets || []).reduce(
+    (total, market) => total + (market.outcomes || []).length,
+    0,
+  );
+}
+
+function reconcileSelection(catalog, selectedAssetId) {
+  let first = null;
+  for (const market of catalog?.markets || []) {
+    for (const outcome of market.outcomes || []) {
+      const candidate = { market, outcome };
+      if (!first) first = candidate;
+      if (outcome.asset_id === selectedAssetId) return candidate;
+    }
+  }
+  return first;
+}
+
+function mirrorBookOrNull(inspection) {
+  if (
+    inspection?.outcome?.view_sync_state !== "Synced" ||
+    inspection?.view_snapshot_trusted !== true
+  ) {
+    return null;
+  }
+  return inspection.view_snapshot || null;
+}
+
+function restBookOrNull(inspection) {
+  return inspection?.rest_book_trusted === true ? inspection.rest_book || null : null;
+}
+
+function isCurrentComparison(assetId, selectionGeneration) {
+  return (
+    state.selected?.outcome.asset_id === assetId &&
+    state.selectionGeneration === selectionGeneration
+  );
+}
+
+async function refreshCatalog() {
+  const requestId = ++state.catalogRequest;
+  try {
+    const catalog = await api("/api/v1/catalog");
+    if (requestId !== state.catalogRequest) return;
+
+    const previousAssetId = state.selected?.outcome.asset_id || null;
+    state.catalog = catalog;
+    state.failures = 0;
+    $("catalog-error").classList.add("hidden");
+
+    const next = reconcileSelection(catalog, previousAssetId);
+    if (!next) {
+      state.selected = null;
+      renderCatalog();
+      showNoSelection();
+      return;
+    }
+    if (next.outcome.asset_id !== previousAssetId) {
+      selectAsset(next.market, next.outcome);
+      return;
+    }
+
+    state.selected = next;
+    renderCatalog();
+    renderSelectionHeader();
+  } catch (error) {
+    if (requestId !== state.catalogRequest) return;
+    state.failures += 1;
+    $("catalog-error").textContent = error.message;
+    $("catalog-error").classList.remove("hidden");
+    setHealth(false, error.message);
+  }
+}
+
+async function refreshHealth() {
+  try {
+    state.health = await api("/api/v1/health");
+    const values = Object.values(state.health.components || {});
+    const good =
+      values.length === 3 &&
+      values.every((value) => ["healthy", "connected"].includes((value.state || "").toLowerCase()));
+    setHealth(good, good ? "healthy" : "degraded");
+    $("source").textContent = state.health.source;
+    renderMetrics();
+  } catch (error) {
+    setHealth(false, error.message);
+  }
+}
+
+function setHealth(good, label) {
+  const pill = $("health-pill");
+  pill.className = `pill ${good ? "good" : "bad"}`;
+  pill.innerHTML = "";
+  pill.append(el("i"));
+  pill.append(document.createTextNode(label));
+}
+
+function renderCatalog() {
+  const root = $("catalog");
+  root.innerHTML = "";
+  const catalog = state.catalog;
+  if (!catalog) return;
+
+  const query = $("search").value.trim().toLowerCase();
+  const groups = new Map();
+  for (const market of catalog.markets || []) {
+    const haystack = [
+      market.event_slug,
+      market.slug,
+      market.question,
+      ...(market.outcomes || []).flatMap((outcome) => [outcome.label, outcome.asset_id]),
+    ]
+      .join(" ")
+      .toLowerCase();
+    if (query && !haystack.includes(query)) continue;
+    if (!groups.has(market.event_slug)) groups.set(market.event_slug, []);
+    groups.get(market.event_slug).push(market);
+  }
+
+  for (const [eventSlug, markets] of groups) {
+    const group = el("section", "event-group");
+    group.append(el("div", "event-label", eventSlug));
+    for (const market of markets) {
+      const marketNode = el("div", "market-entry");
+      marketNode.append(el("div", "market-slug", market.slug));
+      marketNode.append(el("div", "market-label", market.question || market.slug));
+      for (const outcome of market.outcomes || []) {
+        const active = state.selected?.outcome.asset_id === outcome.asset_id;
+        const button = el("button", `outcome-button${active ? " active" : ""}`);
+        button.type = "button";
+        button.append(el("span", "outcome-tag", String(outcome.label).toUpperCase()));
+        button.append(el("span", "", short(outcome.asset_id)));
+        button.append(el("em", "", "›"));
+        button.onclick = () => selectAsset(market, outcome);
+        marketNode.append(button);
+      }
+      group.append(marketNode);
+    }
+    root.append(group);
+  }
+
+  $("market-count").textContent = `${catalog.markets.length} markets · ${catalogAssetCount(catalog)} assets`;
+  $("source").textContent = catalog.source;
+}
+
+function renderSelectionHeader() {
+  if (!state.selected) return;
+  const { market, outcome } = state.selected;
+  $("event-slug").textContent = market.event_slug;
+  $("question").textContent = market.question || market.slug;
+  $("asset-meta").textContent = `${market.slug} · ${outcome.label} · ${outcome.asset_id}`;
+}
+
+function showNoSelection() {
+  state.selectionGeneration += 1;
+  state.comparisonInFlight = null;
+  clearInspectionView();
+  $("inspection").classList.add("hidden");
+  $("empty").classList.remove("hidden");
+}
+
+function selectAsset(market, outcome) {
+  state.selectionGeneration += 1;
+  state.comparisonInFlight = null;
+  state.selected = { market, outcome };
+  renderCatalog();
+  $("empty").classList.add("hidden");
+  $("inspection").classList.remove("hidden");
+  renderSelectionHeader();
+  setLoading();
+  return refreshComparison();
+}
+
+function clearInspectionView() {
+  state.inspection = null;
+  $("reason-row").innerHTML = "";
+  $("metrics").innerHTML = "";
+  $("mirror-book").innerHTML = "";
+  $("rest-book").innerHTML = "";
+  $("mirror-stamp").textContent = "—";
+  $("rest-stamp").textContent = "—";
+  $("raw").textContent = "";
+}
+
+function setLoading() {
+  clearInspectionView();
+  $("inspection").classList.add("loading");
+  const verdict = $("verdict");
+  verdict.className = "verdict neutral";
+  verdict.querySelector("strong").textContent = "LOADING";
+}
+
+function refreshComparison() {
+  if (!state.selected || document.hidden) return Promise.resolve();
+  const assetId = state.selected.outcome.asset_id;
+  const selectionGeneration = state.selectionGeneration;
+  const current = state.comparisonInFlight;
+  if (
+    current?.assetId === assetId &&
+    current.selectionGeneration === selectionGeneration
+  ) {
+    return current.promise;
+  }
+
+  const token = {};
+  const promise = (async () => {
+    try {
+      const result = await api(`/api/v1/assets/${assetId}/comparison`);
+      if (!isCurrentComparison(assetId, selectionGeneration)) return;
+      state.inspection = result;
+      state.failures = 0;
+      renderInspection();
+    } catch (error) {
+      if (!isCurrentComparison(assetId, selectionGeneration)) return;
+      state.failures += 1;
+      renderInspectionError(error.message);
+    } finally {
+      if (state.comparisonInFlight?.token === token) {
+        state.comparisonInFlight = null;
+      }
+    }
+  })();
+  state.comparisonInFlight = { assetId, selectionGeneration, token, promise };
+  return promise;
+}
+
+function renderInspection() {
+  const inspection = state.inspection;
+  if (!inspection) return;
+  const outcome = inspection.outcome;
+  $("inspection").classList.remove("loading");
+
+  const verdictName = String(outcome.verdict || "UNAVAILABLE");
+  const verdict = $("verdict");
+  verdict.className = `verdict ${verdictName.toLowerCase()}`;
+  verdict.querySelector("strong").textContent = verdictName;
+
+  const reasonRow = $("reason-row");
+  reasonRow.innerHTML = "";
+  const reasons = outcome.reason_codes?.length
+    ? outcome.reason_codes
+    : ["no differences detected"];
+  for (const reason of reasons) reasonRow.append(el("span", "reason", reason));
+
+  renderMetrics();
+
+  const mirrorBook = mirrorBookOrNull(inspection);
+  if (mirrorBook) {
+    $("mirror-stamp").textContent = `published ${age(outcome.view_published_at_ms)} ago`;
+    renderBookSafely($("mirror-book"), mirrorBook.asks, mirrorBook.bids);
+  } else {
+    const syncState = outcome.view_sync_state || "unavailable";
+    $("mirror-stamp").textContent = `fail-closed · ${syncState}`;
+    renderBookUnavailable(
+      $("mirror-book"),
+      `Mirror unavailable: ${syncState} snapshot is not validator-trusted`,
+    );
+  }
+
+  const restBook = restBookOrNull(inspection);
+  if (restBook) {
+    $("rest-stamp").textContent = `checked ${age(outcome.checked_at_ms)} ago`;
+    renderBookSafely($("rest-book"), restBook.asks, restBook.bids);
+  } else {
+    $("rest-stamp").textContent = "fail-closed";
+    renderBookUnavailable(
+      $("rest-book"),
+      "Polymarket REST book unavailable or not validator-trusted",
+    );
+  }
+
+  $("raw").textContent = JSON.stringify(inspection, null, 2);
+}
+
+function renderInspectionError(message) {
+  clearInspectionView();
+  $("inspection").classList.remove("loading");
+  const verdict = $("verdict");
+  verdict.className = "verdict unavailable";
+  verdict.querySelector("strong").textContent = "UNAVAILABLE";
+  $("reason-row").append(el("span", "reason", message));
+  renderBookUnavailable($("mirror-book"), message);
+  renderBookUnavailable($("rest-book"), message);
+}
+
+function renderMetrics() {
+  const root = $("metrics");
+  root.innerHTML = "";
+  const outcome = state.inspection?.outcome;
+  const metrics = [
+    ["Mirror exchange ts", outcome?.view_timestamp || "—"],
+    ["REST exchange ts", outcome?.rest_timestamp || "—"],
+    [
+      "Timestamp delta",
+      outcome?.timestamp_delta_ms === null || outcome?.timestamp_delta_ms === undefined
+        ? "—"
+        : `${outcome.timestamp_delta_ms} ms`,
+    ],
+    ["Validation latency", outcome ? `${outcome.elapsed_ms} ms` : "—"],
+    ["View version", outcome?.view_version ?? "—"],
+    ["View state", outcome?.view_sync_state || "—"],
+    ["Content comparison", outcome?.content_comparison || "—"],
+    [
+      "Hash agreement",
+      outcome?.hashes?.all_three_match === true
+        ? "3 / 3 match"
+        : outcome?.hashes?.all_three_match === false
+          ? "mismatch"
+          : "—",
+    ],
+    ["Publication age", outcome ? age(outcome.view_published_at_ms) : "—"],
+  ];
+  for (const [label, value] of metrics) {
+    const card = el("div", "metric");
+    card.append(el("small", "", label));
+    card.append(el("strong", "", String(value)));
+    root.append(card);
+  }
+}
+
+function renderBookSafely(root, asks, bids) {
+  try {
+    renderBook(root, asks || [], bids || []);
+  } catch (error) {
+    renderBookUnavailable(root, `Invalid orderbook: ${error.message}`);
+  }
+}
+
+function renderBookUnavailable(root, message) {
+  root.innerHTML = "";
+  root.append(el("div", "book-unavailable", message));
+}
+
+function renderBook(root, asks, bids) {
+  root.innerHTML = "";
+  if (!asks.length && !bids.length) {
+    root.append(el("div", "book-empty", "No usable book returned"));
+    return;
+  }
+
+  const model = bookModel(asks, bids, state.full ? Infinity : 20);
+  const sizes = [...model.shownAsks, ...model.shownBids].map((level) =>
+    decimalUnits(level.size),
+  );
+  const maxSize = sizes.reduce((left, right) => (left > right ? left : right), 1n);
+
+  root.append(bookHead());
+  for (const level of model.shownAsks) root.append(levelRow(level, "ask", maxSize));
+
+  const mid = el("div", "mid");
+  mid.append(el("span", "", `bid ${model.bestBid?.price || "—"}`));
+  mid.append(el("span", "", `ask ${model.bestAsk?.price || "—"}`));
+  root.append(mid);
+
+  for (const level of model.shownBids) root.append(levelRow(level, "bid", maxSize));
+}
+
+function bookHead() {
+  const node = el("div", "book-head");
+  node.append(el("span", "", "PRICE"));
+  node.append(el("span", "", "SIZE"));
+  return node;
+}
+
+function levelRow(level, side, maxSize) {
+  const node = el("div", `level ${side}`);
+  const percent = (decimalUnits(level.size) * 100n) / maxSize;
+  node.style.setProperty("--depth", `${percent < 2n ? 2n : percent}%`);
+  node.append(el("span", "", String(level.price)));
+  node.append(el("span", "", String(level.size)));
+  return node;
+}
+
+function init() {
+  $("search").addEventListener("input", renderCatalog);
+  $("refresh").onclick = () => {
+    refreshCatalog();
+    refreshHealth();
+    refreshComparison();
+  };
+  $("full-depth").onchange = (event) => {
+    state.full = event.target.checked;
+    if (state.inspection) renderInspection();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      refreshCatalog();
+      refreshHealth();
+      refreshComparison();
+    }
+  });
+  setInterval(
+    () => ($("clock").textContent = new Date().toLocaleTimeString([], { hour12: false })),
+    1_000,
+  );
+  setInterval(() => {
+    if (!document.hidden) refreshCatalog();
+  }, 30_000);
+  setInterval(() => {
+    if (!document.hidden) refreshHealth();
+  }, 30_000);
+  setInterval(() => {
+    if (!document.hidden) refreshComparison();
+  }, 2_000);
+  refreshCatalog();
+  refreshHealth();
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    state,
+    bookModel,
+    catalogAssetCount,
+    clearInspectionView,
+    compareDecimal,
+    isCurrentComparison,
+    mirrorBookOrNull,
+    reconcileSelection,
+    restBookOrNull,
+    refreshCatalog,
+    refreshComparison,
+    renderCatalog,
+    renderInspection,
+    renderInspectionError,
+    selectAsset,
+    setLoading,
+  };
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") init();
