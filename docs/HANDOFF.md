@@ -12,15 +12,16 @@
 - **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 stopped；钱包私钥仅存该 EBS，terminate 前需确认备份。
 
 ## 当前状态一句话
-里程碑 1 数据层：22+ 任务已完成提交（每任务一 commit），干净 soak v3 早期 `non_resync_true_drift_count = 0`（验收核心指标）。剩余：T1.1d（成交价，收尾中）→ T1.3c（resync buffer）→ 校验器分类夹缝小改 → 24h soak 跑满 → AWS 部署对比。
+里程碑 1 数据层：24 任务已完成提交（每任务一 commit，HEAD=`953d347`，working tree 干净），干净 soak v3 早期 `non_resync_true_drift_count = 0`（验收核心指标），回放 hash 失败已从 893 压到 67。剩余：T1.3c（resync buffer）→ 校验器分类夹缝小改 → 24h soak 跑满 → AWS 部署对比。
 
 ## 剩余任务队列（按序，一次一个）
-1. **T1.1d** — 应用 last_trade_price（bug #3）。卡 `docs/tasks/T1.1d-last-trade-apply.md`。**先确认状态**（git log + 卡结果记录）：可能已完成。
-2. **T1.3c** — resync 期间 delta buffer + watermark（bug #2）。卡 `docs/tasks/T1.3c-resync-delta-buffer.md`。
-3. **校验器 [5s,8s] 分类夹缝**（小改，未建卡）— validator freshness 设 = race-window，或让 `[race,freshness]` 带内容差异归 VIEW_STALE 而非 DRIFT。目标：原始 DRIFT 也归 0。见 PROJECT-STATUS §7.1。
-4. **bug #4 观测缺口**（低优先，可延后）— JSONL v1 加 live apply/resync journal。
-5. **T3.2 干净 soak 跑满 24h** — VM 自监控中。验收 `non_resync_true_drift_count == 0`。
-6. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
+1. **T1.3c** — resync 期间 delta buffer + watermark（bug #2）。卡 `docs/tasks/T1.3c-resync-delta-buffer.md`。**下一个该做的。** 回放残余 67 失败主要在此领域。
+2. **校验器 [5s,8s] 分类夹缝**（小改，未建卡）— validator freshness 设 = race-window，或让 `[race,freshness]` 带内容差异归 VIEW_STALE 而非 DRIFT。目标：原始 DRIFT 也归 0。见 PROJECT-STATUS §7.1。
+3. **bug #4 观测缺口**（低优先，可延后）— JSONL v1 加 live apply/resync journal。
+4. **T3.2 干净 soak 跑满 24h** — VM 自监控中。验收 `non_resync_true_drift_count == 0`。
+5. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
+
+（T1.1d 已完成，commit 1ce34ed：last_trade_price，回放失败 190→67、ws_book 109→0。）
 
 ## 铁律
 - 所有 cargo 命令加 `--offline`（sandbox 无 crates.io，依赖已预取）。
@@ -44,10 +45,10 @@
 掌握架构、已完成任务台账、剩余队列、工作协议与环境约束。
 
 然后按 ORCHESTRATION-HANDOFF.md 的「剩余任务队列」逐个推进（一次一个，做完提交再下一个）：
-1. T1.1d（先 git log 和 docs/tasks/T1.1d 结果记录确认状态，可能已完成）
-2. T1.3c（resync delta buffer + watermark）
-3. 校验器 [5s,8s] 分类夹缝清理
-4. bug #4 观测缺口（低优先，可延后）
+1. T1.3c（resync delta buffer + watermark）— 下一个该做的
+2. 校验器 [5s,8s] 分类夹缝清理
+3. bug #4 观测缺口（低优先，可延后）
+（T1.1d 已完成 commit 1ce34ed，无需再做。）
 
 铁律：
 - 所有 cargo 命令加 --offline（sandbox 无 crates.io，依赖已预取）。

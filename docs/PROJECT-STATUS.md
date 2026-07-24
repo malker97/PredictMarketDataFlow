@@ -57,9 +57,10 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T2.4b | c80e08b | 60s 心跳重发布（视图新鲜度）|
 | T1.3b | aa63722 | **batch 末态 hash 校验**（回放失败 893→190，-78.7%）|
 | T2.4c | 76b9fcb | top 键 TTL（退役市场墓碑自动过期）|
+| T1.1d | 1ce34ed | 应用 last_trade_price（回放失败 190→67，ws_book 109→0）|
 
 ### 进行中
-- **T1.1d**（bug #3）：应用 `last_trade_price` 到 book 元数据，消除成交后失配。卡：`docs/tasks/T1.1d-last-trade-apply.md`。要求先用录制定位成交时序再实现。**当前正由 SOL 执行中。**
+- 无（干净切换点：working tree 干净，等交给 SOL 继续调度）。
 
 ### 待派发（队列，顺序执行避免同仓并发冲突）
 - **T1.3c**（bug #2）：resync 期间 delta buffer + watermark 前移，消除 snapshot 恢复后立即再失配的 resync 循环。卡：`docs/tasks/T1.3c-resync-delta-buffer.md`。
@@ -82,7 +83,7 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 1. **校验器 [5s,8s] 分类夹缝**（次要）：视图比 REST 陈旧 5–8 秒且内容有差异时被判 DRIFT（超 race 窗口 5s、未到 freshness 8s）。这是"陈旧但诚实"落进分类缝，非 daemon 报错。真漂移计数（`non_resync_true_drift_count`）已正确排除，值为 0。清理方案二选一：把 validator freshness 设 = race-window（消除该带），或细化 T3.1 判定逻辑（[race,freshness] 带的内容差异归 VIEW_STALE 而非 DRIFT）。
 2. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
 3. **T1.3c / bug #2**：resync 循环，待修（队列中）。
-4. **残余 hash 失配**：T1.3b 后回放剩 190（原 893）。last_trade（T1.1d）与 resync-buffer（T1.3c）应进一步压低。
+4. **残余 hash 失配**：回放剩 67（893→190 by T1.3b →67 by T1.1d）。剩余为 resync handoff/增量不完整（T1.3c 领域，53 个可捕获里 45 个 `unexplained_full_summary`）+ 14 REST snapshot。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。
