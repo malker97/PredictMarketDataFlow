@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pm_core::types::events::{PriceChange, PriceChangeEvent, Side};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
@@ -91,6 +92,18 @@ fn install_verified_snapshot(
         .expect("test asset must have a book");
     match book.sync_state().kind() {
         SyncStateKind::Synced => book.apply_book_snapshot_checked(&snapshot),
+        SyncStateKind::Pending => {
+            let _ = book.finalize_pending_batch();
+            if book.sync_state().is_synced() {
+                book.apply_book_snapshot_checked(&snapshot)
+            } else {
+                let epoch = book.timestamp().unwrap_or_default().to_owned();
+                book.begin_resync(epoch)
+                    .expect("failed pending test book must begin resync");
+                book.complete_resync(&snapshot)
+                    .expect("resync transition must be valid")
+            }
+        }
         SyncStateKind::Dirty => {
             let epoch = book.timestamp().unwrap_or_default().to_owned();
             book.begin_resync(epoch)
@@ -477,6 +490,99 @@ async fn verified_snapshot_is_written_only_while_book_is_synced() {
         fake.stored_snapshot(&snapshot.key).as_deref(),
         Some(stored_before_dirty.as_str())
     );
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn pending_batch_publishes_fail_closed_top_without_snapshot() {
+    let books = shared_books();
+    assert!(matches!(
+        install_verified_snapshot(&books, YES_ASSET, "100", "0.4"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
+    let top_key = asset_top_key(YES_ASSET);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .any(|write| write.top_key == top_key)
+    })
+    .await;
+
+    let mut final_snapshot = OrderBookResponse {
+        market: CONDITION.to_owned(),
+        asset_id: YES_ASSET.to_owned(),
+        timestamp: "101".to_owned(),
+        hash: String::new(),
+        bids: vec![level("0.5", "8"), level("0.4", "12.5"), level("0.1", "20")],
+        asks: vec![level("0.7", "10"), level("0.8", "30")],
+        min_order_size: size("5"),
+        tick_size: price("0.01"),
+        neg_risk: false,
+        last_trade_price: Some(price("0.5").into()),
+    };
+    final_snapshot.hash =
+        generate_orderbook_summary_hash(&final_snapshot).expect("final batch must hash");
+    let first = PriceChangeEvent {
+        market: CONDITION.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: YES_ASSET.to_owned(),
+            price: price("0.5"),
+            size: size("8"),
+            side: Side::Buy,
+            hash: Some(final_snapshot.hash.clone()),
+            best_bid: Some(price("0.5")),
+            best_ask: Some(price("0.7")),
+        }],
+        timestamp: "101".to_owned(),
+    };
+    let second = PriceChangeEvent {
+        market: CONDITION.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: YES_ASSET.to_owned(),
+            price: price("0.7"),
+            size: size("10"),
+            side: Side::Sell,
+            hash: Some(final_snapshot.hash),
+            best_bid: Some(price("0.5")),
+            best_ask: Some(price("0.7")),
+        }],
+        timestamp: "101".to_owned(),
+    };
+    {
+        let mut books = books.write();
+        let book = books.get_mut(YES_ASSET).unwrap();
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+        assert!(book.verified_view().is_err());
+    }
+
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+
+    let write = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("pending top write must exist");
+    let top = parse_top(&write);
+    assert_eq!(top["sync_state"], "Pending");
+    assert_eq!(top["sync_reason"]["kind"], "batch_pending");
+    assert!(top["last_verified_hash"].is_null());
+    assert!(write.snapshot.is_none());
+
     shutdown(handle, task).await;
 }
 

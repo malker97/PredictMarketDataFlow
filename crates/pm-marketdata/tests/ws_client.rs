@@ -660,6 +660,90 @@ async fn in_memory_transport_exports_unknown_event_resync_hook_without_real_webs
     );
 }
 
+#[tokio::test]
+async fn quiet_timer_finalizes_last_multi_event_batch_without_resync() {
+    let books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]).unwrap();
+    let initial = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100"), level("0.3", "100")],
+        vec![level("0.6", "100"), level("0.7", "100")],
+    );
+    let final_snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.5", "80"), level("0.4", "100"), level("0.3", "100")],
+        vec![level("0.6", "110"), level("0.7", "100")],
+    );
+    let first = MarketEvent::PriceChange(PriceChangeEvent {
+        market: MARKET_A.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: ASSET_A_YES.to_owned(),
+            price: price("0.5"),
+            size: size("80"),
+            side: Side::Buy,
+            hash: Some(final_snapshot.hash.clone()),
+            best_bid: Some(price("0.5")),
+            best_ask: Some(price("0.6")),
+        }],
+        timestamp: "1001".to_owned(),
+    });
+    let second = MarketEvent::PriceChange(PriceChangeEvent {
+        market: MARKET_A.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: ASSET_A_YES.to_owned(),
+            price: price("0.6"),
+            size: size("110"),
+            side: Side::Sell,
+            hash: Some(final_snapshot.hash),
+            best_bid: Some(price("0.5")),
+            best_ask: Some(price("0.6")),
+        }],
+        timestamp: "1001".to_owned(),
+    });
+    let transport = InMemoryTransport {
+        incoming: VecDeque::from([
+            InboundMessage::Text(book_event_value(&initial).to_string()),
+            InboundMessage::Text(serde_json::to_string(&first).unwrap()),
+            InboundMessage::Text(serde_json::to_string(&second).unwrap()),
+        ]),
+        ..InMemoryTransport::default()
+    };
+    let config = MarketWsConfig {
+        stable_connection_period: Duration::from_secs(30),
+        ping_interval: Duration::from_secs(30),
+        batch_finalize_after: Duration::from_millis(2),
+        ..MarketWsConfig::default()
+    };
+    let mut client = MarketWsClient::new(
+        transport,
+        books,
+        config,
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap();
+    let (commands, mut receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        commands.send(WsCommand::Shutdown).await.unwrap();
+    });
+
+    client.run(&mut receiver).await.unwrap();
+    let (mut protocol, _, _, _) = client.into_parts();
+    {
+        let books = protocol.books();
+        let book = books.get(ASSET_A_YES).unwrap();
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Synced);
+        assert_eq!(book.counters().pending_batch_events, 2);
+        assert_eq!(book.counters().pending_batch_flushes, 1);
+        assert_eq!(book.counters().hash_verifications_failed, 0);
+    }
+    assert!(protocol.drain_resync_requests().is_empty());
+}
+
 #[derive(Debug, Default)]
 struct MemoryLatencyObserver {
     observations: Vec<LatencyObservation>,

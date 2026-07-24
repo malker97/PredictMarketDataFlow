@@ -238,11 +238,13 @@ fn hash_payload(
     Ok(hex::encode(Sha1::digest(serialized)))
 }
 
-/// Stable name for one of the three synchronization states.
+/// Stable name for one synchronization state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncStateKind {
     /// Hash-verified and eligible for fail-closed reads.
     Synced,
+    /// A price-change batch has been applied but not yet finalized.
+    Pending,
     /// Known unsafe until a controlled resync completes.
     Dirty,
     /// A controlled snapshot rebase is in progress.
@@ -301,6 +303,15 @@ pub enum SyncState {
         /// Most recent locally verified server hash.
         last_verified_hash: String,
     },
+    /// A normal transient price-change batch awaiting boundary or timeout finalization.
+    Pending {
+        /// Exchange timestamp grouping all events in this batch.
+        timestamp: String,
+        /// Batch-final summary hash supplied by the server.
+        expected_hash: String,
+        /// Monotonic time at which the most recent matching event was applied.
+        last_update: Instant,
+    },
     /// The current levels remain readable but must not drive trading.
     Dirty {
         /// First fault that made the current dirty interval unsafe.
@@ -321,6 +332,7 @@ impl SyncState {
     pub const fn kind(&self) -> SyncStateKind {
         match self {
             Self::Synced { .. } => SyncStateKind::Synced,
+            Self::Pending { .. } => SyncStateKind::Pending,
             Self::Dirty { .. } => SyncStateKind::Dirty,
             Self::Resyncing { .. } => SyncStateKind::Resyncing,
         }
@@ -331,6 +343,23 @@ impl SyncState {
     pub const fn is_synced(&self) -> bool {
         matches!(self, Self::Synced { .. })
     }
+}
+
+/// Result of explicitly settling a pending price-change batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchFinalizeOutcome {
+    /// No price-change batch was pending.
+    NoPending,
+    /// The pending batch matched its server-provided final hash.
+    Verified {
+        /// Verified complete-book hash.
+        hash: String,
+    },
+    /// The pending batch could not be verified and made the book Dirty.
+    Failed {
+        /// Integrity fault produced while settling the batch.
+        reason: DirtyReason,
+    },
 }
 
 /// Rejected explicit state-machine operation.
@@ -429,6 +458,10 @@ pub struct OrderBookCounters {
     pub rejected_events: u64,
     /// Applied events that could not be checked because hash data was absent or incomplete.
     pub unverified_events: u64,
+    /// Price-change events applied while their batch remained pending.
+    pub pending_batch_events: u64,
+    /// Pending batches explicitly finalized by a flush or external event.
+    pub pending_batch_flushes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,7 +500,7 @@ impl VerifiedBookView<'_> {
     pub fn last_verified_hash(&self) -> &str {
         match &self.book.sync_state {
             SyncState::Synced { last_verified_hash } => last_verified_hash,
-            SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+            SyncState::Pending { .. } | SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
                 unreachable!("VerifiedBookView is only constructed for Synced books")
             }
         }
@@ -500,9 +533,9 @@ impl VerifiedBookView<'_> {
 
 /// Aggregated bid and ask state for one outcome asset.
 ///
-/// Ordinary read methods remain available while Dirty or Resyncing for observability. Trading
-/// callers should use OrderBook::verified_view and fail closed when it returns the current state
-/// as an error.
+/// Ordinary read methods remain available while Pending, Dirty, or Resyncing for observability.
+/// Trading callers should use OrderBook::verified_view and fail closed when it returns the current
+/// state as an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderBook {
     asset_id: String,
@@ -579,7 +612,10 @@ impl OrderBook {
         &mut self,
         snapshot: &(impl BookSnapshot + ?Sized),
     ) -> ApplyOutcome {
-        if !self.sync_state.is_synced() {
+        if matches!(
+            self.sync_state,
+            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
+        ) {
             return self.reject_not_synced();
         }
 
@@ -596,6 +632,13 @@ impl OrderBook {
             };
         }
 
+        if matches!(self.sync_state, SyncState::Pending { .. }) {
+            let _ = self.finalize_pending_batch();
+            if !self.sync_state.is_synced() {
+                return self.reject_not_synced();
+            }
+        }
+
         self.install_snapshot(snapshot);
         self.verify_after_mutation(snapshot.hash(), self.level_count())
     }
@@ -608,7 +651,11 @@ impl OrderBook {
         self.apply_price_change_checked(event).applied_levels()
     }
 
-    /// Applies an incremental event only to a Synced book and verifies the resulting full hash.
+    /// Applies an incremental event to a Synced or same-batch Pending book.
+    ///
+    /// A one-event batch that already matches its final hash verifies immediately for T1.3
+    /// compatibility. Otherwise the batch remains Pending until a timestamp boundary or explicit
+    /// flush settles its final hash.
     #[must_use]
     pub fn apply_price_change_checked(&mut self, event: &PriceChangeEvent) -> ApplyOutcome {
         if event.market != self.market {
@@ -623,7 +670,10 @@ impl OrderBook {
         if matching_count == 0 {
             return ApplyOutcome::Ignored;
         }
-        if !self.sync_state.is_synced() {
+        if matches!(
+            self.sync_state,
+            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
+        ) {
             return self.reject_not_synced();
         }
 
@@ -669,6 +719,29 @@ impl OrderBook {
             }
         }
 
+        let crosses_pending_boundary = match &self.sync_state {
+            SyncState::Pending {
+                timestamp,
+                expected_hash: pending_hash,
+                ..
+            } => {
+                timestamp != &event.timestamp
+                    || expected_hash
+                        .as_ref()
+                        .is_some_and(|event_hash| event_hash != pending_hash)
+            }
+            SyncState::Synced { .. } | SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+                false
+            }
+        };
+        if crosses_pending_boundary {
+            let _ = self.settle_pending_batch();
+            if !self.sync_state.is_synced() {
+                return self.reject_not_synced();
+            }
+        }
+
+        let continuing_pending = matches!(self.sync_state, SyncState::Pending { .. });
         for change in event
             .price_changes
             .iter()
@@ -694,7 +767,57 @@ impl OrderBook {
             };
         }
 
-        self.verify_after_mutation(expected_hash.as_deref(), matching_count)
+        let expected_hash =
+            expected_hash.expect("a non-missing matching change always supplies a hash");
+        self.last_event_hash = Some(expected_hash.clone());
+
+        if continuing_pending {
+            self.counters.pending_batch_events += 1;
+            self.sync_state = SyncState::Pending {
+                timestamp: event.timestamp.clone(),
+                expected_hash,
+                last_update: Instant::now(),
+            };
+            return ApplyOutcome::Applied {
+                levels: matching_count,
+                verified: false,
+            };
+        }
+
+        match self.calculate_hash() {
+            Ok(actual) if actual == expected_hash => {
+                self.counters.hash_verifications_succeeded += 1;
+                self.sync_state = SyncState::Synced {
+                    last_verified_hash: actual,
+                };
+                ApplyOutcome::Applied {
+                    levels: matching_count,
+                    verified: true,
+                }
+            }
+            Ok(_) => {
+                self.counters.pending_batch_events += 1;
+                self.sync_state = SyncState::Pending {
+                    timestamp: event.timestamp.clone(),
+                    expected_hash,
+                    last_update: Instant::now(),
+                };
+                ApplyOutcome::Applied {
+                    levels: matching_count,
+                    verified: false,
+                }
+            }
+            Err(error) => {
+                self.counters.unverified_events += 1;
+                self.mark_dirty(DirtyReason::HashUnavailable {
+                    detail: error.to_string(),
+                });
+                ApplyOutcome::Applied {
+                    levels: matching_count,
+                    verified: false,
+                }
+            }
+        }
     }
 
     /// Applies a matching tick-size event.
@@ -706,7 +829,10 @@ impl OrderBook {
         if event.asset_id != self.asset_id || event.market != self.market {
             return false;
         }
-        if !self.sync_state.is_synced() {
+        if matches!(
+            self.sync_state,
+            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
+        ) {
             self.counters.rejected_events += 1;
             return false;
         }
@@ -720,6 +846,14 @@ impl OrderBook {
             return false;
         }
 
+        if matches!(self.sync_state, SyncState::Pending { .. }) {
+            let _ = self.finalize_pending_batch();
+            if !self.sync_state.is_synced() {
+                self.counters.rejected_events += 1;
+                return false;
+            }
+        }
+
         self.tick_size = Some(event.new_tick_size);
         self.timestamp = Some(event.timestamp.clone());
         self.counters.unverified_events += 1;
@@ -727,7 +861,31 @@ impl OrderBook {
         true
     }
 
-    /// Marks a Synced or Resyncing book Dirty.
+    /// Immediately settles the current pending batch, if any.
+    ///
+    /// This is the fallback used by time-based callers when no later event arrives to expose a
+    /// batch boundary.
+    #[must_use]
+    pub fn finalize_pending_batch(&mut self) -> BatchFinalizeOutcome {
+        if !matches!(self.sync_state, SyncState::Pending { .. }) {
+            return BatchFinalizeOutcome::NoPending;
+        }
+        self.counters.pending_batch_flushes += 1;
+        self.settle_pending_batch()
+    }
+
+    /// Returns how long the current batch has been quiet, or `None` when no batch is pending.
+    #[must_use]
+    pub fn pending_batch_for(&self) -> Option<Duration> {
+        match &self.sync_state {
+            SyncState::Pending { last_update, .. } => Some(last_update.elapsed()),
+            SyncState::Synced { .. } | SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Marks a Synced, Pending, or Resyncing book Dirty.
     ///
     /// Re-marking an already Dirty book preserves the original reason and start time, so metrics
     /// measure one continuous unsafe interval and root-cause evidence is not overwritten.
@@ -835,7 +993,9 @@ impl OrderBook {
     pub fn dirty_for(&self) -> Option<Duration> {
         match &self.sync_state {
             SyncState::Dirty { since, .. } => Some(since.elapsed()),
-            SyncState::Synced { .. } | SyncState::Resyncing { .. } => None,
+            SyncState::Synced { .. } | SyncState::Pending { .. } | SyncState::Resyncing { .. } => {
+                None
+            }
         }
     }
 
@@ -966,7 +1126,7 @@ impl OrderBook {
     fn install_resync_snapshot(&mut self, snapshot: &(impl BookSnapshot + ?Sized)) -> ApplyOutcome {
         let epoch = match &self.sync_state {
             SyncState::Resyncing { epoch } => epoch.clone(),
-            SyncState::Synced { .. } | SyncState::Dirty { .. } => {
+            SyncState::Synced { .. } | SyncState::Pending { .. } | SyncState::Dirty { .. } => {
                 unreachable!("install_resync_snapshot requires Resyncing")
             }
         };
@@ -1066,6 +1226,43 @@ impl OrderBook {
                     levels,
                     verified: false,
                 }
+            }
+        }
+    }
+
+    fn settle_pending_batch(&mut self) -> BatchFinalizeOutcome {
+        let expected_hash = match &self.sync_state {
+            SyncState::Pending { expected_hash, .. } => expected_hash.clone(),
+            SyncState::Synced { .. } | SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+                return BatchFinalizeOutcome::NoPending
+            }
+        };
+        self.last_event_hash = Some(expected_hash.clone());
+
+        match self.calculate_hash() {
+            Ok(actual) if actual == expected_hash => {
+                self.counters.hash_verifications_succeeded += 1;
+                self.sync_state = SyncState::Synced {
+                    last_verified_hash: actual.clone(),
+                };
+                BatchFinalizeOutcome::Verified { hash: actual }
+            }
+            Ok(actual) => {
+                self.counters.hash_verifications_failed += 1;
+                let reason = DirtyReason::HashMismatch {
+                    expected: expected_hash,
+                    actual,
+                };
+                self.mark_dirty(reason.clone());
+                BatchFinalizeOutcome::Failed { reason }
+            }
+            Err(error) => {
+                self.counters.unverified_events += 1;
+                let reason = DirtyReason::HashUnavailable {
+                    detail: error.to_string(),
+                };
+                self.mark_dirty(reason.clone());
+                BatchFinalizeOutcome::Failed { reason }
             }
         }
     }
@@ -1208,6 +1405,27 @@ mod tests {
         book.timestamp = Some(event.timestamp.clone());
     }
 
+    fn complete_pending_batch() -> OrderBook {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let batch_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(batch_hash.clone());
+        second.price_changes[0].hash = Some(batch_hash);
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+        book
+    }
+
     #[test]
     fn official_py_clob_client_golden_hash_matches() {
         let snapshot = OrderBookResponse {
@@ -1338,6 +1556,14 @@ mod tests {
                 verified: false
             }
         );
+        assert_eq!(mirror.sync_state().kind(), SyncStateKind::Pending);
+        assert_eq!(mirror.counters().hash_verifications_failed, 0);
+        assert!(matches!(
+            mirror.finalize_pending_batch(),
+            BatchFinalizeOutcome::Failed {
+                reason: DirtyReason::HashMismatch { .. }
+            }
+        ));
         assert!(matches!(
             mirror.sync_state(),
             SyncState::Dirty {
@@ -1374,6 +1600,208 @@ mod tests {
     }
 
     #[test]
+    fn multi_event_batch_stays_pending_until_boundary_then_syncs() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let batch_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(batch_hash.clone());
+        second.price_changes[0].hash = Some(batch_hash);
+
+        assert_eq!(
+            book.apply_price_change_checked(&first),
+            ApplyOutcome::Applied {
+                levels: 1,
+                verified: false
+            }
+        );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Pending { timestamp, .. } if timestamp == "110"
+        ));
+        assert!(book.verified_view().is_err());
+        assert_eq!(book.counters().hash_verifications_failed, 0);
+
+        assert_eq!(
+            book.apply_price_change_checked(&second),
+            ApplyOutcome::Applied {
+                levels: 1,
+                verified: false
+            }
+        );
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+
+        let mut next = change("120", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &next);
+        next.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        assert_eq!(
+            book.apply_price_change_checked(&next),
+            ApplyOutcome::Applied {
+                levels: 1,
+                verified: true
+            }
+        );
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.counters().hash_verifications_failed, 0);
+        assert_eq!(book.counters().pending_batch_events, 2);
+    }
+
+    #[test]
+    fn missing_delta_is_reported_only_when_batch_boundary_is_crossed() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut mirror = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = mirror.clone();
+        let dropped = change("110", "0.4", "11", Side::Buy, None);
+        let mut received = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &dropped);
+        apply_unchecked(&mut authority, &received);
+        received.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+
+        assert_eq!(
+            mirror.apply_price_change_checked(&received),
+            ApplyOutcome::Applied {
+                levels: 1,
+                verified: false
+            }
+        );
+        assert_eq!(mirror.sync_state().kind(), SyncStateKind::Pending);
+        assert_eq!(mirror.counters().hash_verifications_failed, 0);
+
+        let mut next = change("120", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &next);
+        next.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        assert_eq!(
+            mirror.apply_price_change_checked(&next),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Dirty
+                }
+            }
+        );
+        assert!(matches!(
+            mirror.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::HashMismatch { .. },
+                ..
+            }
+        ));
+        assert_eq!(mirror.counters().hash_verifications_failed, 1);
+        assert_ne!(mirror.best_bid(), Some(level("0.5", "12")));
+    }
+
+    #[test]
+    fn explicit_flush_finalizes_last_multi_event_batch() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let batch_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(batch_hash.clone());
+        second.price_changes[0].hash = Some(batch_hash.clone());
+
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified { hash: batch_hash }
+        );
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.counters().pending_batch_flushes, 1);
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::NoPending
+        );
+        assert_eq!(book.counters().pending_batch_flushes, 1);
+    }
+
+    #[test]
+    fn changed_hash_disambiguates_distinct_batches_with_same_timestamp() {
+        let snapshot = signed_snapshot(
+            "100",
+            vec![level("0.3", "10"), level("0.2", "20")],
+            vec![level("0.7", "30"), level("0.8", "40")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let first_batch_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(first_batch_hash.clone());
+        second.price_changes[0].hash = Some(first_batch_hash);
+        let mut next_batch = change("110", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &next_batch);
+        next_batch.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+        assert_eq!(
+            book.apply_price_change_checked(&next_batch),
+            ApplyOutcome::Applied {
+                levels: 1,
+                verified: true
+            }
+        );
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.counters().hash_verifications_failed, 0);
+        assert_eq!(book.counters().rejected_events, 0);
+    }
+
+    #[test]
+    fn snapshot_and_tick_paths_finalize_pending_batch_before_applying() {
+        let replacement =
+            signed_snapshot("120", vec![level("0.5", "50")], vec![level("0.6", "60")]);
+        let mut snapshot_book = complete_pending_batch();
+        assert!(matches!(
+            snapshot_book.apply_book_snapshot_checked(&replacement),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(snapshot_book.sync_state().is_synced());
+        assert_eq!(snapshot_book.counters().pending_batch_flushes, 1);
+
+        let mut tick_book = complete_pending_batch();
+        let tick = TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "120".to_owned(),
+        };
+        assert!(tick_book.apply_tick_size_change(&tick));
+        assert!(matches!(
+            tick_book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::MissingHash,
+                ..
+            }
+        ));
+        assert_eq!(tick_book.counters().pending_batch_flushes, 1);
+    }
+
+    #[test]
     fn stale_increment_is_rejected_and_marks_dirty() {
         let snapshot = signed_snapshot("200", vec![level("0.3", "10")], vec![level("0.7", "30")]);
         let mut book = OrderBook::from_book_snapshot(&snapshot);
@@ -1394,6 +1822,37 @@ mod tests {
             }
         ));
         assert_eq!(book.counters().rejected_events, 1);
+    }
+
+    #[test]
+    fn stale_increment_takes_precedence_over_pending_batch_settlement() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let pending = change("110", "0.4", "11", Side::Buy, Some("batch-final-hash"));
+        assert!(matches!(
+            book.apply_price_change_checked(&pending),
+            ApplyOutcome::Applied {
+                verified: false,
+                ..
+            }
+        ));
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+
+        let stale = change("109", "0.5", "12", Side::Buy, Some("unused"));
+        assert_eq!(
+            book.apply_price_change_checked(&stale),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::StaleEvent
+            }
+        );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::StaleEvent { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.counters().hash_verifications_failed, 0);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 50] = [
+const FIELD_ENV: [(&str, &str); 51] = [
     ("source", "PM_MD_SOURCE"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
     ("gamma_page_limit", "PM_MD_GAMMA_PAGE_LIMIT"),
@@ -31,6 +31,7 @@ const FIELD_ENV: [(&str, &str); 50] = [
     ("ws_endpoint", "PM_MD_WS_ENDPOINT"),
     ("ws_stable_period_secs", "PM_MD_WS_STABLE_PERIOD_SECS"),
     ("ws_ping_interval_secs", "PM_MD_WS_PING_INTERVAL_SECS"),
+    ("batch_finalize_after_ms", "PM_MD_BATCH_FINALIZE_AFTER_MS"),
     ("ws_initial_dump", "PM_MD_WS_INITIAL_DUMP"),
     ("ws_level", "PM_MD_WS_LEVEL"),
     (
@@ -141,6 +142,8 @@ pub struct DaemonConfig {
     pub ws_stable_period: Duration,
     /// Market-channel text heartbeat interval.
     pub ws_ping_interval: Duration,
+    /// Price-change batch quiet period before timeout finalization.
+    pub batch_finalize_after: Duration,
     /// Request an initial order-book dump.
     pub ws_initial_dump: bool,
     /// Market-channel detail level.
@@ -244,6 +247,7 @@ impl Default for DaemonConfig {
             ws_endpoint: ws.endpoint,
             ws_stable_period: ws.stable_connection_period,
             ws_ping_interval: ws.ping_interval,
+            batch_finalize_after: ws.batch_finalize_after,
             ws_initial_dump: ws.subscription.initial_dump,
             ws_level: ws.subscription.level,
             ws_custom_feature_enabled: ws.subscription.custom_feature_enabled,
@@ -362,6 +366,7 @@ impl DaemonConfig {
             backoff: BackoffPolicy::new(self.ws_backoff_initial, self.ws_backoff_max),
             stable_connection_period: self.ws_stable_period,
             ping_interval: self.ws_ping_interval,
+            batch_finalize_after: self.batch_finalize_after,
             subscription: SubscriptionOptions {
                 initial_dump: self.ws_initial_dump,
                 level: self.ws_level,
@@ -467,6 +472,10 @@ impl DaemonConfig {
         insert!("ws_endpoint", redact_endpoint(&self.ws_endpoint));
         insert!("ws_stable_period_secs", self.ws_stable_period.as_secs());
         insert!("ws_ping_interval_secs", self.ws_ping_interval.as_secs());
+        insert!(
+            "batch_finalize_after_ms",
+            duration_ms(self.batch_finalize_after)
+        );
         insert!("ws_initial_dump", self.ws_initial_dump);
         insert!("ws_level", self.ws_level);
         insert!("ws_custom_feature_enabled", self.ws_custom_feature_enabled);
@@ -578,6 +587,9 @@ impl DaemonConfig {
             "ws_endpoint" => self.ws_endpoint = parse_string(field, value)?,
             "ws_stable_period_secs" => self.ws_stable_period = parse_seconds(field, value)?,
             "ws_ping_interval_secs" => self.ws_ping_interval = parse_seconds(field, value)?,
+            "batch_finalize_after_ms" => {
+                self.batch_finalize_after = parse_millis(field, value)?;
+            }
             "ws_initial_dump" => self.ws_initial_dump = parse_bool(field, value)?,
             "ws_level" => self.ws_level = parse_number(field, value)?,
             "ws_custom_feature_enabled" => {
@@ -710,6 +722,7 @@ impl DaemonConfig {
         )?;
         require_duration("ws_stable_period_secs", self.ws_stable_period)?;
         require_duration("ws_ping_interval_secs", self.ws_ping_interval)?;
+        require_duration("batch_finalize_after_ms", self.batch_finalize_after)?;
         if !matches!(self.ws_level, 1..=3) {
             return Err(DaemonConfigError::new("ws_level must be one of 1, 2, or 3"));
         }
@@ -1161,6 +1174,30 @@ mod tests {
         assert!(error
             .to_string()
             .contains("snapshot rollback retry floor must be at least 500ms"));
+    }
+
+    #[test]
+    fn batch_finalize_quiet_period_defaults_configures_and_rejects_zero() {
+        let defaults = DaemonConfig::from_layers(None, &[]).expect("valid defaults");
+        assert_eq!(defaults.batch_finalize_after, Duration::from_millis(50));
+        assert_eq!(
+            defaults.market_ws_config().batch_finalize_after,
+            Duration::from_millis(50)
+        );
+
+        let configured = DaemonConfig::from_layers(Some("batch_finalize_after_ms = 75"), &[])
+            .expect("valid batch quiet period");
+        assert_eq!(configured.batch_finalize_after, Duration::from_millis(75));
+        assert_eq!(
+            configured.redacted_json()["batch_finalize_after_ms"],
+            json!(75)
+        );
+
+        let error = DaemonConfig::from_layers(Some("batch_finalize_after_ms = 0"), &[])
+            .expect_err("zero quiet period must fail");
+        assert!(error
+            .to_string()
+            .contains("batch_finalize_after_ms must be greater than zero"));
     }
 
     #[test]

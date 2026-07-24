@@ -251,11 +251,16 @@ fn dropped_increment_triggers_hash_mismatch_and_dirty() {
             reason: DirtyReason::HashMismatch { .. }
         }
     ));
-    assert_eq!(report.state_transitions.len(), 2);
-    let mismatch = &report.state_transitions[1];
-    assert_eq!(mismatch.sequence, 2);
+    assert_eq!(report.state_transitions.len(), 3);
+    assert_eq!(report.state_transitions[1].to, SyncStateKind::Pending);
+    assert!(matches!(
+        report.state_transitions[1].reason,
+        ReplayTransitionReason::BatchPending { .. }
+    ));
+    let mismatch = &report.state_transitions[2];
+    assert_eq!(mismatch.sequence, 3);
     assert_eq!(mismatch.line_number, 2);
-    assert_eq!(mismatch.from, SyncStateKind::Synced);
+    assert_eq!(mismatch.from, SyncStateKind::Pending);
     assert_eq!(mismatch.to, SyncStateKind::Dirty);
     assert!(matches!(
         mismatch.reason,
@@ -283,7 +288,7 @@ fn rest_snapshot_recovers_dirty_through_resyncing_to_synced() {
     assert_eq!(report.rejected_updates, 0);
     assert_eq!(report.unverified_updates, 1);
     assert!(matches!(report.final_state, ReplaySyncState::Synced { .. }));
-    assert_eq!(report.state_transitions.len(), 4);
+    assert_eq!(report.state_transitions.len(), 5);
     assert_eq!(
         report
             .state_transitions
@@ -292,17 +297,18 @@ fn rest_snapshot_recovers_dirty_through_resyncing_to_synced() {
             .collect::<Vec<_>>(),
         vec![
             (1, SyncStateKind::Resyncing, SyncStateKind::Synced),
-            (2, SyncStateKind::Synced, SyncStateKind::Dirty),
+            (2, SyncStateKind::Synced, SyncStateKind::Pending),
+            (3, SyncStateKind::Pending, SyncStateKind::Dirty),
             (3, SyncStateKind::Dirty, SyncStateKind::Resyncing),
             (3, SyncStateKind::Resyncing, SyncStateKind::Synced),
         ]
     );
     assert!(matches!(
-        report.state_transitions[2].reason,
+        report.state_transitions[3].reason,
         ReplayTransitionReason::ResyncStarted { .. }
     ));
     assert!(matches!(
-        report.state_transitions[3].reason,
+        report.state_transitions[4].reason,
         ReplayTransitionReason::HashVerified { .. }
     ));
     report

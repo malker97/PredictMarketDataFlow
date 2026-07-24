@@ -49,6 +49,8 @@ pub fn runtime_health_key(source: &str, component: HealthComponent) -> String {
 pub enum RedisSyncState {
     /// The complete local book passed hash verification.
     Synced,
+    /// A normal price-change batch is awaiting boundary or timeout verification.
+    Pending,
     /// The local book is unsafe and consumers must fail closed.
     Dirty,
     /// A controlled full snapshot rebase is in progress.
@@ -59,6 +61,13 @@ pub enum RedisSyncState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RedisSyncReason {
+    /// A price-change batch is still being accumulated.
+    BatchPending {
+        /// Exchange timestamp identifying the batch.
+        timestamp: String,
+        /// Server-provided batch-final hash.
+        expected_hash: String,
+    },
     /// The server and locally calculated hashes differed.
     HashMismatch {
         /// Hash supplied by the server.
@@ -1123,19 +1132,21 @@ where
         health: &BTreeMap<HealthComponent, HealthIntent>,
     ) -> Vec<RedisHealthWrite> {
         let published_at_ms = unix_timestamp_ms();
-        let (asset_count, synced, dirty, resyncing) = {
+        let (asset_count, synced, pending, dirty, resyncing) = {
             let books = self.books.read();
             let mut synced = 0_u64;
+            let mut pending = 0_u64;
             let mut dirty = 0_u64;
             let mut resyncing = 0_u64;
             for (_, book) in books.iter() {
                 match book.sync_state().kind() {
                     SyncStateKind::Synced => synced = synced.saturating_add(1),
+                    SyncStateKind::Pending => pending = pending.saturating_add(1),
                     SyncStateKind::Dirty => dirty = dirty.saturating_add(1),
                     SyncStateKind::Resyncing => resyncing = resyncing.saturating_add(1),
                 }
             }
-            (books.len() as u64, synced, dirty, resyncing)
+            (books.len() as u64, synced, pending, dirty, resyncing)
         };
         HealthComponent::ALL
             .into_iter()
@@ -1165,6 +1176,7 @@ where
                 if component == HealthComponent::OrderbookValidation {
                     fields.insert("asset_count".to_owned(), asset_count.to_string());
                     fields.insert("synced_asset_count".to_owned(), synced.to_string());
+                    fields.insert("pending_asset_count".to_owned(), pending.to_string());
                     fields.insert("dirty_asset_count".to_owned(), dirty.to_string());
                     fields.insert("resyncing_asset_count".to_owned(), resyncing.to_string());
                 }
@@ -1365,6 +1377,19 @@ fn materialized_sync_state(
             None,
             None,
             Some(last_verified_hash.clone()),
+        ),
+        SyncState::Pending {
+            timestamp,
+            expected_hash,
+            ..
+        } => (
+            RedisSyncState::Pending,
+            Some(RedisSyncReason::BatchPending {
+                timestamp: timestamp.clone(),
+                expected_hash: expected_hash.clone(),
+            }),
+            None,
+            None,
         ),
         SyncState::Dirty { reason, since } => (
             RedisSyncState::Dirty,

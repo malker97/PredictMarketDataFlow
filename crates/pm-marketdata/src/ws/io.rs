@@ -404,6 +404,8 @@ pub struct MarketWsConfig {
     pub stable_connection_period: Duration,
     /// Text `PING` interval required by the market channel.
     pub ping_interval: Duration,
+    /// Quiet period after which a pending price-change batch is finalized.
+    pub batch_finalize_after: Duration,
     /// Initial and dynamic subscription options.
     pub subscription: SubscriptionOptions,
 }
@@ -415,6 +417,7 @@ impl Default for MarketWsConfig {
             backoff: BackoffPolicy::default(),
             stable_connection_period: Duration::from_secs(60),
             ping_interval: Duration::from_secs(10),
+            batch_finalize_after: Duration::from_millis(50),
             subscription: SubscriptionOptions::default(),
         }
     }
@@ -433,6 +436,11 @@ impl MarketWsConfig {
         if self.ping_interval.is_zero() {
             return Err(WsRunError::InvalidConfig(
                 "ping interval must be greater than zero",
+            ));
+        }
+        if self.batch_finalize_after.is_zero() {
+            return Err(WsRunError::InvalidConfig(
+                "batch finalize quiet period must be greater than zero",
             ));
         }
         // Exercise the same validation used by message construction without requiring assets.
@@ -739,6 +747,9 @@ where
         let mut heartbeat = interval(self.config.ping_interval);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         heartbeat.tick().await;
+        let mut batch_finalizer = interval(self.config.batch_finalize_after);
+        batch_finalizer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        batch_finalizer.tick().await;
         let stable_timer = sleep(self.config.stable_connection_period);
         tokio::pin!(stable_timer);
         let mut stability_observed = false;
@@ -805,6 +816,12 @@ where
                         );
                         return Ok(ConnectedExit::Disconnected);
                     }
+                }
+                _ = batch_finalizer.tick() => {
+                    let _ = self
+                        .protocol
+                        .finalize_quiet_batches(self.config.batch_finalize_after);
+                    self.flush_resync_requests();
                 }
             }
         }

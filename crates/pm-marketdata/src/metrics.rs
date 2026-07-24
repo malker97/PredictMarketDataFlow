@@ -161,6 +161,8 @@ pub(crate) enum Counter {
     OrderbookHashVerificationsFailed,
     OrderbookRejectedEvents,
     OrderbookUnverifiedEvents,
+    OrderbookPendingBatchEvents,
+    OrderbookPendingBatchFlushes,
     RecorderQueueFull,
     RecorderWriterClosed,
     ResyncRequestsReceived,
@@ -358,6 +360,8 @@ impl MetricsRegistry {
                 hash_verifications_failed: counters.load(Counter::OrderbookHashVerificationsFailed),
                 rejected_events: counters.load(Counter::OrderbookRejectedEvents),
                 unverified_events: counters.load(Counter::OrderbookUnverifiedEvents),
+                pending_batch_events: counters.load(Counter::OrderbookPendingBatchEvents),
+                pending_batch_flushes: counters.load(Counter::OrderbookPendingBatchFlushes),
             },
             recorder: RecorderMetrics {
                 queue_full: counters.load(Counter::RecorderQueueFull),
@@ -442,6 +446,18 @@ impl MetricsHandle {
             after
                 .unverified_events
                 .saturating_sub(before.unverified_events),
+        );
+        counters.add(
+            Counter::OrderbookPendingBatchEvents,
+            after
+                .pending_batch_events
+                .saturating_sub(before.pending_batch_events),
+        );
+        counters.add(
+            Counter::OrderbookPendingBatchFlushes,
+            after
+                .pending_batch_flushes
+                .saturating_sub(before.pending_batch_flushes),
         );
     }
 
@@ -551,6 +567,10 @@ pub struct OrderBookMetrics {
     pub rejected_events: u64,
     /// Applied events lacking complete verification data.
     pub unverified_events: u64,
+    /// Price-change events applied while their batch remained pending.
+    pub pending_batch_events: u64,
+    /// Pending batches explicitly settled by flush or external events.
+    pub pending_batch_flushes: u64,
 }
 
 /// Detailed outcomes behind the existing recording-failure totals.
@@ -790,6 +810,8 @@ pub struct OrderbookValidationHealth {
     pub total: u64,
     /// Hash-verified books.
     pub synced: u64,
+    /// Books in a normal unverified batch-in-progress state.
+    pub pending: u64,
     /// Unsafe books.
     pub dirty: u64,
     /// Books in controlled REST recovery.
@@ -883,6 +905,7 @@ impl RuntimeHealthSnapshot {
                 RedisRuntimeHealth::new(self.orderbook_validation.state.as_str())
                     .with_field("total", self.orderbook_validation.total.to_string())
                     .with_field("synced", self.orderbook_validation.synced.to_string())
+                    .with_field("pending", self.orderbook_validation.pending.to_string())
                     .with_field("dirty", self.orderbook_validation.dirty.to_string())
                     .with_field("resyncing", self.orderbook_validation.resyncing.to_string())
                     .with_field(
@@ -923,12 +946,14 @@ fn classify_market_ws(health: ConnectionHealth, policy: HealthPolicy) -> Compone
 
 fn orderbook_health(books: &BookSet, policy: HealthPolicy) -> OrderbookValidationHealth {
     let mut synced = 0_u64;
+    let mut pending = 0_u64;
     let mut dirty = 0_u64;
     let mut resyncing = 0_u64;
     let mut longest_dirty = Duration::ZERO;
     for (_, book) in books.iter() {
         match book.sync_state() {
             SyncState::Synced { .. } => synced = synced.saturating_add(1),
+            SyncState::Pending { .. } => pending = pending.saturating_add(1),
             SyncState::Dirty { .. } => {
                 dirty = dirty.saturating_add(1);
                 longest_dirty = longest_dirty.max(book.dirty_for().unwrap_or_default());
@@ -936,10 +961,13 @@ fn orderbook_health(books: &BookSet, policy: HealthPolicy) -> OrderbookValidatio
             SyncState::Resyncing { .. } => resyncing = resyncing.saturating_add(1),
         }
     }
-    let total = synced.saturating_add(dirty).saturating_add(resyncing);
-    let state = if total == 0 || (synced == 0 && dirty == 0) {
+    let total = synced
+        .saturating_add(pending)
+        .saturating_add(dirty)
+        .saturating_add(resyncing);
+    let state = if total == 0 || (synced == 0 && pending == 0 && dirty == 0) {
         ComponentHealthState::Starting
-    } else if synced == total {
+    } else if synced.saturating_add(pending) == total {
         ComponentHealthState::Healthy
     } else if dirty == total || (dirty > 0 && longest_dirty >= policy.orderbook_dirty_failure_after)
     {
@@ -951,6 +979,7 @@ fn orderbook_health(books: &BookSet, policy: HealthPolicy) -> OrderbookValidatio
         state,
         total,
         synced,
+        pending,
         dirty,
         resyncing,
         longest_dirty_ms: duration_ms(longest_dirty),

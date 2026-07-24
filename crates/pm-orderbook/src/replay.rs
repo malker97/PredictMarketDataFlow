@@ -23,6 +23,13 @@ pub enum ReplaySyncState {
         /// Most recent locally verified server hash.
         last_verified_hash: String,
     },
+    /// A normal price-change batch is awaiting boundary or timeout finalization.
+    Pending {
+        /// Exchange timestamp identifying the batch.
+        timestamp: String,
+        /// Server-provided batch-final hash.
+        expected_hash: String,
+    },
     /// The current levels are unsafe until a controlled resync succeeds.
     Dirty {
         /// First fault in the current dirty interval.
@@ -43,6 +50,14 @@ impl ReplaySyncState {
             SyncState::Synced { last_verified_hash } => Self::Synced {
                 last_verified_hash: last_verified_hash.clone(),
             },
+            SyncState::Pending {
+                timestamp,
+                expected_hash,
+                ..
+            } => Self::Pending {
+                timestamp: timestamp.clone(),
+                expected_hash: expected_hash.clone(),
+            },
             SyncState::Dirty { reason, .. } => Self::Dirty {
                 reason: reason.clone(),
             },
@@ -57,6 +72,7 @@ impl ReplaySyncState {
     pub const fn kind(&self) -> SyncStateKind {
         match self {
             Self::Synced { .. } => SyncStateKind::Synced,
+            Self::Pending { .. } => SyncStateKind::Pending,
             Self::Dirty { .. } => SyncStateKind::Dirty,
             Self::Resyncing { .. } => SyncStateKind::Resyncing,
         }
@@ -133,6 +149,13 @@ pub enum ReplayTransitionReason {
     HashVerified {
         /// Verified complete-book hash.
         hash: String,
+    },
+    /// A price-change batch is waiting for a boundary or timeout.
+    BatchPending {
+        /// Exchange timestamp identifying the batch.
+        timestamp: String,
+        /// Server-provided batch-final hash.
+        expected_hash: String,
     },
     /// A fault moved the book into the Dirty state.
     BecameDirty {
@@ -407,7 +430,19 @@ impl OrderBookReplayer {
 
     /// Replays all non-empty JSONL lines without intermediate snapshot assertions.
     pub fn replay<R: BufRead>(&mut self, reader: R) -> Result<ReplayReport, ReplayError> {
-        self.replay_with_expectations(reader, &[])
+        self.replay_inner(reader, &[], true)
+    }
+
+    /// Replays a chunk while leaving its final batch pending for a later chunk.
+    ///
+    /// This is intended for streaming analysis that repeatedly feeds one recording fragment into
+    /// the same replayer. Complete replay callers should use [`Self::replay`], which flushes the
+    /// final batch at end of input.
+    pub fn replay_incremental<R: BufRead>(
+        &mut self,
+        reader: R,
+    ) -> Result<ReplayReport, ReplayError> {
+        self.replay_inner(reader, &[], false)
     }
 
     /// Replays JSONL and asserts requested snapshots after their physical input lines.
@@ -419,6 +454,15 @@ impl OrderBookReplayer {
         &mut self,
         reader: R,
         expectations: &[SnapshotExpectation],
+    ) -> Result<ReplayReport, ReplayError> {
+        self.replay_inner(reader, expectations, true)
+    }
+
+    fn replay_inner<R: BufRead>(
+        &mut self,
+        reader: R,
+        expectations: &[SnapshotExpectation],
+        finalize_at_end: bool,
     ) -> Result<ReplayReport, ReplayError> {
         let mut builder = ReplayReportBuilder::default();
         let mut matched_expectations = vec![false; expectations.len()];
@@ -473,6 +517,12 @@ impl OrderBookReplayer {
                 expected_line_number: expectation.line_number,
                 last_line_number,
             });
+        }
+
+        if finalize_at_end && self.book.sync_state().kind() == SyncStateKind::Pending {
+            let before = self.book.sync_state().kind();
+            let _ = self.book.finalize_pending_batch();
+            builder.record_transition(before, self.book.sync_state(), last_line_number);
         }
 
         Ok(builder.finish(&self.book))
@@ -579,6 +629,12 @@ impl OrderBookReplayer {
         line_number: usize,
         builder: &mut ReplayReportBuilder,
     ) -> Result<(), ReplayError> {
+        if self.book.sync_state().kind() == SyncStateKind::Pending {
+            let before = self.book.sync_state().kind();
+            let _ = self.book.finalize_pending_batch();
+            builder.record_transition(before, self.book.sync_state(), line_number);
+        }
+
         if self.book.sync_state().kind() == SyncStateKind::Dirty {
             let before = self.book.sync_state().kind();
             self.book
@@ -640,6 +696,14 @@ impl ReplayReportBuilder {
         let reason = match state {
             SyncState::Synced { last_verified_hash } => ReplayTransitionReason::HashVerified {
                 hash: last_verified_hash.clone(),
+            },
+            SyncState::Pending {
+                timestamp,
+                expected_hash,
+                ..
+            } => ReplayTransitionReason::BatchPending {
+                timestamp: timestamp.clone(),
+                expected_hash: expected_hash.clone(),
             },
             SyncState::Dirty { reason, .. } => ReplayTransitionReason::BecameDirty {
                 reason: reason.clone(),

@@ -170,6 +170,22 @@ fn dirty_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPayloa
     view
 }
 
+fn pending_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPayload {
+    let mut view = synced_view(book, published_at_ms);
+    let mut top: Value =
+        serde_json::from_str(view.top_json.as_deref().expect("top exists")).expect("valid top");
+    top["sync_state"] = json!("Pending");
+    top["sync_reason"] = json!({
+        "kind": "batch_pending",
+        "timestamp": book.timestamp,
+        "expected_hash": book.hash,
+    });
+    top["last_verified_hash"] = Value::Null;
+    view.top_json = Some(top.to_string());
+    view.snapshot_json = None;
+    view
+}
+
 fn change_view_bid_size(view: &mut RedisViewPayload, size: &str) {
     let mut top: Value =
         serde_json::from_str(view.top_json.as_deref().expect("top exists")).expect("valid top");
@@ -234,6 +250,20 @@ async fn injected_view_dirty_preserves_daemon_self_knowledge() {
         .reason_codes
         .iter()
         .any(|reason| reason == "view_reported_dirty"));
+}
+
+#[tokio::test]
+async fn injected_pending_batch_fails_closed_without_reading_snapshot() {
+    let book = signed_book(10_000, "9");
+    let outcome = validator(Ok(pending_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewDirty);
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_batch_pending"));
 }
 
 #[tokio::test]

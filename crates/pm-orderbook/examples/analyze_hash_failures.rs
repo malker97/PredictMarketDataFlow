@@ -1707,7 +1707,7 @@ fn replay_one_line(
 ) -> Result<ReplayReport, AnyError> {
     let mut encoded = serde_json::to_vec(line)?;
     encoded.push(b'\n');
-    Ok(replayer.replay(Cursor::new(encoded))?)
+    Ok(replayer.replay_incremental(Cursor::new(encoded))?)
 }
 
 fn decode_recording_line(text: &str, line_number: usize) -> Result<RecordingLine, AnyError> {

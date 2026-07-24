@@ -160,6 +160,36 @@ fn existing_ws_and_orderbook_counters_are_wired_into_the_unified_snapshot() {
     assert_eq!(snapshot.websocket.book_events, 1);
     assert_eq!(snapshot.websocket.applied_book_updates, 1);
     assert_eq!(snapshot.orderbook.hash_verifications_succeeded, 1);
+
+    let report = protocol.handle_json_value(serde_json::json!({
+        "event_type": "price_change",
+        "market": MARKET,
+        "price_changes": [{
+            "asset_id": YES_ASSET,
+            "price": "0.5",
+            "size": "80",
+            "side": "BUY",
+            "hash": "not-the-final-hash",
+            "best_bid": "0.5",
+            "best_ask": "0.6"
+        }],
+        "timestamp": "1001"
+    }));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [pm_marketdata::EventDisposition::PriceChange {
+            outcome: ApplyOutcome::Applied {
+                verified: false,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert_eq!(protocol.finalize_quiet_batches(Duration::ZERO), 1);
+    let snapshot = registry.snapshot();
+    assert_eq!(snapshot.orderbook.pending_batch_events, 1);
+    assert_eq!(snapshot.orderbook.pending_batch_flushes, 1);
+    assert_eq!(snapshot.orderbook.hash_verifications_failed, 1);
 }
 
 #[test]

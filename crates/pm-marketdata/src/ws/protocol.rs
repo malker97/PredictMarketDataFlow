@@ -551,6 +551,42 @@ impl MarketWsProtocol {
         &self.counters
     }
 
+    /// Finalizes batches that have received no matching event for at least `finalize_after`.
+    ///
+    /// Returns the number of batches settled. Failed settlements enqueue the same integrity-fault
+    /// resync path as a boundary-triggered mismatch.
+    pub fn finalize_quiet_batches(&mut self, finalize_after: Duration) -> usize {
+        let metrics = self.metrics.clone();
+        let finalized = {
+            let mut books = self.books.write();
+            books
+                .iter_mut()
+                .filter_map(|(asset_id, book)| {
+                    if book
+                        .pending_batch_for()
+                        .is_none_or(|age| age < finalize_after)
+                    {
+                        return None;
+                    }
+                    let counters_before = book.counters().clone();
+                    let before = book.sync_state().kind();
+                    let _ = book.finalize_pending_batch();
+                    let reason = newly_dirty_reason(book, before);
+                    metrics.record_orderbook_delta(&counters_before, book.counters());
+                    Some((asset_id.to_owned(), reason))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (asset_id, reason) in &finalized {
+            if let Some(reason) = reason {
+                self.enqueue_resync_asset(asset_id, ResyncTrigger::IntegrityFault(reason.clone()));
+            }
+            self.notify_asset(asset_id, RedisPublishChange::BookChanged);
+        }
+        finalized.len()
+    }
+
     /// Applies the exact T2.1 diff type and returns its wire-level asset change.
     pub fn apply_subscription_diff(
         &mut self,
@@ -1250,7 +1286,7 @@ fn newly_dirty_reason(
 fn dirty_reason(book: &pm_orderbook::OrderBook) -> Option<DirtyReason> {
     match book.sync_state() {
         SyncState::Dirty { reason, .. } => Some(reason.clone()),
-        SyncState::Synced { .. } | SyncState::Resyncing { .. } => None,
+        SyncState::Synced { .. } | SyncState::Pending { .. } | SyncState::Resyncing { .. } => None,
     }
 }
 

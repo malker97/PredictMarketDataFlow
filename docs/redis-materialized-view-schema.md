@@ -17,8 +17,9 @@ Redis 是 `pm-marketdata` 内存权威 order book 的异步物化视图，不参
 4. `timestamp` 满足业务所需的交易所数据时效要求，`published_at_ms` 满足下述发布链路
    freshness 上限；两者必须分开判断。
 
-任一条件失败都应 fail closed。尤其是 `Dirty` / `Resyncing` 时，即使旧 snapshot key
-仍存在，也不得继续把它解释成当前已验证 book。
+任一条件失败都应 fail closed。尤其是 `Pending` / `Dirty` / `Resyncing` 时，即使旧
+snapshot key 仍存在，也不得继续把它解释成当前已验证 book。`Pending` 是 price-change
+batch 已应用但尚未在边界或静默超时结算的正常瞬态，不触发 resync。
 
 默认启用的发布器心跳每 60 秒（`redis_republish_secs` /
 `PM_MD_REDIS_REPUBLISH_SECS`）按 asset 顺序全量重发 top，并为当时仍为 `Synced` 的 book
@@ -63,8 +64,8 @@ freshness，不能把 key 存在当成健康。snapshot 使用较长 TTL：短�
 | `condition_id` | string | Polymarket condition id |
 | `timestamp` | string 或 null | 内存 book 最近安装的 exchange timestamp |
 | `published_at_ms` | integer | 本机 Unix epoch 毫秒 |
-| `sync_state` | `"Synced"` / `"Dirty"` / `"Resyncing"` | 当前完整 book 的一致性状态 |
-| `sync_reason` | object 或 null | Dirty 首个 fault，或 Resyncing epoch；Synced 时为 null |
+| `sync_state` | `"Synced"` / `"Pending"` / `"Dirty"` / `"Resyncing"` | 当前完整 book 的一致性状态 |
+| `sync_reason` | object 或 null | Pending batch、Dirty 首个 fault，或 Resyncing epoch；Synced 时为 null |
 | `dirty_for_ms` | integer 或 null | 当前连续 Dirty 区间已持续多久 |
 | `last_verified_hash` | string 或 null | 只在 Synced 时存在，且授权当前 top 与 snapshot |
 | `best_bid` / `best_ask` | `{price,size}` 或 null | 从同一内存 depth 推导，价格和数量为精确十进制字符串 |
@@ -72,6 +73,7 @@ freshness，不能把 key 存在当成健康。snapshot 使用较长 TTL：短�
 
 `sync_reason.kind` 取值及附加字段：
 
+- `batch_pending`：`timestamp`、`expected_hash`
 - `hash_mismatch`：`expected`、`actual`
 - `stale_event`：`current_timestamp`、`event_timestamp`
 - `disconnected`
@@ -82,8 +84,8 @@ freshness，不能把 key 存在当成健康。snapshot 使用较长 TTL：短�
 - `conflicting_hashes`：`first`、`second`
 - `resyncing`：`epoch`
 
-Dirty/Resyncing top 的 `last_verified_hash` 固定为 null，避免把旧 hash 误写成当前状态已经
-验证。最后一份已验证 hash 仍保存在旧 snapshot 文档中，但只能用于诊断。
+Pending/Dirty/Resyncing top 的 `last_verified_hash` 固定为 null，避免把旧 hash 误写成
+当前状态已经验证。最后一份已验证 hash 仍保存在旧 snapshot 文档中，但只能用于诊断。
 
 ## Snapshot 文档
 
@@ -95,8 +97,8 @@ Dirty/Resyncing top 的 `last_verified_hash` 固定为 null，避免把旧 hash 
 
 snapshot 是单个预物化 JSON STRING，读侧使用一次 `GET` 即可取得完整 book，不再扫描
 ZSET/HASH。`bids` 为 best → worst（价格降序），`asks` 为 best → worst（价格升序）。
-publisher 只从 `SyncState::Synced` 构造 snapshot；Dirty/Resyncing pipeline 不包含
-snapshot 命令，因此旧 snapshot 保留至下一次验证成功覆盖或 TTL 到期。
+publisher 只从 `SyncState::Synced` 构造 snapshot；Pending/Dirty/Resyncing pipeline
+不包含 snapshot 命令，因此旧 snapshot 保留至下一次验证成功覆盖或 TTL 到期。
 
 同一 asset 的 Synced top 与 snapshot 通过一个原子 Redis transaction 写入，并共享
 `view_version`、`timestamp` 和 `last_verified_hash`。建议读侧对两个 key 使用同一次
@@ -116,9 +118,9 @@ snapshot 命令，因此旧 snapshot 保留至下一次验证成功覆盖或 TTL
 | `channel_full` | book 更新侧累计遇到 bounded channel full 的次数 |
 
 `orderbook_validation` 还包含 `asset_count`、`synced_asset_count`、
-`dirty_asset_count`、`resyncing_asset_count`。上层可通过非阻塞 health intent 添加旧
-dashboard 需要的字段，例如 `subscribed_asset_count` 或 discovery error；保留字段
-`state/source/updated_at_ms` 由 publisher 统一覆盖。
+`pending_asset_count`、`dirty_asset_count`、`resyncing_asset_count`。上层可通过非阻塞
+health intent 添加旧 dashboard 需要的字段，例如 `subscribed_asset_count` 或 discovery
+error；保留字段 `state/source/updated_at_ms` 由 publisher 统一覆盖。
 
 ## 故障、恢复与消费建议
 

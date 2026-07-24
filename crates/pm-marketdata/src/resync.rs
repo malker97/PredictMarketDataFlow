@@ -745,6 +745,7 @@ where
         }
         match book.sync_state().kind() {
             SyncStateKind::Synced => return BeginAttempt::AlreadySynced,
+            SyncStateKind::Pending => return BeginAttempt::StaleRequest,
             SyncStateKind::Dirty => {}
             SyncStateKind::Resyncing => {
                 // T2.2 normally emits requests only after marking Dirty. Recover conservatively
@@ -827,7 +828,11 @@ where
         let mut books = self.books.write();
         let mut publish = false;
         if let Some(book) = books.get_mut(&request.asset_id) {
-            if book.market() == request.market && book.sync_state().kind() != SyncStateKind::Synced
+            if book.market() == request.market
+                && matches!(
+                    book.sync_state().kind(),
+                    SyncStateKind::Dirty | SyncStateKind::Resyncing
+                )
             {
                 book.mark_dirty(DirtyReason::ExternalMark);
                 publish = true;

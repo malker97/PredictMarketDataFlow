@@ -9,6 +9,7 @@ pub const VIEW_SCHEMA_VERSION: u8 = 1;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ViewSyncState {
     Synced,
+    Pending,
     Dirty,
     Resyncing,
 }

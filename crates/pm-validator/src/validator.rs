@@ -176,9 +176,12 @@ where
 
         if matches!(
             top.sync_state,
-            ViewSyncState::Dirty | ViewSyncState::Resyncing
+            ViewSyncState::Pending | ViewSyncState::Dirty | ViewSyncState::Resyncing
         ) {
             match top.sync_state {
+                ViewSyncState::Pending => {
+                    push_reason(&mut outcome.reason_codes, "view_batch_pending");
+                }
                 ViewSyncState::Dirty => {
                     push_reason(&mut outcome.reason_codes, "view_reported_dirty");
                 }
