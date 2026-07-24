@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_orderbook::generate_orderbook_summary_hash;
 use thiserror::Error;
@@ -8,8 +9,8 @@ use thiserror::Error;
 use crate::clients::{RedisViewPayload, RedisViewReader, RestBookReader};
 use crate::model::{
     BookDiff, HashComparison, LevelDifference, Severity, Side, SourceError, SourceKind,
-    ValidationOutcome, Verdict, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
-    VIEW_SCHEMA_VERSION,
+    ValidationInspection, ValidationOutcome, Verdict, ViewSnapshotDocument, ViewSyncState,
+    ViewTopDocument, VIEW_SCHEMA_VERSION,
 };
 
 /// Default maximum age for the view's exchange timestamp.
@@ -57,6 +58,13 @@ pub struct MirrorValidator<R, C> {
     race_tolerance_ms: u64,
 }
 
+#[derive(Clone)]
+struct InspectionSources {
+    view_top: Option<ViewTopDocument>,
+    view_snapshot: Option<ViewSnapshotDocument>,
+    rest_book: Option<OrderBookResponse>,
+}
+
 impl<R, C> MirrorValidator<R, C>
 where
     R: RedisViewReader,
@@ -88,24 +96,58 @@ where
 
     /// Validates one asset, evaluating freshness at the time both source calls finish.
     pub async fn validate_asset(&self, asset_id: &str) -> ValidationOutcome {
-        self.validate_asset_inner(asset_id, None).await
+        self.inspect_asset_inner(asset_id, None).await.outcome
     }
 
     /// Deterministic-clock variant for injected tests.
     pub async fn validate_asset_at(&self, asset_id: &str, checked_at_ms: u64) -> ValidationOutcome {
-        self.validate_asset_inner(asset_id, Some(checked_at_ms))
+        self.inspect_asset_inner(asset_id, Some(checked_at_ms))
+            .await
+            .outcome
+    }
+
+    /// Validates one asset and returns the exact decoded Redis and REST documents used.
+    pub async fn inspect_asset(&self, asset_id: &str) -> ValidationInspection {
+        self.inspect_asset_inner(asset_id, None).await
+    }
+
+    /// Deterministic-clock inspection variant for injected tests.
+    pub async fn inspect_asset_at(
+        &self,
+        asset_id: &str,
+        checked_at_ms: u64,
+    ) -> ValidationInspection {
+        self.inspect_asset_inner(asset_id, Some(checked_at_ms))
             .await
     }
 
-    async fn validate_asset_inner(
+    async fn inspect_asset_inner(
         &self,
         asset_id: &str,
         fixed_checked_at_ms: Option<u64>,
-    ) -> ValidationOutcome {
+    ) -> ValidationInspection {
         let monotonic_start = Instant::now();
         let started_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
         let (view_result, rest_result) =
             tokio::join!(self.redis.read_view(asset_id), self.rest.get_book(asset_id));
+        let inspection = InspectionSources {
+            view_top: view_result
+                .as_ref()
+                .ok()
+                .and_then(|view| view.top_json.as_deref())
+                .and_then(|json| serde_json::from_str(json).ok()),
+            view_snapshot: view_result
+                .as_ref()
+                .ok()
+                .and_then(|view| view.snapshot_json.as_deref())
+                .and_then(|json| serde_json::from_str(json).ok()),
+            rest_book: rest_result.as_ref().ok().cloned(),
+        };
+        macro_rules! completed {
+            ($outcome:expr, $verdict:expr, $elapsed:expr $(,)?) => {
+                finish_inspection($outcome, $verdict, $elapsed, &inspection)
+            };
+        }
         let checked_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
         let mut outcome = ValidationOutcome {
             asset_id: asset_id.to_owned(),
@@ -165,14 +207,19 @@ where
                     message: error.to_string(),
                 });
                 push_reason(&mut outcome.reason_codes, "redis_read_failed");
-                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+                return finish_inspection(
+                    outcome,
+                    Verdict::Unavailable,
+                    monotonic_start.elapsed(),
+                    &inspection,
+                );
             }
         };
 
         let top = match decode_top(&raw_view, &mut outcome) {
             Some(top) => top,
             None => {
-                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+                return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
             }
         };
         outcome.view_sync_state = Some(top.sync_state);
@@ -195,7 +242,7 @@ where
                     VIEW_SCHEMA_VERSION, top.schema_version
                 ),
             });
-            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
         }
 
         if matches!(
@@ -214,14 +261,14 @@ where
                 }
                 ViewSyncState::Synced => {}
             }
-            return finish(outcome, Verdict::ViewDirty, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::ViewDirty, monotonic_start.elapsed());
         }
 
         let snapshot = match decode_snapshot(&raw_view, &mut outcome) {
             Some(snapshot) => snapshot,
             None => {
                 push_reason(&mut outcome.reason_codes, "synced_view_snapshot_unusable");
-                return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
+                return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
             }
         };
         outcome.hashes.view_snapshot_hash = Some(snapshot.last_verified_hash.clone());
@@ -238,7 +285,7 @@ where
                     VIEW_SCHEMA_VERSION, snapshot.schema_version
                 ),
             });
-            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
         }
 
         let (view_bids, duplicate_view_bids) = level_map(&snapshot.bids);
@@ -322,11 +369,11 @@ where
         }
 
         if view_invariant_failed {
-            return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
         }
 
         let Some(view_timestamp_ms) = view_timestamp_ms else {
-            return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
         };
         let exchange_stale = check_freshness(
             &mut outcome.reason_codes,
@@ -344,14 +391,14 @@ where
             ],
         );
         if exchange_stale || publication_stale {
-            return finish(outcome, Verdict::ViewStale, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::ViewStale, monotonic_start.elapsed());
         }
 
         let rest = match rest_book {
             Some(rest) => rest,
             None => {
                 push_reason(&mut outcome.reason_codes, "rest_unavailable");
-                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+                return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
             }
         };
 
@@ -365,7 +412,7 @@ where
                     rest.asset_id
                 ),
             });
-            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
         }
         let rest_timestamp_ms = match rest.timestamp.parse::<u64>() {
             Ok(timestamp) => timestamp,
@@ -376,7 +423,7 @@ where
                     stage: "response_timestamp".to_owned(),
                     message: error.to_string(),
                 });
-                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+                return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
             }
         };
         if rest_timestamp_ms > checked_at_ms {
@@ -388,7 +435,7 @@ where
                     "REST timestamp {rest_timestamp_ms} is later than validation time {checked_at_ms}"
                 ),
             });
-            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
         }
         let rest_hash_valid = outcome
             .hashes
@@ -406,7 +453,7 @@ where
                 message: "reported REST hash did not equal the independently calculated hash"
                     .to_owned(),
             });
-            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
         }
 
         let (rest_bids, duplicate_rest_bids) = level_map(&rest.bids);
@@ -418,7 +465,7 @@ where
                 stage: "book_semantics".to_owned(),
                 message: "REST response contained duplicate price levels".to_owned(),
             });
-            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Unavailable, monotonic_start.elapsed());
         }
         let rest_best_bid = best_bid(&rest_bids);
         let rest_best_ask = best_ask(&rest_asks);
@@ -457,7 +504,7 @@ where
         let timestamp_delta_ms = view_timestamp_ms.abs_diff(rest_timestamp_ms);
         outcome.timestamp_delta_ms = Some(timestamp_delta_ms);
         if outcome.reason_codes.is_empty() {
-            return finish(outcome, Verdict::Exact, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::Exact, monotonic_start.elapsed());
         }
 
         let race_eligible = !identity_mismatch
@@ -465,7 +512,7 @@ where
             && timestamp_delta_ms <= self.race_tolerance_ms;
         if race_eligible {
             push_reason(&mut outcome.reason_codes, "within_race_tolerance");
-            return finish(
+            return completed!(
                 outcome,
                 Verdict::RaceInconclusive,
                 monotonic_start.elapsed(),
@@ -480,9 +527,9 @@ where
                 &mut outcome.reason_codes,
                 "view_lags_rest_between_race_and_freshness",
             );
-            return finish(outcome, Verdict::ViewStale, monotonic_start.elapsed());
+            return completed!(outcome, Verdict::ViewStale, monotonic_start.elapsed());
         }
-        finish(outcome, Verdict::Drift, monotonic_start.elapsed())
+        completed!(outcome, Verdict::Drift, monotonic_start.elapsed())
     }
 }
 
@@ -573,6 +620,20 @@ fn finish(
     };
     outcome.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     outcome
+}
+
+fn finish_inspection(
+    outcome: ValidationOutcome,
+    verdict: Verdict,
+    elapsed: Duration,
+    sources: &InspectionSources,
+) -> ValidationInspection {
+    ValidationInspection {
+        outcome: finish(outcome, verdict, elapsed),
+        view_top: sources.view_top.clone(),
+        view_snapshot: sources.view_snapshot.clone(),
+        rest_book: sources.rest_book.clone(),
+    }
 }
 
 fn update_hash_relations(hashes: &mut HashComparison) {

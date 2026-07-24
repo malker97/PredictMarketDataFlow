@@ -15,8 +15,8 @@ pub use clients::{
 pub use model::{
     BookDiff, HashComparison, LevelDifference, ReportKind, Severity, Side, SoakAssessment,
     SourceError, SourceKind, StateContinuity, StateTransition, SummaryReport, ValidationEvent,
-    ValidationOutcome, Verdict, VerdictCounts, ViewSnapshotDocument, ViewSyncState,
-    ViewTopDocument, VIEW_SCHEMA_VERSION,
+    ValidationInspection, ValidationOutcome, Verdict, VerdictCounts, ViewSnapshotDocument,
+    ViewSyncState, ViewTopDocument, VIEW_SCHEMA_VERSION,
 };
 pub use report::{HistoryTracker, JsonlWriteError, JsonlWriter};
 pub use validator::{

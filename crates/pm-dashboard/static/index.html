@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Polymarket Mirror Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark">PM</span><div><strong>Mirror Console</strong><small>orderbook truth inspection</small></div></div>
+    <div class="status-strip">
+      <span id="source" class="pill neutral">source —</span>
+      <span id="health-pill" class="pill neutral"><i></i> connecting</span>
+      <span id="clock" class="clock">—</span>
+    </div>
+  </header>
+  <main class="shell">
+    <aside class="rail">
+      <div class="rail-head">
+        <div><span class="eyebrow">LIVE CATALOG</span><strong id="market-count">0 markets</strong></div>
+        <button id="refresh" class="icon-button" aria-label="Refresh">↻</button>
+      </div>
+      <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search slug, question, asset…" autocomplete="off"></label>
+      <nav id="catalog" aria-label="Market catalog"></nav>
+      <div id="catalog-error" class="rail-error hidden"></div>
+    </aside>
+    <section class="workspace">
+      <div id="empty" class="empty-state">
+        <div class="radar"><i></i><i></i><i></i><b></b></div>
+        <span class="eyebrow">SELECT AN OUTCOME</span>
+        <h1>Inspect mirror against ground truth</h1>
+        <p>Choose any market outcome to compare the Redis materialized view with a fresh Polymarket CLOB REST book.</p>
+      </div>
+      <div id="inspection" class="hidden">
+        <div class="inspection-head">
+          <div class="title-block"><span id="event-slug" class="eyebrow"></span><h1 id="question"></h1><div id="asset-meta" class="asset-meta"></div></div>
+          <div id="verdict" class="verdict neutral"><small>VERDICT</small><strong>LOADING</strong></div>
+        </div>
+        <div id="reason-row" class="reason-row"></div>
+        <div class="metrics" id="metrics"></div>
+        <div class="book-toolbar">
+          <div><span class="eyebrow">ORDERBOOK DEPTH</span><strong>Mirror vs REST</strong></div>
+          <label class="toggle"><input id="full-depth" type="checkbox"><span></span> Full depth</label>
+        </div>
+        <div class="books">
+          <article class="book-card"><header><div><span class="source-dot mirror"></span><strong>Redis mirror</strong></div><small id="mirror-stamp">—</small></header><div id="mirror-book" class="book"></div></article>
+          <article class="book-card"><header><div><span class="source-dot rest"></span><strong>Polymarket REST</strong></div><small id="rest-stamp">—</small></header><div id="rest-book" class="book"></div></article>
+        </div>
+        <details class="diagnostics"><summary>Raw diagnostics</summary><pre id="raw"></pre></details>
+      </div>
+    </section>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

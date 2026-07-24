@@ -12,6 +12,9 @@ use pm_validator::{
     RedisViewReaderClient, ReportKind, SummaryReport, ValidatorConfig,
     DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
 };
+use redis::AsyncCommands;
+use serde::Deserialize;
+use tokio::time::timeout;
 use tokio::time::{interval, interval_at, Instant, MissedTickBehavior};
 
 const HELP: &str = "\
@@ -23,6 +26,7 @@ Usage:
 Options:
   --asset TOKEN                 Asset to validate; repeatable
   --assets A,B,C                Comma-separated assets
+  --catalog-source SOURCE       Load and refresh assets from pm:v2:catalog:SOURCE
   --redis-url URL               Default: redis://127.0.0.1/
   --clob-url URL                Default: https://clob.polymarket.com
   --output PATH                 Append-only JSONL path (default: pm-validator.jsonl)
@@ -38,7 +42,7 @@ Options:
   -h, --help                    Show this help
 
 Environment fallbacks:
-  PM_VALIDATOR_ASSETS, PM_VALIDATOR_REDIS_URL, PM_VALIDATOR_CLOB_URL,
+  PM_VALIDATOR_ASSETS, PM_VALIDATOR_CATALOG_SOURCE, PM_VALIDATOR_REDIS_URL, PM_VALIDATOR_CLOB_URL,
   PM_VALIDATOR_OUTPUT, PM_VALIDATOR_INTERVAL_MS, PM_VALIDATOR_SUMMARY_INTERVAL_MS,
   PM_VALIDATOR_EXCHANGE_FRESHNESS_MS, PM_VALIDATOR_PUBLICATION_FRESHNESS_MS,
   PM_VALIDATOR_FRESHNESS_MS (deprecated compatibility fallback),
@@ -49,6 +53,7 @@ Environment fallbacks:
 #[derive(Debug)]
 struct Cli {
     assets: Vec<String>,
+    catalog_source: Option<String>,
     redis_url: String,
     clob_url: String,
     output: PathBuf,
@@ -68,6 +73,104 @@ enum CliCommand {
     Help,
 }
 
+#[derive(Deserialize)]
+struct CatalogDocument {
+    schema_version: u8,
+    source: String,
+    published_at_ms: u64,
+    markets: Vec<CatalogMarket>,
+}
+
+#[derive(Deserialize)]
+struct CatalogMarket {
+    outcomes: [CatalogOutcome; 2],
+}
+
+#[derive(Deserialize)]
+struct CatalogOutcome {
+    asset_id: String,
+}
+
+struct CatalogAssetReader {
+    source: String,
+    connection: redis::aio::MultiplexedConnection,
+    operation_timeout: Duration,
+    publication_freshness_ms: u64,
+}
+
+impl CatalogAssetReader {
+    async fn connect(
+        redis_url: &str,
+        source: &str,
+        operation_timeout: Duration,
+        publication_freshness: Duration,
+    ) -> Result<Self, Box<dyn Error>> {
+        let client = redis::Client::open(redis_url)?;
+        let connection = timeout(operation_timeout, client.get_multiplexed_async_connection())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "catalog Redis connect timed out")
+            })??;
+        Ok(Self {
+            source: source.to_owned(),
+            connection,
+            operation_timeout,
+            publication_freshness_ms: u64::try_from(publication_freshness.as_millis())
+                .unwrap_or(u64::MAX),
+        })
+    }
+
+    async fn read_assets(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
+        let key = format!("pm:v2:catalog:{}", self.source);
+        let json = timeout(
+            self.operation_timeout,
+            self.connection.get::<_, Option<String>>(&key),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "catalog Redis GET timed out"))??
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{key} is absent")))?;
+        decode_catalog_assets(
+            &self.source,
+            self.publication_freshness_ms,
+            unix_timestamp_ms(),
+            &json,
+        )
+    }
+}
+
+fn decode_catalog_assets(
+    source: &str,
+    publication_freshness_ms: u64,
+    checked_at_ms: u64,
+    json: &str,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let catalog: CatalogDocument = serde_json::from_str(json)?;
+    if catalog.schema_version != 1 || catalog.source != source {
+        return Err(format!(
+            "catalog identity mismatch: schema={} source={}",
+            catalog.schema_version, catalog.source
+        )
+        .into());
+    }
+    let age = checked_at_ms.saturating_sub(catalog.published_at_ms);
+    if catalog.published_at_ms > checked_at_ms || age > publication_freshness_ms {
+        return Err(format!("catalog publication timestamp is unusable; age={age} ms").into());
+    }
+    let assets = catalog
+        .markets
+        .into_iter()
+        .flat_map(|market| market.outcomes.into_iter())
+        .map(|outcome| outcome.asset_id)
+        .filter(|asset| !asset.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if assets.is_empty() {
+        return Err("catalog contained no assets".into());
+    }
+    Ok(assets)
+}
+
 impl Cli {
     fn parse() -> Result<CliCommand, String> {
         Self::parse_from(env::args().skip(1), |name| env::var(name))
@@ -81,6 +184,8 @@ impl Cli {
         let mut assets = env_optional(&mut read_env, "PM_VALIDATOR_ASSETS")?
             .map(|value| split_assets(&value))
             .unwrap_or_default();
+        let mut catalog_source = env_optional(&mut read_env, "PM_VALIDATOR_CATALOG_SOURCE")?
+            .filter(|value| !value.trim().is_empty());
         let mut redis_url = env_optional(&mut read_env, "PM_VALIDATOR_REDIS_URL")?
             .unwrap_or_else(|| "redis://127.0.0.1/".to_owned());
         let mut clob_url = env_optional(&mut read_env, "PM_VALIDATOR_CLOB_URL")?
@@ -129,6 +234,9 @@ impl Cli {
                     for asset in split_assets(&value) {
                         add_asset(&mut assets, &asset)?;
                     }
+                }
+                "--catalog-source" => {
+                    catalog_source = Some(option_value(inline_value, &mut arguments, flag)?);
                 }
                 "--redis-url" => {
                     redis_url = option_value(inline_value, &mut arguments, flag)?;
@@ -186,8 +294,21 @@ impl Cli {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        if assets.is_empty() {
-            return Err("at least one --asset or PM_VALIDATOR_ASSETS value is required".to_owned());
+        if assets.is_empty() && catalog_source.is_none() {
+            return Err(
+                "at least one asset or a PM_VALIDATOR_CATALOG_SOURCE is required".to_owned(),
+            );
+        }
+        if !assets.is_empty() && catalog_source.is_some() {
+            return Err("static assets and catalog source are mutually exclusive".to_owned());
+        }
+        if catalog_source.as_ref().is_some_and(|source| {
+            source.is_empty()
+                || !source
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        }) {
+            return Err("catalog source contains invalid Redis key characters".to_owned());
         }
         if redis_url.trim().is_empty() {
             return Err("--redis-url must not be empty".to_owned());
@@ -215,6 +336,7 @@ impl Cli {
 
         Ok(CliCommand::Run(Box::new(Self {
             assets,
+            catalog_source,
             redis_url,
             clob_url,
             output,
@@ -243,7 +365,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let cli = match Cli::parse().map_err(invalid_input)? {
+    let mut cli = match Cli::parse().map_err(invalid_input)? {
         CliCommand::Run(cli) => cli,
         CliCommand::Help => {
             print!("{HELP}");
@@ -255,6 +377,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "pm-validator: --freshness-ms/PM_VALIDATOR_FRESHNESS_MS is deprecated; migrate to the exchange/publication-specific settings"
         );
     }
+    let mut catalog_reader = match cli.catalog_source.as_deref() {
+        Some(source) => {
+            let mut reader = CatalogAssetReader::connect(
+                &cli.redis_url,
+                source,
+                cli.redis_timeout,
+                cli.publication_freshness,
+            )
+            .await?;
+            cli.assets = reader.read_assets().await?;
+            Some(reader)
+        }
+        None => None,
+    };
     let redis = RedisViewReaderClient::new(&cli.redis_url, cli.redis_timeout)?;
     let rest = ClobBookReader::new(ClobBookReaderConfig {
         base_url: cli.clob_url,
@@ -294,6 +430,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 break;
             }
             _ = validation_tick.tick() => {
+                if let Some(reader) = catalog_reader.as_mut() {
+                    match reader.read_assets().await {
+                        Ok(assets) => cli.assets = assets,
+                        Err(error) => {
+                            eprintln!("pm-validator: catalog refresh failed; retaining last valid asset set: {error}");
+                        }
+                    }
+                }
                 rounds_completed = rounds_completed.saturating_add(1);
                 for asset_id in &cli.assets {
                     let outcome = validator.validate_asset(asset_id).await;
@@ -567,5 +711,40 @@ mod tests {
             let error = parse_cli(&["--asset", "asset-1", flag, "0"], &[]).unwrap_err();
             assert!(error.contains("must be greater than zero"), "{error}");
         }
+    }
+
+    #[test]
+    fn catalog_source_is_authoritative_and_static_assets_are_mutually_exclusive() {
+        let cli = parse_cli(&[], &[("PM_VALIDATOR_CATALOG_SOURCE", "crypto-hourly")]).unwrap();
+        assert!(cli.assets.is_empty());
+        assert_eq!(cli.catalog_source.as_deref(), Some("crypto-hourly"));
+
+        let error = parse_cli(
+            &["--asset", "asset-1"],
+            &[("PM_VALIDATOR_CATALOG_SOURCE", "crypto-hourly")],
+        )
+        .unwrap_err();
+        assert!(error.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn catalog_decode_is_sorted_deduplicated_and_fail_closed() {
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "source": "crypto-hourly",
+            "published_at_ms": 9_950,
+            "markets": [
+                {"outcomes": [{"asset_id": "2"}, {"asset_id": "1"}]},
+                {"outcomes": [{"asset_id": "3"}, {"asset_id": "2"}]}
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            decode_catalog_assets("crypto-hourly", 100, 10_000, &json).unwrap(),
+            vec!["1", "2", "3"]
+        );
+        assert!(decode_catalog_assets("daily-temperature", 100, 10_000, &json).is_err());
+        assert!(decode_catalog_assets("crypto-hourly", 49, 10_000, &json).is_err());
+        assert!(decode_catalog_assets("crypto-hourly", 100, 9_000, &json).is_err());
     }
 }

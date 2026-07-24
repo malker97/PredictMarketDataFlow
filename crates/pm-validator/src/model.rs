@@ -1,3 +1,4 @@
+use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,6 +155,15 @@ pub struct ValidationOutcome {
     pub hashes: HashComparison,
     pub diff: BookDiff,
     pub source_errors: Vec<SourceError>,
+}
+
+/// One validator result plus the exact successfully decoded source documents used for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ValidationInspection {
+    pub outcome: ValidationOutcome,
+    pub view_top: Option<ViewTopDocument>,
+    pub view_snapshot: Option<ViewSnapshotDocument>,
+    pub rest_book: Option<OrderBookResponse>,
 }
 
 /// How the current verdict relates to the preceding verdict for this asset.

@@ -1,0 +1,30 @@
+[Unit]
+Description=Polymarket mirror inspection dashboard
+Wants=network-online.target
+After=network-online.target redis-server.service pm-marketdata@crypto-hourly.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/pm-dashboard/dashboard.env
+ExecStart=/usr/local/bin/pm-dashboard
+
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pm-dashboard
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+# LAN exposure is an operator choice; installing the unit never enables it automatically.
+
