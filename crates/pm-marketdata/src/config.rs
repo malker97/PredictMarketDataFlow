@@ -14,13 +14,15 @@ use crate::gamma::{default_end_window, GammaClientConfig};
 use crate::metrics::{HealthPolicy, MetricsConfig, SloThresholds};
 use crate::observability::LogFormat;
 use crate::redis::RedisPublisherConfig;
-use crate::resync::{ClobRestClientConfig, RestRateLimit, ResyncWorkerConfig};
+use crate::resync::{
+    ClobRestClientConfig, RestRateLimit, ResyncWorkerConfig, MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR,
+};
 use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_BYTES};
 
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 48] = [
+const FIELD_ENV: [(&str, &str); 49] = [
     ("source", "PM_MD_SOURCE"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
     ("gamma_page_limit", "PM_MD_GAMMA_PAGE_LIMIT"),
@@ -60,6 +62,10 @@ const FIELD_ENV: [(&str, &str); 48] = [
         "PM_MD_RESYNC_INITIAL_BACKOFF_MS",
     ),
     ("resync_max_backoff_ms", "PM_MD_RESYNC_MAX_BACKOFF_MS"),
+    (
+        "resync_snapshot_rollback_retry_floor_ms",
+        "PM_MD_RESYNC_SNAPSHOT_ROLLBACK_RETRY_FLOOR_MS",
+    ),
     ("resync_rate_requests", "PM_MD_RESYNC_RATE_REQUESTS"),
     ("resync_rate_period_ms", "PM_MD_RESYNC_RATE_PERIOD_MS"),
     ("redis_channel_capacity", "PM_MD_REDIS_CHANNEL_CAPACITY"),
@@ -170,6 +176,8 @@ pub struct DaemonConfig {
     pub resync_initial_backoff: Duration,
     /// REST retry delay cap.
     pub resync_max_backoff: Duration,
+    /// Minimum retry delay after REST returns a snapshot older than the WebSocket watermark.
+    pub resync_snapshot_rollback_retry_floor: Duration,
     /// Evenly paced REST requests per configured period.
     pub resync_rate_requests: u32,
     /// REST pacing period.
@@ -251,6 +259,7 @@ impl Default for DaemonConfig {
             resync_max_attempts: resync.max_attempts,
             resync_initial_backoff: resync.initial_backoff,
             resync_max_backoff: resync.max_backoff,
+            resync_snapshot_rollback_retry_floor: resync.snapshot_rollback_retry_floor,
             resync_rate_requests: resync.rate_limit.requests,
             resync_rate_period: resync.rate_limit.period,
             redis_channel_capacity: redis.channel_capacity,
@@ -375,6 +384,7 @@ impl DaemonConfig {
             max_attempts: self.resync_max_attempts,
             initial_backoff: self.resync_initial_backoff,
             max_backoff: self.resync_max_backoff,
+            snapshot_rollback_retry_floor: self.resync_snapshot_rollback_retry_floor,
             rate_limit: RestRateLimit {
                 requests: self.resync_rate_requests,
                 period: self.resync_rate_period,
@@ -484,6 +494,10 @@ impl DaemonConfig {
         insert!(
             "resync_max_backoff_ms",
             duration_ms(self.resync_max_backoff)
+        );
+        insert!(
+            "resync_snapshot_rollback_retry_floor_ms",
+            duration_ms(self.resync_snapshot_rollback_retry_floor)
         );
         insert!("resync_rate_requests", self.resync_rate_requests);
         insert!(
@@ -600,6 +614,9 @@ impl DaemonConfig {
             "resync_max_backoff_ms" => {
                 self.resync_max_backoff = parse_millis(field, value)?;
             }
+            "resync_snapshot_rollback_retry_floor_ms" => {
+                self.resync_snapshot_rollback_retry_floor = parse_millis(field, value)?;
+            }
             "resync_rate_requests" => {
                 self.resync_rate_requests = parse_number(field, value)?;
             }
@@ -707,6 +724,11 @@ impl DaemonConfig {
             self.resync_initial_backoff,
             self.resync_max_backoff,
         )?;
+        if self.resync_snapshot_rollback_retry_floor < MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR {
+            return Err(DaemonConfigError::new(
+                "resync snapshot rollback retry floor must be at least 500ms",
+            ));
+        }
         require_nonzero("resync_rate_requests", u64::from(self.resync_rate_requests))?;
         require_duration("resync_rate_period_ms", self.resync_rate_period)?;
         if self.resync_rate_period / self.resync_rate_requests == Duration::ZERO {
@@ -1109,6 +1131,24 @@ mod tests {
         assert!(error
             .to_string()
             .contains("ws backoff maximum must be at least"));
+    }
+
+    #[test]
+    fn snapshot_rollback_retry_floor_is_configurable_and_bounded() {
+        let config =
+            DaemonConfig::from_layers(Some("resync_snapshot_rollback_retry_floor_ms = 750"), &[])
+                .expect("valid rollback retry floor");
+        assert_eq!(
+            config.resync_worker_config().snapshot_rollback_retry_floor,
+            Duration::from_millis(750)
+        );
+
+        let error =
+            DaemonConfig::from_layers(Some("resync_snapshot_rollback_retry_floor_ms = 499"), &[])
+                .expect_err("rollback retry floor below 500ms must fail");
+        assert!(error
+            .to_string()
+            .contains("snapshot rollback retry floor must be at least 500ms"));
     }
 
     #[test]

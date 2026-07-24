@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
-use pm_orderbook::{ApplyOutcome, DirtyReason, SyncState, SyncStateKind};
+use pm_orderbook::{ApplyOutcome, ApplyRejection, DirtyReason, SyncState, SyncStateKind};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
@@ -21,6 +21,10 @@ use crate::ws::{NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet};
 
 /// Public CLOB API origin used by [`ClobRestClient`] by default.
 pub const DEFAULT_CLOB_REST_BASE_URL: &str = "https://clob.polymarket.com";
+
+const EXHAUSTION_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
+const EXHAUSTION_MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
+pub(crate) const MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR: Duration = Duration::from_millis(500);
 
 /// A decoded `GET /book` response plus its original JSON value for lossless recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,6 +180,8 @@ pub struct ResyncWorkerConfig {
     pub initial_backoff: Duration,
     /// Upper bound for exponential retry delay.
     pub max_backoff: Duration,
+    /// Minimum retry delay after a snapshot older than the local WebSocket watermark.
+    pub snapshot_rollback_retry_floor: Duration,
     /// Global paced request-start budget.
     pub rate_limit: RestRateLimit,
 }
@@ -187,6 +193,7 @@ impl Default for ResyncWorkerConfig {
             max_attempts: 3,
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(2),
+            snapshot_rollback_retry_floor: MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR,
             rate_limit: RestRateLimit::default(),
         }
     }
@@ -207,6 +214,9 @@ pub enum ResyncConfigError {
     /// The configured cap is below the first delay.
     #[error("resync max_backoff must be at least initial_backoff")]
     BackoffCapTooSmall,
+    /// A shorter floor would preserve the observed REST/WS race.
+    #[error("resync snapshot_rollback_retry_floor must be at least 500ms")]
+    SnapshotRollbackRetryFloorTooSmall,
     /// The rate limit cannot admit any requests.
     #[error("resync rate-limit requests and period must be greater than zero")]
     InvalidRateLimit,
@@ -229,6 +239,9 @@ impl ResyncWorkerConfig {
         if self.max_backoff < self.initial_backoff {
             return Err(ResyncConfigError::BackoffCapTooSmall);
         }
+        if self.snapshot_rollback_retry_floor < MIN_SNAPSHOT_ROLLBACK_RETRY_FLOOR {
+            return Err(ResyncConfigError::SnapshotRollbackRetryFloorTooSmall);
+        }
         if self.rate_limit.requests == 0 || self.rate_limit.period.is_zero() {
             return Err(ResyncConfigError::InvalidRateLimit);
         }
@@ -240,7 +253,7 @@ impl ResyncWorkerConfig {
     }
 }
 
-/// Terminal result for one deduplicated asset request.
+/// Result for one bounded resync round or a terminal obsolete request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResyncAssetOutcome {
     /// A T1.3 hash check returned the book to `Synced`.
@@ -265,7 +278,7 @@ pub enum ResyncAssetOutcome {
         /// Asset whose queued market no longer matched.
         asset_id: String,
     },
-    /// Bounded attempts ended without a verified snapshot.
+    /// One bounded attempt round ended without a verified snapshot and may be requeued.
     Exhausted {
         /// Asset left non-Synced.
         asset_id: String,
@@ -295,6 +308,8 @@ pub struct ResyncRunReport {
     pub requests_received: u64,
     /// Same-asset items coalesced while an item was queued or active.
     pub requests_deduplicated: u64,
+    /// Exhausted bounded rounds placed back into the delayed queue.
+    pub resync_requeued_after_exhaustion: u64,
     /// Actual REST calls, including retries.
     pub rest_attempts: u64,
     /// REST transport, status, or decode failures.
@@ -314,6 +329,18 @@ struct AssetRunResult {
     rest_failures: u64,
     verification_failures: u64,
     recording_failures: u64,
+}
+
+#[derive(Debug)]
+struct PendingRequest {
+    request: ResyncRequest,
+    exhausted_rounds: u32,
+}
+
+#[derive(Debug)]
+struct CompletedRound {
+    pending: PendingRequest,
+    result: AssetRunResult,
 }
 
 impl ResyncRunReport {
@@ -436,26 +463,35 @@ where
         C: 'static,
         R: 'static,
     {
-        type Job = Pin<Box<dyn Future<Output = AssetRunResult> + Send>>;
+        type Job = Pin<Box<dyn Future<Output = CompletedRound> + Send>>;
+        type DelayedRequeue = Pin<Box<dyn Future<Output = PendingRequest> + Send>>;
 
         let mut report = ResyncRunReport::default();
         let mut channel_open = true;
-        let mut pending = VecDeque::new();
+        let mut pending = VecDeque::<PendingRequest>::new();
         let mut tracked_assets = BTreeSet::new();
         let mut jobs = FuturesUnordered::<Job>::new();
+        let mut delayed_requeues = FuturesUnordered::<DelayedRequeue>::new();
 
         loop {
             while jobs.len() < self.context.config.max_concurrency {
-                let Some(request) = pending.pop_front() else {
+                let Some(pending_request) = pending.pop_front() else {
                     break;
                 };
                 let context = self.context.clone();
-                jobs.push(Box::pin(
-                    async move { context.process_request(request).await },
-                ));
+                jobs.push(Box::pin(async move {
+                    let result = context
+                        .process_request(pending_request.request.clone())
+                        .await;
+                    CompletedRound {
+                        pending: pending_request,
+                        result,
+                    }
+                }));
             }
 
-            if !channel_open && pending.is_empty() && jobs.is_empty() {
+            if !channel_open && pending.is_empty() && jobs.is_empty() && delayed_requeues.is_empty()
+            {
                 break;
             }
 
@@ -469,7 +505,10 @@ where
                                 .metrics
                                 .increment(Counter::ResyncRequestsReceived);
                             if tracked_assets.insert(request.asset_id.clone()) {
-                                pending.push_back(request);
+                                pending.push_back(PendingRequest {
+                                    request,
+                                    exhausted_rounds: 0,
+                                });
                             } else {
                                 report.requests_deduplicated =
                                     report.requests_deduplicated.saturating_add(1);
@@ -478,13 +517,63 @@ where
                                     .increment(Counter::ResyncRequestsDeduplicated);
                             }
                         }
-                        None => channel_open = false,
+                        None => {
+                            channel_open = false;
+                            delayed_requeues = FuturesUnordered::new();
+                        }
                     }
                 }
-                Some(result) = jobs.next(), if !jobs.is_empty() => {
-                    tracked_assets.remove(result.outcome.asset_id());
+                Some(pending_request) = delayed_requeues.next(),
+                    if !delayed_requeues.is_empty() =>
+                {
+                    pending.push_back(pending_request);
+                }
+                Some(completed) = jobs.next(), if !jobs.is_empty() => {
+                    let CompletedRound {
+                        mut pending,
+                        result,
+                    } = completed;
+                    let asset_id = result.outcome.asset_id().to_owned();
+                    let exhausted_error = match &result.outcome {
+                        ResyncAssetOutcome::Exhausted { last_error, .. } => {
+                            Some(last_error.clone())
+                        }
+                        ResyncAssetOutcome::Synced { .. }
+                        | ResyncAssetOutcome::AlreadySynced { .. }
+                        | ResyncAssetOutcome::MissingAsset { .. }
+                        | ResyncAssetOutcome::StaleRequest { .. } => None,
+                    };
                     self.context.metrics.record_resync_outcome(&result.outcome);
                     report.record(result);
+
+                    if let Some(last_error) = exhausted_error {
+                        if channel_open {
+                            pending.exhausted_rounds =
+                                pending.exhausted_rounds.saturating_add(1);
+                            let retry_after =
+                                exhaustion_retry_delay(pending.exhausted_rounds);
+                            report.resync_requeued_after_exhaustion = report
+                                .resync_requeued_after_exhaustion
+                                .saturating_add(1);
+                            self.context
+                                .metrics
+                                .increment(Counter::ResyncRequeuedAfterExhaustion);
+                            self.context.log_exhaustion_requeue(
+                                &pending.request,
+                                pending.exhausted_rounds,
+                                retry_after,
+                                &last_error,
+                            );
+                            delayed_requeues.push(Box::pin(async move {
+                                sleep(retry_after).await;
+                                pending
+                            }));
+                        } else {
+                            tracked_assets.remove(&asset_id);
+                        }
+                    } else {
+                        tracked_assets.remove(&asset_id);
+                    }
                 }
             }
         }
@@ -546,9 +635,10 @@ where
                     self.metrics.increment(Counter::ResyncRestFailures);
                     last_error = error.to_string();
                     self.ensure_dirty(&request);
-                    self.log_retry(&request, attempt, &last_error);
-                    if attempt < self.config.max_attempts {
-                        sleep(self.retry_delay(attempt)).await;
+                    let retry_after = self.retry_after(attempt, false);
+                    self.log_retry(&request, attempt, retry_after, &last_error);
+                    if let Some(retry_after) = retry_after {
+                        sleep(retry_after).await;
                     }
                     continue;
                 }
@@ -581,9 +671,10 @@ where
                     request.asset_id, request.market, snapshot.asset_id, snapshot.market
                 );
                 self.ensure_dirty(&request);
-                self.log_retry(&request, attempt, &last_error);
-                if attempt < self.config.max_attempts {
-                    sleep(self.retry_delay(attempt)).await;
+                let retry_after = self.retry_after(attempt, false);
+                self.log_retry(&request, attempt, retry_after, &last_error);
+                if let Some(retry_after) = retry_after {
+                    sleep(retry_after).await;
                 }
                 continue;
             }
@@ -608,29 +699,33 @@ where
                     };
                     return result;
                 }
-                CompleteAttempt::Failed(error) => {
+                CompleteAttempt::Failed {
+                    error,
+                    snapshot_rollback,
+                } => {
                     result.verification_failures = result.verification_failures.saturating_add(1);
                     self.metrics.increment(Counter::ResyncVerificationFailures);
                     last_error = error;
                     self.ensure_dirty(&request);
-                    self.log_retry(&request, attempt, &last_error);
-                    if attempt < self.config.max_attempts {
-                        sleep(self.retry_delay(attempt)).await;
+                    let retry_after = self.retry_after(attempt, snapshot_rollback);
+                    self.log_retry(&request, attempt, retry_after, &last_error);
+                    if let Some(retry_after) = retry_after {
+                        sleep(retry_after).await;
                     }
                 }
             }
         }
 
         self.ensure_dirty(&request);
-        tracing::error!(
+        tracing::warn!(
             component = "resync",
             source = "clob_rest",
-            event_type = "resync_exhausted",
+            event_type = "resync_round_exhausted",
             asset_id = %request.asset_id,
             market = %request.market,
             attempts = self.config.max_attempts,
             error = %last_error,
-            "REST book resync exhausted; book remains dirty"
+            "REST book resync round exhausted; book remains dirty"
         );
         result.outcome = ResyncAssetOutcome::Exhausted {
             asset_id: request.asset_id,
@@ -697,13 +792,28 @@ where
             {
                 CompleteAttempt::Synced
             }
-            Ok(outcome) => CompleteAttempt::Failed(format!(
-                "T1.3 complete_resync did not verify snapshot: outcome={outcome:?}, state={:?}",
-                book.sync_state()
-            )),
+            Ok(outcome) => {
+                let error = format!(
+                    "T1.3 complete_resync did not verify snapshot: outcome={outcome:?}, state={:?}",
+                    book.sync_state()
+                );
+                let snapshot_rollback = matches!(
+                    outcome,
+                    ApplyOutcome::Rejected {
+                        reason: ApplyRejection::SnapshotRollback
+                    }
+                );
+                CompleteAttempt::Failed {
+                    error,
+                    snapshot_rollback,
+                }
+            }
             Err(error) => {
                 book.mark_dirty(DirtyReason::ExternalMark);
-                CompleteAttempt::Failed(format!("complete_resync transition failed: {error}"))
+                CompleteAttempt::Failed {
+                    error: format!("complete_resync transition failed: {error}"),
+                    snapshot_rollback: false,
+                }
             }
         };
         self.metrics
@@ -730,21 +840,31 @@ where
     }
 
     fn retry_delay(&self, failed_attempt: u32) -> Duration {
-        let shift = failed_attempt.saturating_sub(1).min(31);
-        let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
-        self.config
-            .initial_backoff
-            .checked_mul(multiplier)
-            .unwrap_or(self.config.max_backoff)
-            .min(self.config.max_backoff)
+        capped_exponential_delay(
+            self.config.initial_backoff,
+            self.config.max_backoff,
+            failed_attempt,
+        )
     }
 
-    fn log_retry(&self, request: &ResyncRequest, attempt: u32, error: &str) {
-        let retry_after = if attempt < self.config.max_attempts {
-            self.retry_delay(attempt)
-        } else {
-            Duration::default()
-        };
+    fn retry_after(&self, failed_attempt: u32, snapshot_rollback: bool) -> Option<Duration> {
+        (failed_attempt < self.config.max_attempts).then(|| {
+            let retry_after = self.retry_delay(failed_attempt);
+            if snapshot_rollback {
+                retry_after.max(self.config.snapshot_rollback_retry_floor)
+            } else {
+                retry_after
+            }
+        })
+    }
+
+    fn log_retry(
+        &self,
+        request: &ResyncRequest,
+        attempt: u32,
+        retry_after: Option<Duration>,
+        error: &str,
+    ) {
         tracing::warn!(
             component = "resync",
             source = "clob_rest",
@@ -753,9 +873,30 @@ where
             market = %request.market,
             attempt,
             max_attempts = self.config.max_attempts,
-            retry_after_ms = retry_after.as_millis(),
+            retry_after_ms = retry_after.unwrap_or_default().as_millis(),
             error,
             "REST book resync attempt failed"
+        );
+    }
+
+    fn log_exhaustion_requeue(
+        &self,
+        request: &ResyncRequest,
+        exhausted_rounds: u32,
+        retry_after: Duration,
+        error: &str,
+    ) {
+        tracing::warn!(
+            component = "resync",
+            source = "clob_rest",
+            event_type = "resync_requeued_after_exhaustion",
+            asset_id = %request.asset_id,
+            market = %request.market,
+            exhausted_rounds,
+            attempts_per_round = self.config.max_attempts,
+            retry_after_ms = retry_after.as_millis(),
+            error,
+            "exhausted REST book resync round requeued with long backoff"
         );
     }
 
@@ -779,7 +920,27 @@ enum CompleteAttempt {
     Synced,
     MissingAsset,
     StaleRequest,
-    Failed(String),
+    Failed {
+        error: String,
+        snapshot_rollback: bool,
+    },
+}
+
+fn exhaustion_retry_delay(exhausted_rounds: u32) -> Duration {
+    capped_exponential_delay(
+        EXHAUSTION_INITIAL_BACKOFF,
+        EXHAUSTION_MAX_BACKOFF,
+        exhausted_rounds,
+    )
+}
+
+fn capped_exponential_delay(initial: Duration, maximum: Duration, failure_number: u32) -> Duration {
+    let shift = failure_number.saturating_sub(1).min(31);
+    let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+    initial
+        .checked_mul(multiplier)
+        .unwrap_or(maximum)
+        .min(maximum)
 }
 
 fn receive_timestamp_us() -> u64 {
@@ -789,4 +950,21 @@ fn receive_timestamp_us() -> u64 {
         .as_micros()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_round_backoff_starts_at_five_seconds_and_caps_at_five_minutes() {
+        assert_eq!(exhaustion_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(exhaustion_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(exhaustion_retry_delay(6), Duration::from_secs(160));
+        assert_eq!(exhaustion_retry_delay(7), Duration::from_secs(5 * 60));
+        assert_eq!(
+            exhaustion_retry_delay(u32::MAX),
+            Duration::from_secs(5 * 60)
+        );
+    }
 }

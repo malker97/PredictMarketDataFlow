@@ -169,6 +169,7 @@ pub(crate) enum Counter {
     ResyncRestFailures,
     ResyncVerificationFailures,
     ResyncRecordingFailures,
+    ResyncRequeuedAfterExhaustion,
     ResyncOutcomeSynced,
     ResyncOutcomeAlreadySynced,
     ResyncOutcomeMissingAsset,
@@ -369,6 +370,8 @@ impl MetricsRegistry {
                 rest_failures: counters.load(Counter::ResyncRestFailures),
                 verification_failures: counters.load(Counter::ResyncVerificationFailures),
                 recording_failures: counters.load(Counter::ResyncRecordingFailures),
+                resync_requeued_after_exhaustion: counters
+                    .load(Counter::ResyncRequeuedAfterExhaustion),
                 outcome_synced: counters.load(Counter::ResyncOutcomeSynced),
                 outcome_already_synced: counters.load(Counter::ResyncOutcomeAlreadySynced),
                 outcome_missing_asset: counters.load(Counter::ResyncOutcomeMissingAsset),
@@ -574,6 +577,8 @@ pub struct ResyncMetrics {
     pub verification_failures: u64,
     /// REST recording-hook failures.
     pub recording_failures: u64,
+    /// Exhausted bounded rounds placed back into the delayed queue.
+    pub resync_requeued_after_exhaustion: u64,
     /// Successfully synchronized terminal outcomes.
     pub outcome_synced: u64,
     /// Obsolete requests for already-synced assets.

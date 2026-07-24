@@ -10,10 +10,11 @@ use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
-    AsyncJsonlRecorder, BackoffPolicy, BookSet, DiscoveredMarket, EventDisposition, MarketSource,
-    MarketWsProtocol, RecordingHook, RecordingHookError, RestBookClient, RestBookPayload,
+    AsyncJsonlRecorder, BackoffPolicy, BookSet, ConnectionBackoff, DiscoveredMarket,
+    DiscoveryHealth, EventDisposition, HealthPolicy, MarketSource, MarketWsProtocol,
+    MetricsRegistry, RecordingHook, RecordingHookError, RestBookClient, RestBookPayload,
     RestClientError, RestRateLimit, ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker,
-    ResyncWorkerConfig, SharedBookSet,
+    ResyncWorkerConfig, RuntimeHealthSnapshot, SharedBookSet,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
@@ -104,6 +105,7 @@ fn worker_config(max_concurrency: usize, max_attempts: u32) -> ResyncWorkerConfi
         max_attempts,
         initial_backoff: Duration::from_millis(10),
         max_backoff: Duration::from_millis(80),
+        snapshot_rollback_retry_floor: Duration::from_millis(500),
         rate_limit: RestRateLimit {
             requests: 1_000,
             period: Duration::from_secs(1),
@@ -152,6 +154,15 @@ impl MockRestClient {
             .lock()
             .expect("mock calls lock must not be poisoned")
             .len()
+    }
+
+    fn push_response(&self, asset_id: &str, response: MockResponse) {
+        self.responses
+            .lock()
+            .expect("mock responses lock must not be poisoned")
+            .entry(asset_id.to_owned())
+            .or_default()
+            .push_back(response);
     }
 }
 
@@ -354,6 +365,130 @@ async fn hash_failure_retries_and_never_fakes_a_clean_transition() {
             ..
         }
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_stale_snapshot_requeues_then_recovers_when_rest_catches_up() {
+    let (books, mappings) = shared_books(1);
+    {
+        let mut books_guard = books.write();
+        for (asset_id, market) in &mappings {
+            let book = books_guard
+                .get_mut(asset_id)
+                .expect("book must remain mapped");
+            book.begin_resync("")
+                .expect("dirty test book must begin initial resync");
+            assert!(matches!(
+                book.complete_resync(&signed_snapshot(market, asset_id, "100", "0.4")),
+                Ok(ApplyOutcome::Applied { verified: true, .. })
+            ));
+        }
+        books_guard
+            .get_mut(&mappings[0].0)
+            .expect("target book must remain mapped")
+            .mark_dirty(DirtyReason::ExternalMark);
+    }
+
+    let (asset_id, market) = &mappings[0];
+    let stale = RestBookPayload::from_snapshot(signed_snapshot(market, asset_id, "99", "0.3"));
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([stale.clone(), stale.clone(), stale]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let metrics = MetricsRegistry::default();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 3),
+    )
+    .expect("worker config must be valid")
+    .with_metrics(metrics.handle());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while observer.call_count() < 1 {
+        tokio::task::yield_now().await;
+    }
+    for expected_calls in 2..=3 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        while observer.call_count() < expected_calls {
+            tokio::task::yield_now().await;
+        }
+    }
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(observer.call_count(), 3);
+    assert!(observer
+        .call_times()
+        .windows(2)
+        .all(|pair| pair[1].duration_since(pair[0]) >= Duration::from_millis(500)));
+    assert!(!run.is_finished());
+    assert!(matches!(
+        books
+            .read()
+            .get(asset_id)
+            .expect("book must remain mapped")
+            .sync_state(),
+        SyncState::Dirty {
+            reason: DirtyReason::SnapshotRollback { .. },
+            ..
+        }
+    ));
+
+    std::thread::sleep(Duration::from_millis(5));
+    let discovery = DiscoveryHealth::default();
+    let ws = ConnectionBackoff::new(BackoffPolicy::default(), Duration::from_secs(30));
+    let health = {
+        let books_guard = books.read();
+        RuntimeHealthSnapshot::evaluate(
+            &discovery,
+            ws.health(),
+            &books_guard,
+            HealthPolicy::default(),
+        )
+    };
+    assert_eq!(health.orderbook_validation.synced, 1);
+    assert_eq!(health.orderbook_validation.dirty, 1);
+    assert!(health.orderbook_validation.longest_dirty_ms >= 1);
+
+    observer.push_response(
+        asset_id,
+        RestBookPayload::from_snapshot(signed_snapshot(market, asset_id, "101", "0.5")),
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    while books
+        .read()
+        .get(asset_id)
+        .expect("book must remain mapped")
+        .sync_state()
+        .kind()
+        != SyncStateKind::Synced
+    {
+        tokio::task::yield_now().await;
+    }
+    drop(sender);
+    let report = run.await.expect("worker task must not panic");
+
+    assert_eq!(observer.call_count(), 4);
+    assert_eq!(report.resync_requeued_after_exhaustion, 1);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [
+            ResyncAssetOutcome::Exhausted { attempts: 3, .. },
+            ResyncAssetOutcome::Synced { attempts: 1, .. }
+        ]
+    ));
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.resync.resync_requeued_after_exhaustion, 1);
+    assert_eq!(snapshot.resync.outcome_exhausted, 1);
+    assert_eq!(snapshot.resync.outcome_synced, 1);
 }
 
 #[tokio::test]
