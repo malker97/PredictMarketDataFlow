@@ -185,8 +185,14 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
         serde_json::to_string_pretty(&config.redacted_json())?
     );
     println!("source slug rules ({}):", config.source.as_str());
-    for prefix in config.source.slug_prefixes() {
-        println!("  - {prefix}*");
+    if config.source == MarketSource::CryptoHourly {
+        for symbol in &config.crypto_symbols {
+            println!("  - {}*", symbol.slug_prefix());
+        }
+    } else {
+        for prefix in config.source.slug_prefixes() {
+            println!("  - {prefix}*");
+        }
     }
 
     if offline {
@@ -319,6 +325,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     );
     let mut discovery_runner =
         DiscoveryRunner::new(gamma, config.discovery_interval, discovery_backoff)
+            .with_crypto_symbols(config.crypto_symbols.clone())
             .with_metrics(metrics);
 
     let (metrics_shutdown_sender, metrics_shutdown_receiver) = watch::channel(false);

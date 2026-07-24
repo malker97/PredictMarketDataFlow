@@ -6,7 +6,9 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
-use crate::discovery::{BackoffPolicy, DiscoveryHealth, SubscriptionDiff, SubscriptionSet};
+use crate::discovery::{
+    BackoffPolicy, CryptoSymbol, DiscoveryHealth, MarketSource, SubscriptionDiff, SubscriptionSet,
+};
 use crate::gamma::{GammaClient, GammaError};
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 
@@ -44,6 +46,7 @@ pub struct DiscoveryRunner {
     refresh_interval: Duration,
     backoff: BackoffPolicy,
     metrics: MetricsHandle,
+    crypto_symbols: Vec<CryptoSymbol>,
 }
 
 impl DiscoveryRunner {
@@ -58,6 +61,7 @@ impl DiscoveryRunner {
             refresh_interval,
             backoff,
             metrics: MetricsRegistry::default().handle(),
+            crypto_symbols: CryptoSymbol::ALL.to_vec(),
         }
     }
 
@@ -65,6 +69,13 @@ impl DiscoveryRunner {
     #[must_use]
     pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Restricts crypto-hourly results to the configured symbol families.
+    #[must_use]
+    pub fn with_crypto_symbols(mut self, crypto_symbols: Vec<CryptoSymbol>) -> Self {
+        self.crypto_symbols = crypto_symbols;
         self
     }
 
@@ -86,7 +97,13 @@ impl DiscoveryRunner {
     pub async fn refresh_once(&mut self) -> Result<SubscriptionDiff, GammaError> {
         self.metrics.increment(Counter::DiscoveryRefreshAttempts);
         match self.client.discover_all().await {
-            Ok(markets) => {
+            Ok(mut markets) => {
+                markets.retain(|market| {
+                    market.source != MarketSource::CryptoHourly
+                        || market
+                            .crypto_symbol()
+                            .is_some_and(|symbol| self.crypto_symbols.contains(&symbol))
+                });
                 let diff = self.subscriptions.replace(markets);
                 self.health.record_success(SystemTime::now());
                 self.metrics.increment(Counter::DiscoveryRefreshSucceeded);

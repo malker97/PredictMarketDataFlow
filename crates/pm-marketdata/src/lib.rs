@@ -15,8 +15,8 @@ pub mod ws;
 pub use config::{DaemonConfig, DaemonConfigError, CONFIG_PATH_ENV};
 pub use discovery::{
     classify_slug, diff_subscriptions, discover_markets, parse_gamma_page, BackoffPolicy,
-    ChangedMarket, DiscoveredMarket, DiscoveryHealth, GammaEvent, GammaPage, MarketSource,
-    SubscriptionDiff, SubscriptionSet,
+    ChangedMarket, CryptoSymbol, DiscoveredMarket, DiscoveryHealth, GammaEvent, GammaPage,
+    MarketSource, SubscriptionDiff, SubscriptionSet,
 };
 pub use gamma::{GammaClient, GammaClientConfig, GammaError};
 pub use metrics::{

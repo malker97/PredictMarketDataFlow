@@ -15,6 +15,67 @@ const CRYPTO_HOURLY_PREFIXES: [&str; 4] = [
 ];
 const DAILY_TEMPERATURE_PREFIXES: [&str; 2] = ["highest-temperature-", "lowest-temperature-"];
 
+/// Supported crypto families within the `crypto-hourly` discovery source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CryptoSymbol {
+    /// Bitcoin hourly up-or-down markets.
+    Bitcoin,
+    /// Ethereum hourly up-or-down markets.
+    Ethereum,
+    /// Solana hourly up-or-down markets.
+    Solana,
+    /// XRP hourly up-or-down markets.
+    Xrp,
+}
+
+impl CryptoSymbol {
+    /// All supported symbols in stable operator-facing order.
+    pub const ALL: [Self; 4] = [Self::Bitcoin, Self::Ethereum, Self::Solana, Self::Xrp];
+
+    /// Configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bitcoin => "bitcoin",
+            Self::Ethereum => "ethereum",
+            Self::Solana => "solana",
+            Self::Xrp => "xrp",
+        }
+    }
+
+    /// Slug prefix selected by this symbol.
+    #[must_use]
+    pub const fn slug_prefix(self) -> &'static str {
+        match self {
+            Self::Bitcoin => "bitcoin-up-or-down-",
+            Self::Ethereum => "ethereum-up-or-down-",
+            Self::Solana => "solana-up-or-down-",
+            Self::Xrp => "xrp-up-or-down-",
+        }
+    }
+
+    /// Parses one normalized configuration token.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "bitcoin" | "btc" => Some(Self::Bitcoin),
+            "ethereum" | "eth" => Some(Self::Ethereum),
+            "solana" | "sol" => Some(Self::Solana),
+            "xrp" => Some(Self::Xrp),
+            _ => None,
+        }
+    }
+
+    /// Infers a symbol from an event or market slug.
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let slug = slug.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|symbol| slug.starts_with(symbol.slug_prefix()))
+    }
+}
+
 /// Signal line that caused a market to be selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MarketSource {
@@ -119,6 +180,12 @@ impl DiscoveredMarket {
     #[must_use]
     pub fn asset_ids(&self) -> [&str; 2] {
         [&self.yes_asset_id, &self.no_asset_id]
+    }
+
+    /// Crypto family inferred from the parent event or market slug.
+    #[must_use]
+    pub fn crypto_symbol(&self) -> Option<CryptoSymbol> {
+        CryptoSymbol::from_slug(&self.event_slug).or_else(|| CryptoSymbol::from_slug(&self.slug))
     }
 }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::discovery::{BackoffPolicy, MarketSource};
+use crate::discovery::{BackoffPolicy, CryptoSymbol, MarketSource};
 use crate::gamma::{default_end_window, GammaClientConfig};
 use crate::metrics::{HealthPolicy, MetricsConfig, SloThresholds};
 use crate::observability::LogFormat;
@@ -22,8 +22,9 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 52] = [
+const FIELD_ENV: [(&str, &str); 53] = [
     ("source", "PM_MD_SOURCE"),
+    ("crypto_symbols", "PM_MD_CRYPTO_SYMBOLS"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
     ("gamma_page_limit", "PM_MD_GAMMA_PAGE_LIMIT"),
     ("gamma_max_pages", "PM_MD_GAMMA_MAX_PAGES"),
@@ -127,6 +128,8 @@ impl DaemonConfigError {
 pub struct DaemonConfig {
     /// Exactly one discovery source handled by this process.
     pub source: MarketSource,
+    /// Crypto families retained when `source` is `crypto-hourly`.
+    pub crypto_symbols: Vec<CryptoSymbol>,
     /// Gamma API origin.
     pub gamma_endpoint: String,
     /// Gamma events requested per page.
@@ -242,6 +245,7 @@ impl Default for DaemonConfig {
         let health = HealthPolicy::default();
         Self {
             source: MarketSource::CryptoHourly,
+            crypto_symbols: CryptoSymbol::ALL.to_vec(),
             gamma_endpoint: gamma.base_url,
             gamma_page_limit: gamma.page_limit,
             gamma_max_pages: gamma.max_pages,
@@ -466,6 +470,13 @@ impl DaemonConfig {
             };
         }
         insert!("source", self.source.as_str());
+        insert!(
+            "crypto_symbols",
+            self.crypto_symbols
+                .iter()
+                .map(|symbol| symbol.as_str())
+                .collect::<Vec<_>>()
+        );
         insert!("gamma_endpoint", redact_endpoint(&self.gamma_endpoint));
         insert!("gamma_page_limit", self.gamma_page_limit);
         insert!("gamma_max_pages", self.gamma_max_pages);
@@ -583,6 +594,7 @@ impl DaemonConfig {
     fn apply(&mut self, field: &str, value: &str) -> Result<(), DaemonConfigError> {
         match field {
             "source" => self.source = parse_source(field, value)?,
+            "crypto_symbols" => self.crypto_symbols = parse_crypto_symbols(field, value)?,
             "gamma_endpoint" => self.gamma_endpoint = parse_string(field, value)?,
             "gamma_page_limit" => self.gamma_page_limit = parse_number(field, value)?,
             "gamma_max_pages" => self.gamma_max_pages = parse_number(field, value)?,
@@ -932,6 +944,31 @@ fn parse_source(field: &str, value: &str) -> Result<MarketSource, DaemonConfigEr
     }
 }
 
+fn parse_crypto_symbols(field: &str, value: &str) -> Result<Vec<CryptoSymbol>, DaemonConfigError> {
+    let value = parse_string(field, value)?;
+    let mut symbols = Vec::new();
+    for token in value.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let symbol = CryptoSymbol::parse(token).ok_or_else(|| {
+            DaemonConfigError::new(format!(
+                "invalid {field}: unknown symbol {token:?}; expected bitcoin, ethereum, solana, or xrp"
+            ))
+        })?;
+        if !symbols.contains(&symbol) {
+            symbols.push(symbol);
+        }
+    }
+    if symbols.is_empty() {
+        return Err(DaemonConfigError::new(format!(
+            "invalid {field}: at least one crypto symbol is required"
+        )));
+    }
+    Ok(symbols)
+}
+
 fn parse_log_format(field: &str, value: &str) -> Result<LogFormat, DaemonConfigError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "compact" => Ok(LogFormat::Compact),
@@ -1108,6 +1145,28 @@ mod tests {
         assert_eq!(config.discovery_interval, Duration::from_secs(15));
         assert_eq!(config.redis_url, None);
         assert_eq!(config.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn crypto_symbols_default_filter_and_reject_invalid_values() {
+        let defaults = DaemonConfig::from_layers(None, &[]).expect("valid defaults");
+        assert_eq!(defaults.crypto_symbols, CryptoSymbol::ALL);
+
+        let filtered = DaemonConfig::from_layers(
+            Some(r#"crypto_symbols = "bitcoin, ethereum""#),
+            &[("crypto_symbols", "btc,eth,btc")],
+        )
+        .expect("valid filtered symbols");
+        assert_eq!(
+            filtered.crypto_symbols,
+            vec![CryptoSymbol::Bitcoin, CryptoSymbol::Ethereum]
+        );
+
+        for invalid in ["", ",,", "bitcoin,dogecoin"] {
+            let error = DaemonConfig::from_layers(None, &[("crypto_symbols", invalid)])
+                .expect_err("invalid crypto symbol selection must fail");
+            assert!(error.to_string().contains("crypto_symbols"));
+        }
     }
 
     #[test]

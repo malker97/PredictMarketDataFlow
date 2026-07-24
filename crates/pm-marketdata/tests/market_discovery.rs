@@ -3,8 +3,20 @@ use std::time::{Duration, SystemTime};
 
 use pm_marketdata::{
     classify_slug, diff_subscriptions, discover_markets, parse_gamma_page, BackoffPolicy,
-    DiscoveredMarket, DiscoveryHealth, MarketSource, SubscriptionSet,
+    CryptoSymbol, DiscoveredMarket, DiscoveryHealth, MarketSource, SubscriptionSet,
 };
+
+#[test]
+fn crypto_symbol_parses_aliases_and_slug_prefixes() {
+    assert_eq!(CryptoSymbol::parse("BTC"), Some(CryptoSymbol::Bitcoin));
+    assert_eq!(CryptoSymbol::parse(" eth "), Some(CryptoSymbol::Ethereum));
+    assert_eq!(
+        CryptoSymbol::from_slug("solana-up-or-down-july-24-1pm-et"),
+        Some(CryptoSymbol::Solana)
+    );
+    assert_eq!(CryptoSymbol::parse("doge"), None);
+    assert_eq!(CryptoSymbol::from_slug("highest-temperature-in-nyc"), None);
+}
 
 const CRYPTO_HOURLY: &str = include_str!("fixtures/crypto-hourly.json");
 const DAILY_TEMPERATURE: &str = include_str!("fixtures/daily-temperature.json");
