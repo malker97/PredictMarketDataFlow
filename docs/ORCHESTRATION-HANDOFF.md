@@ -10,8 +10,8 @@
 2. 每个任务有一张卡 `docs/tasks/T<编号>-<slug>.md`，含目标/输入/交付/验收/约束。严格照卡做，不超范围。
 3. **验收铁律**（每个改代码的任务都要过，全绿才提交）：
    ```
-   cargo build --offline
-   cargo test --offline
+   cargo build --all-targets --offline
+   cargo test --all-targets --offline
    cargo clippy --all-targets --offline -- -D warnings   # 零警告
    cargo fmt --all -- --check
    ```
@@ -31,12 +31,14 @@
 **冒烟 → 发现真实协议问题 → 最小修复 → 回归**。本机对实盘跑几分钟 daemon（`PM_MD_SOURCE=crypto-hourly ./target/release/pm-marketdata`，SIGTERM 停），或用 `crates/pm-orderbook/examples/analyze_hash_failures.rs` 回放 `data/recordings/*.jsonl`，能抓到单测永远造不出的生产事实（分页超限、空 last_trade、batch hash 语义、墓碑键都是这么抓到的）。每次修复都用 analyze 工具做**前后数字对比**写进卡。
 
 ## 剩余任务队列（按序）
-1. **T1.1d**（进行中，bug #3）— 应用 last_trade_price。卡：`docs/tasks/T1.1d-last-trade-apply.md`。
-2. **T1.3c**（bug #2）— resync 期间 delta buffer + watermark。卡：`docs/tasks/T1.3c-resync-delta-buffer.md`。
-3. **校验器 [5s,8s] 分类夹缝**（小改，未建卡）— 见 PROJECT-STATUS §7.1。把 validator freshness 设 = race-window，或让 `[race,freshness]` 带的内容差异归 VIEW_STALE 而非 DRIFT。目标：干净 soak 的原始 DRIFT 也归 0。
-4. **bug #4 观测缺口**（低优先，未建卡）— JSONL v1 加 live apply/resync journal。M1 非必需，可延后。
-5. **T3.2 干净 soak 跑满 24h** — VM 自监控中（`~/soak/SOAK-VERDICT.txt`）。验收：`non_resync_true_drift_count == 0`（早期已达 0）。需 SSH VM，属人工/编排。
-6. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`。
+T1.3c 同一录制回放 `hash_failed 67→29`，完整离线门禁与 144 tests 全绿。
+
+1. **校验器 [5s,8s] 分类夹缝**（小改，未建卡）— 见 PROJECT-STATUS §7.1。把 validator freshness 设 = race-window，或让 `[race,freshness]` 带的内容差异归 VIEW_STALE 而非 DRIFT。目标：干净 soak 的原始 DRIFT 也归 0。
+2. **T1.3d recovery control races**（新发现，待排期）— WS snapshot/迟到 REST race + recovery 窗口 tick-size 丢失。卡：`docs/tasks/T1.3d-resync-control-event-races.md`。
+3. **bug #4 观测缺口**（低优先，未建卡）— JSONL v1 加 live apply/resync journal。M1 非必需，可延后。
+4. **T3.2 干净 soak 跑满 24h** — VM 自监控中（`~/soak/SOAK-VERDICT.txt`）。验收：`non_resync_true_drift_count == 0`（早期已达 0）。需 SSH VM，属人工/编排。
+5. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 ## 部署到 VM（soak 用）
 本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制。流程：
