@@ -232,6 +232,29 @@ async fn injected_exact_requires_full_depth_top_and_three_way_hash_agreement() {
 }
 
 #[tokio::test]
+async fn inspection_returns_the_exact_documents_used_for_classification() {
+    let book = signed_book(10_000, "9");
+    let inspection = validator(Ok(synced_view(&book, 10_050)), Ok(book.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+
+    assert_eq!(inspection.outcome.verdict, Verdict::Exact);
+    assert_eq!(
+        inspection.view_top.as_ref().expect("decoded top").asset_id,
+        ASSET
+    );
+    assert_eq!(
+        inspection
+            .view_snapshot
+            .as_ref()
+            .expect("decoded snapshot")
+            .bids,
+        book.bids
+    );
+    assert_eq!(inspection.rest_book, Some(book));
+}
+
+#[tokio::test]
 async fn injected_drift_marks_synced_but_different_view_as_critical() {
     let book = signed_book(10_000, "9");
     let mut view = synced_view(&book, 10_050);
