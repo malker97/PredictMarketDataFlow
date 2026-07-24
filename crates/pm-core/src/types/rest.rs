@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BookLevel, Price, Size};
+use super::{BookLevel, LastTradePrice, Price, Size};
 
 /// Successful response body from CLOB `GET /book`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,7 @@ pub struct OrderBookResponse {
     pub tick_size: Price,
     /// Whether the market uses Polymarket negative-risk semantics.
     pub neg_risk: bool,
-    /// Most recent trade price.
-    pub last_trade_price: Price,
+    /// Most recent trade price, an explicit empty string before the market's first trade, or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trade_price: Option<LastTradePrice>,
 }

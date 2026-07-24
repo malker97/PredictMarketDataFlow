@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BookLevel, Price, Size};
+use super::{BookLevel, LastTradePrice, Price, Size};
 
 /// The order side carried by market-channel price and trade events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,9 +72,9 @@ pub struct BookEvent {
     /// Whether the market uses negative-risk semantics when included in the snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neg_risk: Option<bool>,
-    /// Most recent trade price when included in the snapshot.
+    /// Most recent trade price, or an explicit empty string before the first trade, when included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_trade_price: Option<Price>,
+    pub last_trade_price: Option<LastTradePrice>,
 }
 
 /// A market-channel update containing one or more changed price levels.

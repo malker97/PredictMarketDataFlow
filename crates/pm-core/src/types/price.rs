@@ -176,6 +176,78 @@ impl<'de> Deserialize<'de> for Price {
     }
 }
 
+/// Wire value of an observed `last_trade_price` book-summary field.
+///
+/// Polymarket encodes markets that have never traded as an empty string. This type keeps that
+/// protocol state distinct from both a valid [`Price`] and an absent optional field without
+/// weakening [`Price`]'s strict decimal parser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastTradePrice {
+    /// The field was present on the wire as an empty string.
+    Empty,
+    /// The field contained a valid strict price.
+    Price(Price),
+}
+
+impl LastTradePrice {
+    /// Returns the contained price, or `None` when the wire value was empty.
+    #[must_use]
+    pub const fn price(self) -> Option<Price> {
+        match self {
+            Self::Empty => None,
+            Self::Price(price) => Some(price),
+        }
+    }
+}
+
+impl From<Price> for LastTradePrice {
+    fn from(price: Price) -> Self {
+        Self::Price(price)
+    }
+}
+
+impl Serialize for LastTradePrice {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Empty => serializer.serialize_str(""),
+            Self::Price(price) => price.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LastTradePrice {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LastTradePriceVisitor;
+
+        impl Visitor<'_> for LastTradePriceVisitor {
+            type Value = LastTradePrice;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an empty string or a decimal last-trade price")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.is_empty() {
+                    Ok(LastTradePrice::Empty)
+                } else {
+                    value.parse().map(LastTradePrice::Price).map_err(E::custom)
+                }
+            }
+        }
+
+        deserializer.deserialize_str(LastTradePriceVisitor)
+    }
+}
+
 /// An exact non-negative CLOB quantity with six decimal places of fixed-point precision.
 ///
 /// As with [`Price`], the input's decimal spelling is retained for exact wire-format serialization

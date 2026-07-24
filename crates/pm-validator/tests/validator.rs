@@ -98,7 +98,11 @@ fn signed_book(timestamp: u64, bid_size: &str) -> OrderBookResponse {
         min_order_size: Size::from_str("1").expect("valid minimum order size"),
         tick_size: Price::from_str("0.01").expect("valid tick size"),
         neg_risk: false,
-        last_trade_price: Price::from_str("0.5").expect("valid last trade price"),
+        last_trade_price: Some(
+            Price::from_str("0.5")
+                .expect("valid last trade price")
+                .into(),
+        ),
     };
     book.hash = generate_orderbook_summary_hash(&book).expect("test REST book must be hashable");
     book

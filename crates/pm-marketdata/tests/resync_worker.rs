@@ -84,7 +84,7 @@ fn signed_snapshot(market: &str, asset_id: &str, timestamp: &str, bid: &str) -> 
         min_order_size: size("100"),
         tick_size: price("0.01"),
         neg_risk: false,
-        last_trade_price: price("0.5"),
+        last_trade_price: Some(price("0.5").into()),
     };
     snapshot.hash = generate_orderbook_summary_hash(&snapshot).expect("test snapshot must hash");
     snapshot

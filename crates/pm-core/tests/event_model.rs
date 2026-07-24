@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use pm_core::types::events::{MarketEvent, MarketEventFrame, Side};
 use pm_core::types::rest::OrderBookResponse;
-use pm_core::types::{ParseFixedPointError, Price, Size};
+use pm_core::types::{LastTradePrice, ParseFixedPointError, Price, Size};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -12,6 +12,7 @@ const TICK_SIZE_CHANGE: &str = include_str!("fixtures/tick_size_change.json");
 const BEST_BID_ASK: &str = include_str!("fixtures/best_bid_ask.json");
 const LAST_TRADE_PRICE: &str = include_str!("fixtures/last_trade_price.json");
 const REST_BOOK: &str = include_str!("fixtures/rest_book.json");
+const REST_BOOK_EMPTY_LAST_TRADE: &str = include_str!("fixtures/rest_book_empty_last_trade.json");
 const MARKET_EVENT_BATCH: &str = include_str!("fixtures/market_event_batch.json");
 
 fn parse_and_assert_lossless_json_roundtrip<T>(fixture: &str) -> T
@@ -108,8 +109,56 @@ fn parses_rest_book_fixture_and_roundtrips() {
     assert_eq!(book.asks.len(), 2);
     assert_eq!(book.min_order_size.to_string(), "1");
     assert_eq!(book.tick_size.to_string(), "0.01");
-    assert_eq!(book.last_trade_price.to_string(), "0.45");
+    assert_eq!(
+        book.last_trade_price
+            .and_then(LastTradePrice::price)
+            .expect("fixture has a last trade price")
+            .to_string(),
+        "0.45"
+    );
     assert!(!book.neg_risk);
+}
+
+#[test]
+fn parses_empty_rest_last_trade_price_and_preserves_missing_distinction() {
+    let book: OrderBookResponse =
+        parse_and_assert_lossless_json_roundtrip(REST_BOOK_EMPTY_LAST_TRADE);
+    assert_eq!(book.last_trade_price, Some(LastTradePrice::Empty));
+
+    let mut missing_json: serde_json::Value =
+        serde_json::from_str(REST_BOOK_EMPTY_LAST_TRADE).expect("fixture must be valid JSON");
+    missing_json
+        .as_object_mut()
+        .expect("fixture must be an object")
+        .remove("last_trade_price");
+    let missing: OrderBookResponse =
+        serde_json::from_value(missing_json).expect("missing optional field must deserialize");
+    assert_eq!(missing.last_trade_price, None);
+    assert!(!serde_json::to_value(missing)
+        .expect("model must serialize")
+        .as_object()
+        .expect("model must serialize as an object")
+        .contains_key("last_trade_price"));
+}
+
+#[test]
+fn parses_empty_websocket_book_last_trade_price_and_roundtrips() {
+    let mut fixture: serde_json::Value =
+        serde_json::from_str(REST_BOOK_EMPTY_LAST_TRADE).expect("fixture must be valid JSON");
+    fixture
+        .as_object_mut()
+        .expect("fixture must be an object")
+        .insert(
+            "event_type".to_owned(),
+            serde_json::Value::String("book".to_owned()),
+        );
+    let fixture = serde_json::to_string(&fixture).expect("fixture must serialize");
+
+    let event: MarketEvent = parse_and_assert_lossless_json_roundtrip(&fixture);
+    let MarketEvent::Book(book) = event else {
+        panic!("expected book event");
+    };
+    assert_eq!(book.last_trade_price, Some(LastTradePrice::Empty));
 }
 
 #[test]

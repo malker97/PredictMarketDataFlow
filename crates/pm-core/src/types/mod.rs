@@ -7,7 +7,7 @@ pub mod price;
 pub mod recording;
 pub mod rest;
 
-pub use price::{ParseFixedPointError, Price, Size};
+pub use price::{LastTradePrice, ParseFixedPointError, Price, Size};
 
 /// One aggregated price level in a WebSocket or REST order book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

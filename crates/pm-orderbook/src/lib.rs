@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use pm_core::types::events::{BookEvent, PriceChangeEvent, Side, TickSizeChangeEvent};
 use pm_core::types::rest::OrderBookResponse;
-use pm_core::types::{BookLevel, Price, Size};
+use pm_core::types::{BookLevel, LastTradePrice, Price, Size};
 use serde::Serialize;
 use sha1::{Digest, Sha1};
 
@@ -49,8 +49,8 @@ pub trait BookSnapshot {
     /// Returns the negative-risk flag when supplied.
     fn neg_risk(&self) -> Option<bool>;
 
-    /// Returns the most recent trade price when supplied.
-    fn last_trade_price(&self) -> Option<Price>;
+    /// Returns the most recent trade-price wire value when supplied.
+    fn last_trade_price(&self) -> Option<LastTradePrice>;
 }
 
 impl BookSnapshot for BookEvent {
@@ -90,7 +90,7 @@ impl BookSnapshot for BookEvent {
         self.neg_risk
     }
 
-    fn last_trade_price(&self) -> Option<Price> {
+    fn last_trade_price(&self) -> Option<LastTradePrice> {
         self.last_trade_price
     }
 }
@@ -132,8 +132,8 @@ impl BookSnapshot for OrderBookResponse {
         Some(self.neg_risk)
     }
 
-    fn last_trade_price(&self) -> Option<Price> {
-        Some(self.last_trade_price)
+    fn last_trade_price(&self) -> Option<LastTradePrice> {
+        self.last_trade_price
     }
 }
 
@@ -171,12 +171,17 @@ impl Error for BookHashError {}
 /// market, asset_id, timestamp, hash, bids, asks, min_order_size, tick_size, neg_risk,
 /// last_trade_price.
 ///
-/// The hash field is the empty string during serialization. Each level is encoded as price then
-/// size, both as their retained wire strings. Bid and ask array order is preserved exactly. The
-/// lowercase hexadecimal SHA-1 digest of the JSON bytes is returned.
+/// The hash field is the empty string during serialization. An observed empty
+/// `last_trade_price` is also serialized as `""`, matching py-clob-client rather than omitting the
+/// field. Each level is encoded as price then size, both as their retained wire strings. Bid and
+/// ask array order is preserved exactly. The lowercase hexadecimal SHA-1 digest of the JSON bytes
+/// is returned.
 pub fn generate_orderbook_summary_hash(
     snapshot: &OrderBookResponse,
 ) -> Result<String, BookHashError> {
+    let last_trade_price = snapshot
+        .last_trade_price
+        .ok_or(BookHashError::MissingField("last_trade_price"))?;
     hash_payload(
         &snapshot.market,
         &snapshot.asset_id,
@@ -186,7 +191,7 @@ pub fn generate_orderbook_summary_hash(
         snapshot.min_order_size,
         snapshot.tick_size,
         snapshot.neg_risk,
-        snapshot.last_trade_price,
+        last_trade_price,
     )
 }
 
@@ -201,7 +206,7 @@ struct HashPayload<'a> {
     min_order_size: Size,
     tick_size: Price,
     neg_risk: bool,
-    last_trade_price: Price,
+    last_trade_price: LastTradePrice,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,7 +219,7 @@ fn hash_payload(
     min_order_size: Size,
     tick_size: Price,
     neg_risk: bool,
-    last_trade_price: Price,
+    last_trade_price: LastTradePrice,
 ) -> Result<String, BookHashError> {
     let payload = HashPayload {
         market,
@@ -506,7 +511,7 @@ pub struct OrderBook {
     min_order_size: Option<Size>,
     tick_size: Option<Price>,
     neg_risk: Option<bool>,
-    last_trade_price: Option<Price>,
+    last_trade_price: Option<LastTradePrice>,
     last_event_hash: Option<String>,
     bids: BTreeMap<Price, Size>,
     asks: BTreeMap<Price, Size>,
@@ -873,7 +878,10 @@ impl OrderBook {
     /// Returns the currently known most recent trade price.
     #[must_use]
     pub const fn last_trade_price(&self) -> Option<Price> {
-        self.last_trade_price
+        match self.last_trade_price {
+            Some(last_trade_price) => last_trade_price.price(),
+            None => None,
+        }
     }
 
     /// Returns the most recently observed non-empty server hash.
@@ -1123,6 +1131,9 @@ mod tests {
 
     use super::*;
 
+    const EMPTY_LAST_TRADE_BOOK: &str =
+        include_str!("../../pm-core/tests/fixtures/rest_book_empty_last_trade.json");
+
     fn price(value: &str) -> Price {
         value.parse().expect("test price must be valid")
     }
@@ -1153,7 +1164,7 @@ mod tests {
             min_order_size: size("100"),
             tick_size: price("0.01"),
             neg_risk: false,
-            last_trade_price: price("0.5"),
+            last_trade_price: Some(price("0.5").into()),
         };
         snapshot.hash =
             generate_orderbook_summary_hash(&snapshot).expect("test snapshot must hash");
@@ -1209,13 +1220,63 @@ mod tests {
             min_order_size: size("100"),
             tick_size: price("0.01"),
             neg_risk: false,
-            last_trade_price: price("0.5"),
+            last_trade_price: Some(price("0.5").into()),
         };
 
         assert_eq!(
             generate_orderbook_summary_hash(&snapshot).unwrap(),
             "0458ea5755c9f73d64a14636fa5c36ed460ec394"
         );
+    }
+
+    #[test]
+    fn production_empty_last_trade_fixture_hashes_and_completes_resync() {
+        let snapshot: OrderBookResponse =
+            serde_json::from_str(EMPTY_LAST_TRADE_BOOK).expect("fixture must deserialize");
+        assert_eq!(snapshot.last_trade_price, Some(LastTradePrice::Empty));
+
+        let actual_hash =
+            generate_orderbook_summary_hash(&snapshot).expect("empty value must be hashable");
+        assert_eq!(actual_hash, "14f6db7f6a80486a1921a82c130687e95f21f9f8");
+        assert_eq!(actual_hash, snapshot.hash);
+
+        let expected_levels = snapshot.bids.len() + snapshot.asks.len();
+        let mut book = OrderBook::new(snapshot.asset_id.clone(), snapshot.market.clone());
+        assert_eq!(
+            book.complete_resync(&snapshot).unwrap(),
+            ApplyOutcome::Applied {
+                levels: expected_levels,
+                verified: true,
+            }
+        );
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.calculate_hash().unwrap(), snapshot.hash);
+        assert_eq!(book.last_trade_price(), None);
+    }
+
+    #[test]
+    fn websocket_empty_last_trade_is_known_but_missing_is_hash_unavailable() {
+        let snapshot: BookEvent =
+            serde_json::from_str(EMPTY_LAST_TRADE_BOOK).expect("fixture must deserialize");
+        assert_eq!(snapshot.last_trade_price, Some(LastTradePrice::Empty));
+
+        let book = OrderBook::from_book_snapshot(&snapshot);
+        assert!(book.sync_state().is_synced());
+        assert_eq!(
+            book.calculate_hash().unwrap(),
+            "14f6db7f6a80486a1921a82c130687e95f21f9f8"
+        );
+
+        let mut missing = snapshot;
+        missing.last_trade_price = None;
+        let missing_book = OrderBook::from_book_snapshot(&missing);
+        assert!(matches!(
+            missing_book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::HashUnavailable { detail },
+                ..
+            } if detail == "missing hash field: last_trade_price"
+        ));
     }
 
     #[test]
@@ -1526,7 +1587,7 @@ mod tests {
             min_order_size: Some(size("100")),
             tick_size: Some(price("0.01")),
             neg_risk: Some(false),
-            last_trade_price: Some(price("0.5")),
+            last_trade_price: Some(price("0.5").into()),
         };
 
         let book = OrderBook::from_book_snapshot(&event);
