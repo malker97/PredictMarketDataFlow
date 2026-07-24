@@ -32,14 +32,17 @@
 
 ## 剩余任务队列（按序）
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
-T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`。T1.3c 同一录制回放
+T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
+T2.4d `9e24e09`、T3.5 `870857f`。T1.3c 同一录制回放
 `hash_failed 67→29`；T3.1b/T1.3d/T3.1c 保持 29 不变，完整离线门禁与 172 tests 全绿。
-后三项尚未部署到 VM，不能据此宣称现有 soak 原始 DRIFT 已归零、control-event race 已在
-生产 soak 验证，或 VM 已采用 split freshness。
+这些本地修复与 dashboard 尚未部署到 VM，不能据此宣称新 soak 原始 DRIFT 已归零或
+control-event race 已在生产 soak 验证。
 
-1. **T3.2 干净 soak 跑满 24h** — VM 自监控中（`~/soak/SOAK-VERDICT.txt`）。验收：
-   `non_resync_true_drift_count == 0`（早期已达 0）。需先获准 SSH，并核实/migrate VM 的旧
-   `--freshness-ms 8000` 后从新切换点重开 24h 窗口。
+1. **T3.2 干净 soak 跑满 24h** — 已获准 SSH/部署。备份后部署三项 binary，保持
+   daily-temperature stopped；crypto-hourly 设 `PM_MD_CRYPTO_SYMBOLS=bitcoin,ethereum`，
+   validator 从 `pm:v2:catalog:crypto-hourly` 动态取资产并用 exchange/publication/race
+   `8000/150000/5000ms`。稳定观察后重开 24h 窗口，验收 raw DRIFT=0 且
+   `non_resync_true_drift_count == 0`。
 2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
@@ -50,6 +53,8 @@ T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`。T1.3c 同一录制回放
 - **T1.3e resync attempt ownership**（hardening，当前 singleton 下不可达）—
    generation/owner token 防未来多 caller ABA。它是 T1.3d 审查中新发现的超范围项，不自动
    插入原授权队列；需用户另行决定。卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
+- **T2.2b daily-temperature capacity** — 3,366 assets 现场不稳定，保持停止，另做容量阶梯
+  与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
 ## 部署到 VM（soak 用）
 本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制。流程：

@@ -18,6 +18,7 @@ crates/
   pm-orderbook/   单标的 book（BTreeMap）、hash 校验、SyncState 状态机、回放框架、examples/analyze_hash_failures.rs
   pm-marketdata/  daemon：discovery / ws / resync / redis / metrics / main.rs 组装 + config
   pm-validator/   独立旁路校验器（Redis 视图 vs REST /book 全量 diff + 三方 hash）
+  pm-dashboard/   LAN-only 只读 inspection API + 嵌入式 mirror/REST 前端
 docs/             设计文档、审计、事故、schema、本状态总账
 docs/tasks/       每任务一张卡（目标/输入/交付/验收/结果记录）= 溯源链
 infra/systemd/    pm-marketdata/pm-validator systemd 参考 unit + env example；infra/deploy.sh
@@ -63,9 +64,13 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T3.1b | b339808 | `[race,freshness]` 方向性 view-lag 归 `VIEW_STALE`；未来 REST fail closed |
 | T1.3d | 2992422 | recovery control-event fences：迟到 REST/WS handoff + tick metadata proof |
 | T3.1c | b7c38f3 | validator 拆分 exchange/publication freshness；兼容旧单阈值配置 |
+| T2.1c | e132e2a | crypto-hourly 可配置 symbol allowlist（部署收窄 BTC/ETH）|
+| T2.4d | 9e24e09 | source-scoped Redis catalog（当前 market/slug/outcome 权威清单）|
+| T3.5 | 870857f | validator inspection + 动态 catalog assets + LAN dashboard |
 
 ### 进行中
-- 无（本地 M1 代码队列已收尾；下一项 T3.2 需获准 SSH 后重新部署并启动 24h soak）。
+- **T3.2**：已获准部署 VM；下一步备份旧二进制/unit/env/soak 产物，部署上述本地提交，
+  停止 daily-temperature，以 BTC/ETH crypto-only 重新打开干净 24h 窗口。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -75,19 +80,24 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
   generation/owner token，防止未来多 worker/API caller 下的 ABA；当前 daemon 单 worker +
   per-asset dedupe 约束下不可达。按“超范围另开卡”规则不自动插入原授权队列，需另行决定。
   卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
+- **T2.2b daily-temperature capacity**：3,366 assets 现场出现 reconnect/reset、数十至数百秒
+  receive lag 与大量 Redis channel full，需独立阶梯负载/分片设计；不混入 BTC/ETH soak。
+  卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
-- **T3.2**：干净 24h soak 跑满（VM 自监控中，见 §6）。
+- **T3.2**：部署新版本后，干净 BTC/ETH 24h soak 跑满（见 §6）。
 - **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **干净 soak v3**（2026-07-24 03:51 UTC 起，T2.4c 二进制 + Redis flushed）：systemd `pm-marketdata@crypto-hourly` / `@daily-temperature` / `pm-soak-validator`（120s 循环，分批 400 asset）/ `pm-soak-health.timer`（小时快照）/ `pm-soak-verdict.timer`（每 20min 出裁决）。
+- **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
+  `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
+  新 24h crypto-only 窗口。
 - **自监控产物**：`~/soak/SOAK-VERDICT.txt`（滚动 pass/fail）、`~/soak/validation.jsonl`（每轮每 asset 判定）、`~/soak/health-log.jsonl`。修复前基线归档在 `~/soak/baseline-pre-fixes/`。
-- **v3 早期读数（前 8min，历史 VM 产物）**：外部裁决口径
-  `non_resync_true_drift_count = 0` ✅，validator 原始 DRIFT=48 全在 [5,8]s 带。
-  T3.1b 已在本地修正该分类，T3.1c 又拆分 exchange/publication freshness；这些修复尚未
-  SSH/部署/重启 soak，因此 VM 原始 DRIFT 是否归零、旧 `--freshness-ms 8000` 来源均未验证。
+- **切换前最后读数（约 07:00 UTC）**：90,160 records；EXACT 1,190、VIEW_DIRTY 23,261、
+  VIEW_STALE 64,493、RACE 670、UNAVAILABLE 10、raw DRIFT 298，但外部核心口径仍为
+  `non_resync_true_drift_count = 0`。大量 VIEW_STALE/脏状态主要来自过载 temperature source，
+  因此新窗口只运行 BTC/ETH，并由 catalog 明确资产集合。
 - **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 **stopped**（保留 EBS）。⚠️ `/etc/polymarket-executor.env` 的钱包私钥仅存于该 EBS，terminate 前需确认另有备份。SSH 恢复方式见记忆库。
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
@@ -99,6 +109,8 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 3. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
    →29 by T1.3c；T1.3d 不变）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
    不含 live attempt/apply journal，剩余项不能全部映射回生产 in-flight 区间。
+4. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+   在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。
