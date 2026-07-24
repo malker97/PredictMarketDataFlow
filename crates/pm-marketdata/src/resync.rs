@@ -15,6 +15,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{sleep, sleep_until, Instant};
 
+use crate::redis::{RedisPublishChange, RedisPublisherHandle};
 use crate::ws::{NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet};
 
 /// Public CLOB API origin used by [`ClobRestClient`] by default.
@@ -362,6 +363,7 @@ struct WorkerContext<C, R> {
     recording: R,
     config: ResyncWorkerConfig,
     pacer: Arc<GlobalPacer>,
+    redis_publisher: Option<RedisPublisherHandle>,
 }
 
 impl<C, R> Clone for WorkerContext<C, R>
@@ -375,6 +377,7 @@ where
             recording: self.recording.clone(),
             config: self.config.clone(),
             pacer: Arc::clone(&self.pacer),
+            redis_publisher: self.redis_publisher.clone(),
         }
     }
 }
@@ -404,8 +407,16 @@ where
                 recording,
                 config,
                 pacer: Arc::new(GlobalPacer::new(spacing)),
+                redis_publisher: None,
             },
         })
+    }
+
+    /// Installs the non-blocking T2.4 publication hook for resync state transitions.
+    #[must_use]
+    pub fn with_redis_publisher(mut self, publisher: RedisPublisherHandle) -> Self {
+        self.context.redis_publisher = Some(publisher);
+        self
     }
 
     /// Drains a T2.2 unbounded channel with per-asset coalescing and global safety bounds.
@@ -627,6 +638,7 @@ where
             );
         }
         if book.sync_state().kind() == SyncStateKind::Resyncing {
+            self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
             BeginAttempt::Ready
         } else {
             BeginAttempt::StaleRequest
@@ -645,7 +657,7 @@ where
         if book.market() != request.market {
             return CompleteAttempt::StaleRequest;
         }
-        match book.complete_resync(snapshot) {
+        let result = match book.complete_resync(snapshot) {
             Ok(ApplyOutcome::Applied { verified: true, .. })
                 if matches!(book.sync_state(), SyncState::Synced { .. }) =>
             {
@@ -659,16 +671,25 @@ where
                 book.mark_dirty(DirtyReason::ExternalMark);
                 CompleteAttempt::Failed(format!("complete_resync transition failed: {error}"))
             }
-        }
+        };
+        drop(books);
+        self.notify_asset(&request.asset_id, RedisPublishChange::BookChanged);
+        result
     }
 
     fn ensure_dirty(&self, request: &ResyncRequest) {
         let mut books = self.books.write();
+        let mut publish = false;
         if let Some(book) = books.get_mut(&request.asset_id) {
             if book.market() == request.market && book.sync_state().kind() != SyncStateKind::Synced
             {
                 book.mark_dirty(DirtyReason::ExternalMark);
+                publish = true;
             }
+        }
+        drop(books);
+        if publish {
+            self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
         }
     }
 
@@ -697,6 +718,12 @@ where
             error,
             "REST book resync attempt failed"
         );
+    }
+
+    fn notify_asset(&self, asset_id: &str, change: RedisPublishChange) {
+        if let Some(publisher) = &self.redis_publisher {
+            let _ = publisher.notify_asset(asset_id, change);
+        }
     }
 }
 

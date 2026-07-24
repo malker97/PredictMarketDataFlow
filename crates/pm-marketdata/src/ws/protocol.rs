@@ -8,6 +8,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
+use crate::redis::{RedisPublishChange, RedisPublisherHandle};
 
 use super::book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
 
@@ -457,6 +458,7 @@ pub struct MarketWsProtocol {
     resync_requests: VecDeque<ResyncRequest>,
     pending_resync_assets: BTreeSet<String>,
     diagnostic_sample_every: u64,
+    redis_publisher: Option<RedisPublisherHandle>,
 }
 
 impl MarketWsProtocol {
@@ -480,7 +482,20 @@ impl MarketWsProtocol {
             resync_requests: VecDeque::new(),
             pending_resync_assets: BTreeSet::new(),
             diagnostic_sample_every: 100,
+            redis_publisher: None,
         }
+    }
+
+    /// Installs the non-blocking T2.4 materialized-view publication hook.
+    #[must_use]
+    pub fn with_redis_publisher(mut self, publisher: RedisPublisherHandle) -> Self {
+        self.redis_publisher = Some(publisher);
+        self
+    }
+
+    /// Installs or replaces the non-blocking T2.4 publication hook.
+    pub fn set_redis_publisher(&mut self, publisher: RedisPublisherHandle) {
+        self.redis_publisher = Some(publisher);
     }
 
     /// Sets the interval used for sampled parse/mapping/unknown-event logs.
@@ -521,7 +536,9 @@ impl MarketWsProtocol {
         &mut self,
         diff: &SubscriptionDiff,
     ) -> Result<BookSetUpdate, BookSetError> {
-        self.books.write().apply_subscription_diff(diff)
+        let update = self.books.write().apply_subscription_diff(diff)?;
+        self.notify_assets(&update.added_assets, RedisPublishChange::StateChanged);
+        Ok(update)
     }
 
     /// Records an opened transport.
@@ -550,6 +567,7 @@ impl MarketWsProtocol {
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
         self.counters.disconnects = self.counters.disconnects.saturating_add(1);
         let affected = self.books.write().mark_all_dirty(DirtyReason::Disconnected);
+        self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
         self.connection.on_failure(now)
     }
@@ -592,6 +610,7 @@ impl MarketWsProtocol {
     pub fn handle_json_parse_failure(&mut self, raw: &str) -> FrameReport {
         self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
         let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
+        self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
         if self.should_sample(self.counters.parse_failures) {
             tracing::warn!(
@@ -634,6 +653,7 @@ impl MarketWsProtocol {
             .unsupported_transport_messages
             .saturating_add(1);
         let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
+        self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(
             affected.clone(),
             ResyncTrigger::UnknownEvent(label.to_owned()),
@@ -748,6 +768,7 @@ impl MarketWsProtocol {
                 if let Some(reason) = dirty_reason {
                     self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
                 }
+                self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
                 dispositions.push(EventDisposition::TickSizeChange { asset_id, applied });
             }
             MarketEvent::BestBidAsk(event) => {
@@ -798,6 +819,7 @@ impl MarketWsProtocol {
                 for asset_id in missing {
                     self.record_mapping_miss("market_resolved", Some(asset_id), dispositions);
                 }
+                self.notify_assets(&affected, RedisPublishChange::StateChanged);
                 self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MarketResolved);
                 dispositions.push(EventDisposition::MarketResolved {
                     affected_assets: affected,
@@ -841,6 +863,7 @@ impl MarketWsProtocol {
         if let Some(reason) = dirty_reason {
             self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
         }
+        self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
         if let Some(detail) = transition_error {
             self.counters.rejected_book_updates =
                 self.counters.rejected_book_updates.saturating_add(1);
@@ -901,6 +924,7 @@ impl MarketWsProtocol {
             if let Some(reason) = dirty_reason {
                 self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
             }
+            self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
             self.record_apply_outcome(&outcome);
             dispositions.push(EventDisposition::PriceChange { asset_id, outcome });
         }
@@ -951,6 +975,7 @@ impl MarketWsProtocol {
         self.books
             .write()
             .mark_assets_dirty([asset_id], DirtyReason::ExternalMark);
+        self.notify_asset(asset_id, RedisPublishChange::StateChanged);
         self.enqueue_resync_asset(
             asset_id,
             ResyncTrigger::MalformedEvent(Some(event_type.to_owned())),
@@ -1043,7 +1068,9 @@ impl MarketWsProtocol {
                 targets.extend(self.books.read().assets_for_market(market));
             }
         }
-        self.books.write().mark_assets_dirty(targets, reason)
+        let affected = self.books.write().mark_assets_dirty(targets, reason);
+        self.notify_assets(&affected, RedisPublishChange::StateChanged);
+        affected
     }
 
     fn count_unmapped_targets(&mut self, event_type: &str, targets: &BTreeSet<String>) {
@@ -1097,6 +1124,22 @@ impl MarketWsProtocol {
             market,
             trigger,
         });
+    }
+
+    fn notify_asset(&self, asset_id: &str, change: RedisPublishChange) {
+        if let Some(publisher) = &self.redis_publisher {
+            let _ = publisher.notify_asset(asset_id, change);
+        }
+    }
+
+    fn notify_assets<I, S>(&self, asset_ids: I, change: RedisPublishChange)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for asset_id in asset_ids {
+            self.notify_asset(asset_id.as_ref(), change);
+        }
     }
 
     fn should_sample(&self, count: u64) -> bool {

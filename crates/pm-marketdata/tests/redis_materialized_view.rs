@@ -1,0 +1,612 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pm_core::types::rest::OrderBookResponse;
+use pm_core::types::{BookLevel, Price, Size};
+use pm_marketdata::{
+    asset_snapshot_key, asset_top_key, BackoffPolicy, BookSet, DiscoveredMarket, HealthComponent,
+    MarketSource, MarketWsProtocol, RedisAssetWrite, RedisEnqueueResult, RedisHealthWrite,
+    RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherHandle,
+    RedisRuntimeHealth, RedisViewClient, RedisViewError, RedisViewFuture, SharedBookSet,
+};
+use pm_orderbook::{
+    generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
+};
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+const CONDITION: &str = "condition-a";
+const YES_ASSET: &str = "asset-yes";
+const NO_ASSET: &str = "asset-no";
+
+fn price(value: &str) -> Price {
+    value.parse().expect("test price must be valid")
+}
+
+fn size(value: &str) -> Size {
+    value.parse().expect("test size must be valid")
+}
+
+fn level(price_value: &str, size_value: &str) -> BookLevel {
+    BookLevel {
+        price: price(price_value),
+        size: size(size_value),
+    }
+}
+
+fn market() -> DiscoveredMarket {
+    DiscoveredMarket {
+        condition_id: CONDITION.to_owned(),
+        yes_asset_id: YES_ASSET.to_owned(),
+        no_asset_id: NO_ASSET.to_owned(),
+        slug: "test-market".to_owned(),
+        event_slug: "test-event".to_owned(),
+        source: MarketSource::CryptoHourly,
+        question: "Test?".to_owned(),
+        yes_label: "Yes".to_owned(),
+        no_label: "No".to_owned(),
+        tick_size: Some("0.01".to_owned()),
+        neg_risk: Some(false),
+        accepting_orders: true,
+        end_time: None,
+        settled_at: None,
+    }
+}
+
+fn shared_books() -> SharedBookSet {
+    SharedBookSet::new(BookSet::from_markets([market()]).expect("test market must be valid"))
+}
+
+fn signed_snapshot(asset_id: &str, timestamp: &str, bid: &str) -> OrderBookResponse {
+    let mut snapshot = OrderBookResponse {
+        market: CONDITION.to_owned(),
+        asset_id: asset_id.to_owned(),
+        timestamp: timestamp.to_owned(),
+        hash: String::new(),
+        bids: vec![level(bid, "12.5"), level("0.1", "20")],
+        asks: vec![level("0.7", "9.5"), level("0.8", "30")],
+        min_order_size: size("5"),
+        tick_size: price("0.01"),
+        neg_risk: false,
+        last_trade_price: price("0.5"),
+    };
+    snapshot.hash = generate_orderbook_summary_hash(&snapshot).expect("test snapshot must hash");
+    snapshot
+}
+
+fn install_verified_snapshot(
+    books: &SharedBookSet,
+    asset_id: &str,
+    timestamp: &str,
+    bid: &str,
+) -> ApplyOutcome {
+    let snapshot = signed_snapshot(asset_id, timestamp, bid);
+    let mut books = books.write();
+    let book = books
+        .get_mut(asset_id)
+        .expect("test asset must have a book");
+    match book.sync_state().kind() {
+        SyncStateKind::Synced => book.apply_book_snapshot_checked(&snapshot),
+        SyncStateKind::Dirty => {
+            let epoch = book.timestamp().unwrap_or_default().to_owned();
+            book.begin_resync(epoch)
+                .expect("dirty test book must begin resync");
+            book.complete_resync(&snapshot)
+                .expect("resync transition must be valid")
+        }
+        SyncStateKind::Resyncing => book
+            .complete_resync(&snapshot)
+            .expect("initial resync transition must be valid"),
+    }
+}
+
+fn install_both_books(books: &SharedBookSet) {
+    assert!(matches!(
+        install_verified_snapshot(books, YES_ASSET, "100", "0.4"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    assert!(matches!(
+        install_verified_snapshot(books, NO_ASSET, "100", "0.3"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+}
+
+fn test_config() -> RedisPublisherConfig {
+    RedisPublisherConfig {
+        source: "test-source".to_owned(),
+        channel_capacity: 4,
+        coalesce_window: Duration::from_millis(30),
+        snapshot_ttl: Duration::from_secs(3_600),
+        health_ttl: Duration::from_secs(3),
+        heartbeat_interval: Duration::from_secs(10),
+        operation_timeout: Duration::from_millis(250),
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(80),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FakeRedisClient {
+    state: Arc<Mutex<FakeRedisState>>,
+    changed: Arc<Notify>,
+}
+
+#[derive(Debug)]
+struct FakeRedisState {
+    available: bool,
+    asset_attempts: u64,
+    health_attempts: u64,
+    invalidations: u64,
+    asset_writes: Vec<RedisAssetWrite>,
+    health_batches: Vec<Vec<RedisHealthWrite>>,
+    snapshots: BTreeMap<String, String>,
+}
+
+impl FakeRedisClient {
+    fn new(available: bool) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FakeRedisState {
+                available,
+                asset_attempts: 0,
+                health_attempts: 0,
+                invalidations: 0,
+                asset_writes: Vec::new(),
+                health_batches: Vec::new(),
+                snapshots: BTreeMap::new(),
+            })),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    fn set_available(&self, available: bool) {
+        self.lock().available = available;
+        self.changed.notify_waiters();
+    }
+
+    fn asset_writes_for(&self, key: &str) -> Vec<RedisAssetWrite> {
+        self.lock()
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == key)
+            .cloned()
+            .collect()
+    }
+
+    fn health_batches(&self) -> Vec<Vec<RedisHealthWrite>> {
+        self.lock().health_batches.clone()
+    }
+
+    fn stored_snapshot(&self, key: &str) -> Option<String> {
+        self.lock().snapshots.get(key).cloned()
+    }
+
+    fn successful_asset_keys(&self) -> BTreeSet<String> {
+        self.lock()
+            .asset_writes
+            .iter()
+            .map(|write| write.top_key.clone())
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeRedisState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn wait_until(&self, mut predicate: impl FnMut(&FakeRedisState) -> bool) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = self.changed.notified();
+                if predicate(&self.lock()) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("fake Redis condition timed out");
+    }
+}
+
+impl RedisViewClient for FakeRedisClient {
+    fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                state.asset_attempts = state.asset_attempts.saturating_add(1);
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else {
+                    state.asset_writes.push(write.clone());
+                    if let Some(snapshot) = &write.snapshot {
+                        state
+                            .snapshots
+                            .insert(snapshot.key.clone(), snapshot.json.clone());
+                    }
+                    Ok(())
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
+    fn write_health<'a>(&'a self, writes: &'a [RedisHealthWrite]) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                state.health_attempts = state.health_attempts.saturating_add(1);
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else {
+                    state.health_batches.push(writes.to_vec());
+                    Ok(())
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.lock();
+        state.invalidations = state.invalidations.saturating_add(1);
+    }
+}
+
+async fn wait_for_metric(
+    handle: &RedisPublisherHandle,
+    predicate: impl Fn(&pm_marketdata::RedisPublisherMetrics) -> bool,
+) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if predicate(&handle.metrics()) {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("publisher metric condition timed out");
+}
+
+async fn shutdown(
+    handle: RedisPublisherHandle,
+    task: JoinHandle<pm_marketdata::RedisPublisherReport>,
+) -> pm_marketdata::RedisPublisherReport {
+    drop(handle);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("publisher task did not stop")
+        .expect("publisher task panicked")
+}
+
+fn parse_top(write: &RedisAssetWrite) -> Value {
+    serde_json::from_str(&write.top_json).expect("top document must be valid JSON")
+}
+
+#[tokio::test]
+async fn coalesces_same_asset_and_publishes_latest_book_state() {
+    let books = shared_books();
+    install_both_books(&books);
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.channel_capacity = 1;
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), config).unwrap();
+
+    fake.wait_until(|state| !state.health_batches.is_empty())
+        .await;
+    let top_key = asset_top_key(YES_ASSET);
+    let baseline = fake.asset_writes_for(&top_key).len();
+
+    assert!(matches!(
+        install_verified_snapshot(&books, YES_ASSET, "200", "0.45"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    assert_ne!(
+        handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged),
+        RedisEnqueueResult::Closed
+    );
+    assert!(matches!(
+        install_verified_snapshot(&books, YES_ASSET, "300", "0.5"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    for _ in 0..3 {
+        assert_ne!(
+            handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged),
+            RedisEnqueueResult::Closed
+        );
+    }
+
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+    sleep(Duration::from_millis(80)).await;
+
+    let writes = fake.asset_writes_for(&top_key);
+    assert_eq!(writes.len(), baseline + 1);
+    let top = parse_top(writes.last().expect("latest top write must exist"));
+    assert_eq!(top["timestamp"], "300");
+    assert_eq!(top["sync_state"], "Synced");
+    assert!(handle.metrics().channel_full >= 1);
+    assert!(handle.metrics().intents_coalesced >= 3);
+
+    let report = shutdown(handle, task).await;
+    assert!(report.metrics.full_resyncs_completed >= 1);
+}
+
+#[tokio::test]
+async fn verified_snapshot_is_written_only_while_book_is_synced() {
+    let books = shared_books();
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
+    let top_key = asset_top_key(YES_ASSET);
+
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .any(|write| write.top_key == top_key)
+    })
+    .await;
+    assert!(fake
+        .asset_writes_for(&top_key)
+        .last()
+        .expect("initial top write must exist")
+        .snapshot
+        .is_none());
+
+    assert!(matches!(
+        install_verified_snapshot(&books, YES_ASSET, "100", "0.4"),
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+
+    let synced_write = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("synced top write must exist");
+    let snapshot = synced_write
+        .snapshot
+        .expect("Synced book must publish a snapshot");
+    assert_eq!(snapshot.key, asset_snapshot_key(YES_ASSET));
+    let stored_before_dirty = fake
+        .stored_snapshot(&snapshot.key)
+        .expect("fake must retain verified snapshot");
+
+    books
+        .write()
+        .get_mut(YES_ASSET)
+        .expect("test book must exist")
+        .mark_dirty(DirtyReason::ExternalMark);
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::StateChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+
+    let dirty_write = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("dirty top write must exist");
+    assert!(dirty_write.snapshot.is_none());
+    assert_eq!(
+        fake.stored_snapshot(&snapshot.key).as_deref(),
+        Some(stored_before_dirty.as_str())
+    );
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn protocol_dirty_transition_updates_top_sync_state_and_reason() {
+    let books = shared_books();
+    install_both_books(&books);
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books,
+        BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(10)),
+        Duration::from_secs(30),
+    )
+    .with_redis_publisher(handle.clone());
+    let top_key = asset_top_key(YES_ASSET);
+
+    fake.wait_until(|state| !state.health_batches.is_empty())
+        .await;
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let _ = protocol.on_disconnected(Duration::from_secs(1));
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+
+    let write = fake
+        .asset_writes_for(&top_key)
+        .last()
+        .cloned()
+        .expect("dirty write must exist");
+    let top = parse_top(&write);
+    assert_eq!(top["sync_state"], "Dirty");
+    assert_eq!(top["sync_reason"]["kind"], "disconnected");
+    assert!(top["last_verified_hash"].is_null());
+    assert!(write.snapshot.is_none());
+
+    drop(protocol);
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn redis_outage_does_not_block_or_change_book_application() {
+    let books = shared_books();
+    let fake = FakeRedisClient::new(false);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
+
+    fake.wait_until(|state| state.asset_attempts >= 1).await;
+    let outcome = install_verified_snapshot(&books, YES_ASSET, "100", "0.4");
+    assert!(matches!(
+        outcome,
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+    assert!(matches!(
+        books
+            .read()
+            .get(YES_ASSET)
+            .expect("test book must exist")
+            .sync_state(),
+        SyncState::Synced { .. }
+    ));
+    assert_ne!(
+        handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged),
+        RedisEnqueueResult::Closed
+    );
+    wait_for_metric(&handle, |metrics| metrics.publish_failures >= 1).await;
+    assert!(fake.asset_writes_for(&asset_top_key(YES_ASSET)).is_empty());
+
+    let report = shutdown(handle, task).await;
+    assert!(report.metrics.publish_failures >= 1);
+}
+
+#[tokio::test]
+async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
+    let books = shared_books();
+    install_both_books(&books);
+    let fake = FakeRedisClient::new(false);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, test_config()).unwrap();
+
+    fake.wait_until(|state| state.asset_attempts >= 1).await;
+    wait_for_metric(&handle, |metrics| metrics.publish_failures >= 1).await;
+    fake.set_available(true);
+
+    let expected = BTreeSet::from([asset_top_key(YES_ASSET), asset_top_key(NO_ASSET)]);
+    fake.wait_until(|state| {
+        let actual = state
+            .asset_writes
+            .iter()
+            .map(|write| write.top_key.clone())
+            .collect::<BTreeSet<_>>();
+        expected.is_subset(&actual)
+    })
+    .await;
+    wait_for_metric(&handle, |metrics| metrics.recoveries_completed >= 1).await;
+
+    assert_eq!(fake.successful_asset_keys(), expected);
+    assert!(handle.metrics().full_resyncs_completed >= 1);
+    assert_eq!(handle.metrics().recoveries_completed, 1);
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn health_heartbeats_use_legacy_source_scoped_keys_and_refresh_ttl() {
+    let books = SharedBookSet::new(BookSet::new());
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.heartbeat_interval = Duration::from_millis(40);
+    config.coalesce_window = Duration::from_millis(1);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+
+    fake.wait_until(|state| !state.health_batches.is_empty())
+        .await;
+    let expected_keys = BTreeSet::from([
+        "pm:v1:runtime:test-source:market_ws".to_owned(),
+        "pm:v1:runtime:test-source:discovery".to_owned(),
+        "pm:v1:runtime:test-source:orderbook_validation".to_owned(),
+    ]);
+    let first = fake
+        .health_batches()
+        .first()
+        .cloned()
+        .expect("initial heartbeat must exist");
+    assert_eq!(
+        first
+            .iter()
+            .map(|write| write.key.clone())
+            .collect::<BTreeSet<_>>(),
+        expected_keys
+    );
+    assert!(first.iter().all(|write| write.ttl_seconds == 3));
+
+    let _ = handle.report_health(
+        HealthComponent::MarketWs,
+        RedisRuntimeHealth::new("connected").with_field("subscribed_asset_count", "2"),
+    );
+    fake.wait_until(|state| state.health_batches.len() >= 2)
+        .await;
+    let updated = fake
+        .health_batches()
+        .last()
+        .cloned()
+        .expect("updated heartbeat must exist");
+    let market_ws = updated
+        .iter()
+        .find(|write| write.key.ends_with(":market_ws"))
+        .expect("market_ws health key must exist");
+    assert_eq!(market_ws.fields["state"], "connected");
+    assert_eq!(market_ws.fields["subscribed_asset_count"], "2");
+    assert_eq!(market_ws.fields["source"], "test-source");
+
+    fake.wait_until(|state| state.health_batches.len() >= 3)
+        .await;
+    let refreshed = fake
+        .health_batches()
+        .last()
+        .cloned()
+        .expect("periodic heartbeat must exist");
+    let market_ws = refreshed
+        .iter()
+        .find(|write| write.key.ends_with(":market_ws"))
+        .expect("refreshed market_ws key must exist");
+    assert_eq!(market_ws.fields["state"], "connected");
+    shutdown(handle, task).await;
+}
+
+#[cfg(feature = "redis-integration")]
+#[tokio::test]
+#[ignore = "requires PM_TEST_REDIS_URL and an explicitly provisioned Redis"]
+async fn optional_real_redis_pipeline_smoke_test() {
+    let url = std::env::var("PM_TEST_REDIS_URL")
+        .expect("PM_TEST_REDIS_URL must point to the disposable integration Redis");
+    let client =
+        pm_marketdata::RedisMaterializedViewClient::from_url(&url).expect("Redis URL must parse");
+    let write = RedisAssetWrite {
+        top_key: "pm:v2:{asset:integration-test}:top".to_owned(),
+        top_json: r#"{"schema_version":1,"sync_state":"Dirty"}"#.to_owned(),
+        snapshot: None,
+    };
+    client
+        .write_asset(&write)
+        .await
+        .expect("real Redis top pipeline must succeed");
+}
