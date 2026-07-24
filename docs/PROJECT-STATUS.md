@@ -20,7 +20,7 @@ crates/
   pm-validator/   独立旁路校验器（Redis 视图 vs REST /book 全量 diff + 三方 hash）
 docs/             设计文档、审计、事故、schema、本状态总账
 docs/tasks/       每任务一张卡（目标/输入/交付/验收/结果记录）= 溯源链
-infra/systemd/    pm-marketdata@.service 模板 + env example；infra/deploy.sh
+infra/systemd/    pm-marketdata/pm-validator systemd 参考 unit + env example；infra/deploy.sh
 reference/        旧代码只读参考（gitignored）
 data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hourly.jsonl 是主分析样本
 ```
@@ -62,18 +62,18 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T1.3c | 3a25978 | resync recovery queue + hash cutoff + 事务 replay（回放失败 67→29）|
 | T3.1b | b339808 | `[race,freshness]` 方向性 view-lag 归 `VIEW_STALE`；未来 REST fail closed |
 | T1.3d | 2992422 | recovery control-event fences：迟到 REST/WS handoff + tick metadata proof |
+| T3.1c | b7c38f3 | validator 拆分 exchange/publication freshness；兼容旧单阈值配置 |
 
 ### 进行中
-- 无（T1.3d 已提交；下一项是 T3.1c validator freshness dimensions）。
+- 无（T3.1c 已提交；原授权队列下一项是低优先 bug #4，需先建卡）。
 
 ### 待派发（队列，顺序执行避免同仓并发冲突）
-- **T3.1c**（T3.1b 审查发现）：validator 需拆分 exchange-age 与 publication-age
-  freshness；单阈值与 60s publisher heartbeat 语义不一致。卡：
-  `docs/tasks/T3.1c-validator-freshness-dimensions.md`。
-- **T1.3e**（T1.3d 审查发现）：为 resync attempt 加 generation/owner token，防止未来
-  多 worker/API caller 下的 ABA；当前 daemon 单 worker + per-asset dedupe 约束下不可达。卡：
-  `docs/tasks/T1.3e-resync-attempt-ownership.md`。
-- **（新，未建卡）观测缺口 bug #4**：JSONL v1 缺 live apply/resync journal，无法把 live 计数映射回物理行。T3.2a 报告。低优先，M1 非必需。
+- **（未建卡）观测缺口 bug #4**：JSONL v1 缺 live apply/resync journal，无法把 live
+  计数映射回物理行。T3.2a 报告。低优先，M1 非必需；若继续本地队列，这是下一项。
+- **T1.3e**（T1.3d 审查发现，另卡 hardening）：为 resync attempt 加
+  generation/owner token，防止未来多 worker/API caller 下的 ABA；当前 daemon 单 worker +
+  per-asset dedupe 约束下不可达。按“超范围另开卡”规则不自动插入原授权队列，需另行决定。
+  卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
 - **T3.2**：干净 24h soak 跑满（VM 自监控中，见 §6）。
@@ -85,17 +85,16 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 - **自监控产物**：`~/soak/SOAK-VERDICT.txt`（滚动 pass/fail）、`~/soak/validation.jsonl`（每轮每 asset 判定）、`~/soak/health-log.jsonl`。修复前基线归档在 `~/soak/baseline-pre-fixes/`。
 - **v3 早期读数（前 8min，历史 VM 产物）**：外部裁决口径
   `non_resync_true_drift_count = 0` ✅，validator 原始 DRIFT=48 全在 [5,8]s 带。
-  T3.1b 已在本地修正该分类，但尚未 SSH/部署/重启 soak，因此 VM 原始 DRIFT 是否归零未验证。
+  T3.1b 已在本地修正该分类，T3.1c 又拆分 exchange/publication freshness；这些修复尚未
+  SSH/部署/重启 soak，因此 VM 原始 DRIFT 是否归零、旧 `--freshness-ms 8000` 来源均未验证。
 - **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 **stopped**（保留 EBS）。⚠️ `/etc/polymarket-executor.env` 的钱包私钥仅存于该 EBS，terminate 前需确认另有备份。SSH 恢复方式见记忆库。
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T3.1c validator freshness 时钟域**：exchange timestamp 与 top/snapshot
-   `published_at_ms` 仍共用一个阈值；与 60s publisher heartbeat 的默认契约不一致。已另卡。
-2. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+1. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-3. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
-4. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
+2. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
+3. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
    →29 by T1.3c；T1.3d 不变）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
    不含 live attempt/apply journal，剩余项不能全部映射回生产 in-flight 区间。
 
