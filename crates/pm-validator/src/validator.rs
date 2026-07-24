@@ -1,0 +1,637 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use pm_core::types::{BookLevel, Price, Size};
+use pm_orderbook::generate_orderbook_summary_hash;
+use thiserror::Error;
+
+use crate::clients::{RedisViewPayload, RedisViewReader, RestBookReader};
+use crate::model::{
+    BookDiff, HashComparison, LevelDifference, Severity, Side, SourceError, SourceKind,
+    ValidationOutcome, Verdict, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
+    VIEW_SCHEMA_VERSION,
+};
+
+/// Fail-closed freshness and race thresholds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatorConfig {
+    pub freshness_limit: Duration,
+    pub race_tolerance: Duration,
+}
+
+impl Default for ValidatorConfig {
+    fn default() -> Self {
+        Self {
+            freshness_limit: Duration::from_secs(10),
+            race_tolerance: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Invalid validator settings.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ValidatorConfigError {
+    #[error("freshness limit must be greater than zero")]
+    ZeroFreshnessLimit,
+    #[error("{field} exceeds the supported millisecond range")]
+    DurationTooLarge { field: &'static str },
+}
+
+/// One-shot validator with independently injectable Redis and REST sources.
+pub struct MirrorValidator<R, C> {
+    redis: R,
+    rest: C,
+    freshness_limit_ms: u64,
+    race_tolerance_ms: u64,
+}
+
+impl<R, C> MirrorValidator<R, C>
+where
+    R: RedisViewReader,
+    C: RestBookReader,
+{
+    /// Constructs a validator. A call performs one Redis MGET and one REST request with no retry.
+    pub fn new(redis: R, rest: C, config: ValidatorConfig) -> Result<Self, ValidatorConfigError> {
+        if config.freshness_limit.is_zero() {
+            return Err(ValidatorConfigError::ZeroFreshnessLimit);
+        }
+        let freshness_limit_ms = duration_ms(config.freshness_limit, "freshness_limit")?;
+        let race_tolerance_ms = duration_ms(config.race_tolerance, "race_tolerance")?;
+        Ok(Self {
+            redis,
+            rest,
+            freshness_limit_ms,
+            race_tolerance_ms,
+        })
+    }
+
+    /// Validates one asset, evaluating freshness at the time both source calls finish.
+    pub async fn validate_asset(&self, asset_id: &str) -> ValidationOutcome {
+        self.validate_asset_inner(asset_id, None).await
+    }
+
+    /// Deterministic-clock variant for injected tests.
+    pub async fn validate_asset_at(&self, asset_id: &str, checked_at_ms: u64) -> ValidationOutcome {
+        self.validate_asset_inner(asset_id, Some(checked_at_ms))
+            .await
+    }
+
+    async fn validate_asset_inner(
+        &self,
+        asset_id: &str,
+        fixed_checked_at_ms: Option<u64>,
+    ) -> ValidationOutcome {
+        let monotonic_start = Instant::now();
+        let started_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
+        let (view_result, rest_result) =
+            tokio::join!(self.redis.read_view(asset_id), self.rest.get_book(asset_id));
+        let checked_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
+        let mut outcome = ValidationOutcome {
+            asset_id: asset_id.to_owned(),
+            started_at_ms,
+            checked_at_ms,
+            elapsed_ms: 0,
+            verdict: Verdict::Unavailable,
+            severity: Severity::Error,
+            reason_codes: Vec::new(),
+            timestamp_delta_ms: None,
+            race_tolerance_ms: self.race_tolerance_ms,
+            view_sync_state: None,
+            view_sync_reason: None,
+            view_version: None,
+            view_timestamp: None,
+            view_published_at_ms: None,
+            rest_timestamp: None,
+            hashes: HashComparison::default(),
+            diff: BookDiff::default(),
+            source_errors: Vec::new(),
+        };
+
+        let rest_book = match rest_result {
+            Ok(book) => {
+                outcome.rest_timestamp = Some(book.timestamp.clone());
+                outcome.hashes.rest_reported_hash = Some(book.hash.clone());
+                match generate_orderbook_summary_hash(&book) {
+                    Ok(hash) => outcome.hashes.rest_calculated_hash = Some(hash),
+                    Err(error) => outcome.source_errors.push(SourceError {
+                        source: SourceKind::Rest,
+                        stage: "hash_calculation".to_owned(),
+                        message: error.to_string(),
+                    }),
+                }
+                Some(book)
+            }
+            Err(error) => {
+                outcome.source_errors.push(SourceError {
+                    source: SourceKind::Rest,
+                    stage: "get_book".to_owned(),
+                    message: error.to_string(),
+                });
+                None
+            }
+        };
+        update_hash_relations(&mut outcome.hashes);
+
+        let raw_view = match view_result {
+            Ok(view) => view,
+            Err(error) => {
+                outcome.source_errors.push(SourceError {
+                    source: SourceKind::Redis,
+                    stage: "mget".to_owned(),
+                    message: error.to_string(),
+                });
+                push_reason(&mut outcome.reason_codes, "redis_read_failed");
+                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            }
+        };
+
+        let top = match decode_top(&raw_view, &mut outcome) {
+            Some(top) => top,
+            None => {
+                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            }
+        };
+        outcome.view_sync_state = Some(top.sync_state);
+        outcome.view_sync_reason = top.sync_reason.clone();
+        outcome.view_version = Some(top.view_version);
+        outcome.view_timestamp = top.timestamp.clone();
+        outcome.view_published_at_ms = Some(top.published_at_ms);
+        outcome.hashes.view_top_hash = top.last_verified_hash.clone();
+        outcome.diff.view_top_best_bid = top.best_bid;
+        outcome.diff.view_top_best_ask = top.best_ask;
+        update_hash_relations(&mut outcome.hashes);
+
+        if top.schema_version != VIEW_SCHEMA_VERSION {
+            push_reason(&mut outcome.reason_codes, "unsupported_top_schema");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Redis,
+                stage: "top_schema".to_owned(),
+                message: format!(
+                    "expected schema {}, received {}",
+                    VIEW_SCHEMA_VERSION, top.schema_version
+                ),
+            });
+            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+        }
+
+        if matches!(
+            top.sync_state,
+            ViewSyncState::Dirty | ViewSyncState::Resyncing
+        ) {
+            match top.sync_state {
+                ViewSyncState::Dirty => {
+                    push_reason(&mut outcome.reason_codes, "view_reported_dirty");
+                }
+                ViewSyncState::Resyncing => {
+                    push_reason(&mut outcome.reason_codes, "view_reported_resyncing");
+                }
+                ViewSyncState::Synced => {}
+            }
+            return finish(outcome, Verdict::ViewDirty, monotonic_start.elapsed());
+        }
+
+        let snapshot = match decode_snapshot(&raw_view, &mut outcome) {
+            Some(snapshot) => snapshot,
+            None => {
+                push_reason(&mut outcome.reason_codes, "synced_view_snapshot_unusable");
+                return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
+            }
+        };
+        outcome.hashes.view_snapshot_hash = Some(snapshot.last_verified_hash.clone());
+        update_hash_relations(&mut outcome.hashes);
+
+        if snapshot.schema_version != VIEW_SCHEMA_VERSION {
+            push_reason(&mut outcome.reason_codes, "unsupported_snapshot_schema");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Redis,
+                stage: "snapshot_schema".to_owned(),
+                message: format!(
+                    "expected schema {}, received {}",
+                    VIEW_SCHEMA_VERSION, snapshot.schema_version
+                ),
+            });
+            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+        }
+
+        let (view_bids, duplicate_view_bids) = level_map(&snapshot.bids);
+        let (view_asks, duplicate_view_asks) = level_map(&snapshot.asks);
+        let view_best_bid = best_bid(&view_bids);
+        let view_best_ask = best_ask(&view_asks);
+        outcome.diff.view_snapshot_best_bid = view_best_bid;
+        outcome.diff.view_snapshot_best_ask = view_best_ask;
+
+        let mut view_invariant_failed = false;
+        let mut invariant = |condition: bool, reason: &'static str| {
+            if !condition {
+                view_invariant_failed = true;
+                push_reason(&mut outcome.reason_codes, reason);
+            }
+        };
+        invariant(top.asset_id == asset_id, "top_asset_id_mismatch");
+        invariant(snapshot.asset_id == asset_id, "snapshot_asset_id_mismatch");
+        invariant(top.asset_id == snapshot.asset_id, "view_asset_id_mismatch");
+        invariant(
+            top.condition_id == snapshot.condition_id,
+            "view_condition_id_mismatch",
+        );
+        invariant(
+            top.view_version == snapshot.view_version,
+            "view_version_mismatch",
+        );
+        invariant(
+            snapshot.sync_state == ViewSyncState::Synced,
+            "snapshot_not_synced",
+        );
+        invariant(top.sync_reason.is_none(), "synced_top_has_sync_reason");
+        invariant(top.dirty_for_ms.is_none(), "synced_top_has_dirty_duration");
+        invariant(
+            top.timestamp.as_deref() == Some(snapshot.timestamp.as_str()),
+            "view_timestamp_mismatch",
+        );
+        invariant(
+            top.last_verified_hash
+                .as_deref()
+                .is_some_and(|hash| !hash.is_empty()),
+            "view_top_hash_missing",
+        );
+        invariant(
+            !snapshot.last_verified_hash.is_empty(),
+            "view_snapshot_hash_missing",
+        );
+        invariant(
+            top.last_verified_hash.as_deref() == Some(snapshot.last_verified_hash.as_str()),
+            "view_hash_association_mismatch",
+        );
+        invariant(duplicate_view_bids.is_empty(), "view_duplicate_bid_price");
+        invariant(duplicate_view_asks.is_empty(), "view_duplicate_ask_price");
+        invariant(
+            levels_are_ordered(&snapshot.bids, Side::Bid),
+            "view_bid_order_invalid",
+        );
+        invariant(
+            levels_are_ordered(&snapshot.asks, Side::Ask),
+            "view_ask_order_invalid",
+        );
+        invariant(
+            top.best_bid == view_best_bid,
+            "view_top_snapshot_best_bid_mismatch",
+        );
+        invariant(
+            top.best_ask == view_best_ask,
+            "view_top_snapshot_best_ask_mismatch",
+        );
+        invariant(
+            top.spread == spread(view_best_bid, view_best_ask),
+            "view_top_snapshot_spread_mismatch",
+        );
+        let view_timestamp_ms = top
+            .timestamp
+            .as_deref()
+            .and_then(|timestamp| timestamp.parse::<u64>().ok())
+            .filter(|_| top.timestamp.as_deref() == Some(snapshot.timestamp.as_str()));
+        if view_timestamp_ms.is_none() {
+            invariant(false, "view_timestamp_invalid");
+        }
+
+        if view_invariant_failed {
+            return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
+        }
+
+        let Some(view_timestamp_ms) = view_timestamp_ms else {
+            return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
+        };
+        let stale = check_freshness(
+            &mut outcome.reason_codes,
+            checked_at_ms,
+            self.freshness_limit_ms,
+            &[
+                ("view_exchange_timestamp", view_timestamp_ms),
+                ("view_top_published_at", top.published_at_ms),
+                ("view_snapshot_published_at", snapshot.published_at_ms),
+            ],
+        );
+        if stale {
+            return finish(outcome, Verdict::ViewStale, monotonic_start.elapsed());
+        }
+
+        let rest = match rest_book {
+            Some(rest) => rest,
+            None => {
+                push_reason(&mut outcome.reason_codes, "rest_unavailable");
+                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            }
+        };
+
+        if rest.asset_id != asset_id {
+            push_reason(&mut outcome.reason_codes, "rest_asset_id_mismatch");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Rest,
+                stage: "response_identity".to_owned(),
+                message: format!(
+                    "requested asset {asset_id}, response contained {}",
+                    rest.asset_id
+                ),
+            });
+            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+        }
+        let rest_timestamp_ms = match rest.timestamp.parse::<u64>() {
+            Ok(timestamp) => timestamp,
+            Err(error) => {
+                push_reason(&mut outcome.reason_codes, "rest_timestamp_invalid");
+                outcome.source_errors.push(SourceError {
+                    source: SourceKind::Rest,
+                    stage: "response_timestamp".to_owned(),
+                    message: error.to_string(),
+                });
+                return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+            }
+        };
+        let rest_hash_valid = outcome
+            .hashes
+            .rest_reported_calculated_match
+            .unwrap_or(false)
+            && !rest.hash.is_empty();
+        if !rest_hash_valid {
+            push_reason(
+                &mut outcome.reason_codes,
+                "rest_reported_hash_verification_failed",
+            );
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Rest,
+                stage: "hash_verification".to_owned(),
+                message: "reported REST hash did not equal the independently calculated hash"
+                    .to_owned(),
+            });
+            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+        }
+
+        let (rest_bids, duplicate_rest_bids) = level_map(&rest.bids);
+        let (rest_asks, duplicate_rest_asks) = level_map(&rest.asks);
+        if !duplicate_rest_bids.is_empty() || !duplicate_rest_asks.is_empty() {
+            push_reason(&mut outcome.reason_codes, "rest_duplicate_price");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Rest,
+                stage: "book_semantics".to_owned(),
+                message: "REST response contained duplicate price levels".to_owned(),
+            });
+            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+        }
+        let rest_best_bid = best_bid(&rest_bids);
+        let rest_best_ask = best_ask(&rest_asks);
+        outcome.diff.rest_best_bid = rest_best_bid;
+        outcome.diff.rest_best_ask = rest_best_ask;
+        outcome
+            .diff
+            .levels
+            .extend(diff_levels(Side::Bid, &view_bids, &rest_bids));
+        outcome
+            .diff
+            .levels
+            .extend(diff_levels(Side::Ask, &view_asks, &rest_asks));
+
+        let identity_mismatch = top.condition_id != rest.market;
+        if identity_mismatch {
+            push_reason(&mut outcome.reason_codes, "condition_id_mismatch");
+        }
+        if snapshot.timestamp != rest.timestamp {
+            push_reason(&mut outcome.reason_codes, "timestamp_mismatch");
+        }
+        if !outcome.diff.levels.is_empty() {
+            push_reason(&mut outcome.reason_codes, "full_depth_mismatch");
+        }
+        if view_best_bid != rest_best_bid {
+            push_reason(&mut outcome.reason_codes, "best_bid_mismatch");
+        }
+        if view_best_ask != rest_best_ask {
+            push_reason(&mut outcome.reason_codes, "best_ask_mismatch");
+        }
+        update_hash_relations(&mut outcome.hashes);
+        if outcome.hashes.all_three_match != Some(true) {
+            push_reason(&mut outcome.reason_codes, "view_rest_hash_mismatch");
+        }
+
+        let timestamp_delta_ms = view_timestamp_ms.abs_diff(rest_timestamp_ms);
+        outcome.timestamp_delta_ms = Some(timestamp_delta_ms);
+        if outcome.reason_codes.is_empty() {
+            return finish(outcome, Verdict::Exact, monotonic_start.elapsed());
+        }
+
+        let race_eligible = !identity_mismatch
+            && timestamp_delta_ms > 0
+            && timestamp_delta_ms <= self.race_tolerance_ms;
+        if race_eligible {
+            push_reason(&mut outcome.reason_codes, "within_race_tolerance");
+            return finish(
+                outcome,
+                Verdict::RaceInconclusive,
+                monotonic_start.elapsed(),
+            );
+        }
+        finish(outcome, Verdict::Drift, monotonic_start.elapsed())
+    }
+}
+
+fn decode_top(
+    raw_view: &RedisViewPayload,
+    outcome: &mut ValidationOutcome,
+) -> Option<ViewTopDocument> {
+    let json = match raw_view.top_json.as_deref() {
+        Some(json) => json,
+        None => {
+            push_reason(&mut outcome.reason_codes, "redis_top_missing");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Redis,
+                stage: "top_lookup".to_owned(),
+                message: "top key was absent".to_owned(),
+            });
+            return None;
+        }
+    };
+    match serde_json::from_str(json) {
+        Ok(top) => Some(top),
+        Err(error) => {
+            push_reason(&mut outcome.reason_codes, "redis_top_decode_failed");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Redis,
+                stage: "top_decode".to_owned(),
+                message: error.to_string(),
+            });
+            None
+        }
+    }
+}
+
+fn decode_snapshot(
+    raw_view: &RedisViewPayload,
+    outcome: &mut ValidationOutcome,
+) -> Option<ViewSnapshotDocument> {
+    let json = match raw_view.snapshot_json.as_deref() {
+        Some(json) => json,
+        None => {
+            push_reason(&mut outcome.reason_codes, "redis_snapshot_missing");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Redis,
+                stage: "snapshot_lookup".to_owned(),
+                message: "Synced top had no snapshot".to_owned(),
+            });
+            return None;
+        }
+    };
+    match serde_json::from_str(json) {
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => {
+            push_reason(&mut outcome.reason_codes, "redis_snapshot_decode_failed");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Redis,
+                stage: "snapshot_decode".to_owned(),
+                message: error.to_string(),
+            });
+            None
+        }
+    }
+}
+
+fn duration_ms(duration: Duration, field: &'static str) -> Result<u64, ValidatorConfigError> {
+    u64::try_from(duration.as_millis())
+        .map_err(|_| ValidatorConfigError::DurationTooLarge { field })
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+fn finish(
+    mut outcome: ValidationOutcome,
+    verdict: Verdict,
+    elapsed: Duration,
+) -> ValidationOutcome {
+    outcome.verdict = verdict;
+    outcome.severity = match verdict {
+        Verdict::Exact => Severity::Info,
+        Verdict::ViewDirty | Verdict::RaceInconclusive => Severity::Warning,
+        Verdict::ViewStale | Verdict::Unavailable => Severity::Error,
+        Verdict::Drift => Severity::Critical,
+    };
+    outcome.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    outcome
+}
+
+fn update_hash_relations(hashes: &mut HashComparison) {
+    hashes.view_top_snapshot_match = pair_equal(&hashes.view_top_hash, &hashes.view_snapshot_hash);
+    hashes.rest_reported_calculated_match =
+        pair_equal(&hashes.rest_reported_hash, &hashes.rest_calculated_hash);
+    hashes.view_rest_reported_match = pair_equal(&hashes.view_top_hash, &hashes.rest_reported_hash);
+    hashes.view_rest_calculated_match =
+        pair_equal(&hashes.view_top_hash, &hashes.rest_calculated_hash);
+    hashes.all_three_match = match (
+        hashes.view_top_hash.as_deref(),
+        hashes.rest_reported_hash.as_deref(),
+        hashes.rest_calculated_hash.as_deref(),
+    ) {
+        (Some(view), Some(reported), Some(calculated)) => {
+            Some(view == reported && reported == calculated)
+        }
+        _ => None,
+    };
+}
+
+fn pair_equal(left: &Option<String>, right: &Option<String>) -> Option<bool> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left == right),
+        _ => None,
+    }
+}
+
+fn push_reason(reasons: &mut Vec<String>, reason: &str) {
+    if !reasons.iter().any(|existing| existing == reason) {
+        reasons.push(reason.to_owned());
+    }
+}
+
+fn level_map(levels: &[BookLevel]) -> (BTreeMap<Price, Size>, Vec<Price>) {
+    let mut map = BTreeMap::new();
+    let mut duplicates = Vec::new();
+    for level in levels {
+        if map.insert(level.price, level.size).is_some() {
+            duplicates.push(level.price);
+        }
+    }
+    (map, duplicates)
+}
+
+fn levels_are_ordered(levels: &[BookLevel], side: Side) -> bool {
+    levels.windows(2).all(|pair| match side {
+        Side::Bid => pair[0].price > pair[1].price,
+        Side::Ask => pair[0].price < pair[1].price,
+    })
+}
+
+fn best_bid(levels: &BTreeMap<Price, Size>) -> Option<BookLevel> {
+    levels
+        .last_key_value()
+        .map(|(&price, &size)| BookLevel { price, size })
+}
+
+fn best_ask(levels: &BTreeMap<Price, Size>) -> Option<BookLevel> {
+    levels
+        .first_key_value()
+        .map(|(&price, &size)| BookLevel { price, size })
+}
+
+fn spread(bid: Option<BookLevel>, ask: Option<BookLevel>) -> Option<Price> {
+    let bid = bid?.price.as_scaled();
+    let ask = ask?.price.as_scaled();
+    Price::from_scaled(ask.checked_sub(bid)?).ok()
+}
+
+fn diff_levels(
+    side: Side,
+    view: &BTreeMap<Price, Size>,
+    rest: &BTreeMap<Price, Size>,
+) -> Vec<LevelDifference> {
+    let prices = view
+        .keys()
+        .chain(rest.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    prices
+        .into_iter()
+        .filter_map(|price| {
+            let view_size = view.get(&price);
+            let rest_size = rest.get(&price);
+            (view_size != rest_size).then(|| LevelDifference {
+                side,
+                price: price.to_string(),
+                view_size: view_size.map(ToString::to_string),
+                rest_size: rest_size.map(ToString::to_string),
+            })
+        })
+        .collect()
+}
+
+fn check_freshness(
+    reasons: &mut Vec<String>,
+    checked_at_ms: u64,
+    limit_ms: u64,
+    values: &[(&str, u64)],
+) -> bool {
+    let mut stale = false;
+    for &(name, timestamp) in values {
+        let suffix = if timestamp > checked_at_ms {
+            Some("in_future")
+        } else if checked_at_ms - timestamp > limit_ms {
+            Some("stale")
+        } else {
+            None
+        };
+        if let Some(suffix) = suffix {
+            stale = true;
+            push_reason(reasons, &format!("{name}_{suffix}"));
+        }
+    }
+    stale
+}

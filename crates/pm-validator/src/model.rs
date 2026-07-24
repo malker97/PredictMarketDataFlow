@@ -1,0 +1,254 @@
+use pm_core::types::{BookLevel, Price};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Redis materialized-view schema understood by this validator.
+pub const VIEW_SCHEMA_VERSION: u8 = 1;
+
+/// Synchronization state carried by the Redis top document.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum ViewSyncState {
+    Synced,
+    Dirty,
+    Resyncing,
+}
+
+/// Redis top document consumed independently from `pm-marketdata`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ViewTopDocument {
+    pub schema_version: u8,
+    pub view_version: u64,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub timestamp: Option<String>,
+    pub published_at_ms: u64,
+    pub sync_state: ViewSyncState,
+    pub sync_reason: Option<Value>,
+    pub dirty_for_ms: Option<u64>,
+    pub last_verified_hash: Option<String>,
+    pub best_bid: Option<BookLevel>,
+    pub best_ask: Option<BookLevel>,
+    pub spread: Option<Price>,
+}
+
+/// Redis full snapshot document consumed only after its top passes the Synced gate.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ViewSnapshotDocument {
+    pub schema_version: u8,
+    pub view_version: u64,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub timestamp: String,
+    pub published_at_ms: u64,
+    pub sync_state: ViewSyncState,
+    pub last_verified_hash: String,
+    pub bids: Vec<BookLevel>,
+    pub asks: Vec<BookLevel>,
+}
+
+/// One mutually exclusive validator result.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verdict {
+    Exact,
+    Drift,
+    ViewDirty,
+    ViewStale,
+    Unavailable,
+    RaceInconclusive,
+}
+
+/// Operational severity kept separate from verdict semantics.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+/// Side associated with a full-depth difference.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Bid,
+    Ask,
+}
+
+/// One price present with a different size, or missing from one source.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct LevelDifference {
+    pub side: Side,
+    pub price: String,
+    pub view_size: Option<String>,
+    pub rest_size: Option<String>,
+}
+
+/// Complete cross-source and view-internal top/depth diagnostics.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct BookDiff {
+    pub levels: Vec<LevelDifference>,
+    pub view_top_best_bid: Option<BookLevel>,
+    pub view_snapshot_best_bid: Option<BookLevel>,
+    pub rest_best_bid: Option<BookLevel>,
+    pub view_top_best_ask: Option<BookLevel>,
+    pub view_snapshot_best_ask: Option<BookLevel>,
+    pub rest_best_ask: Option<BookLevel>,
+}
+
+/// Values and pairwise results for the required hash comparison.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct HashComparison {
+    pub view_top_hash: Option<String>,
+    pub view_snapshot_hash: Option<String>,
+    pub rest_reported_hash: Option<String>,
+    pub rest_calculated_hash: Option<String>,
+    pub view_top_snapshot_match: Option<bool>,
+    pub rest_reported_calculated_match: Option<bool>,
+    pub view_rest_reported_match: Option<bool>,
+    pub view_rest_calculated_match: Option<bool>,
+    pub all_three_match: Option<bool>,
+}
+
+/// External source named in an availability diagnostic.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SourceKind {
+    Redis,
+    Rest,
+}
+
+/// Structured transport, decoding, or reference-integrity failure.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SourceError {
+    pub source: SourceKind,
+    pub stage: String,
+    pub message: String,
+}
+
+/// Result before append-only history metadata is attached.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ValidationOutcome {
+    pub asset_id: String,
+    pub started_at_ms: u64,
+    pub checked_at_ms: u64,
+    pub elapsed_ms: u64,
+    pub verdict: Verdict,
+    pub severity: Severity,
+    pub reason_codes: Vec<String>,
+    pub timestamp_delta_ms: Option<u64>,
+    pub race_tolerance_ms: u64,
+    pub view_sync_state: Option<ViewSyncState>,
+    pub view_sync_reason: Option<Value>,
+    pub view_version: Option<u64>,
+    pub view_timestamp: Option<String>,
+    pub view_published_at_ms: Option<u64>,
+    pub rest_timestamp: Option<String>,
+    pub hashes: HashComparison,
+    pub diff: BookDiff,
+    pub source_errors: Vec<SourceError>,
+}
+
+/// How the current verdict relates to the preceding verdict for this asset.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StateTransition {
+    Started,
+    Continued,
+    Changed,
+    Recovered,
+}
+
+/// Continuous-state metadata carried by every append-only event.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct StateContinuity {
+    pub transition: StateTransition,
+    pub state_first_seen_at_ms: u64,
+    pub state_duration_ms: u64,
+    pub consecutive_checks: u64,
+    pub previous_verdict: Option<Verdict>,
+    pub previous_state_first_seen_at_ms: Option<u64>,
+    pub previous_state_duration_ms: Option<u64>,
+    pub recovered_from: Option<Verdict>,
+    pub recovered_at_ms: Option<u64>,
+}
+
+/// One validation JSONL record. Every check receives a unique run-local ID.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ValidationEvent {
+    pub record_type: String,
+    pub run_id: String,
+    pub event_id: String,
+    pub sequence: u64,
+    pub round: u64,
+    pub continuity: StateContinuity,
+    #[serde(flatten)]
+    pub outcome: ValidationOutcome,
+}
+
+/// Explicit counters for all five primary results plus race inconclusive.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct VerdictCounts {
+    pub exact: u64,
+    pub drift: u64,
+    pub view_dirty: u64,
+    pub view_stale: u64,
+    pub unavailable: u64,
+    pub race_inconclusive: u64,
+}
+
+impl VerdictCounts {
+    pub(crate) fn increment(&mut self, verdict: Verdict) {
+        match verdict {
+            Verdict::Exact => self.exact = self.exact.saturating_add(1),
+            Verdict::Drift => self.drift = self.drift.saturating_add(1),
+            Verdict::ViewDirty => self.view_dirty = self.view_dirty.saturating_add(1),
+            Verdict::ViewStale => self.view_stale = self.view_stale.saturating_add(1),
+            Verdict::Unavailable => self.unavailable = self.unavailable.saturating_add(1),
+            Verdict::RaceInconclusive => {
+                self.race_inconclusive = self.race_inconclusive.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Machine-readable soak acceptance result.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SoakAssessment {
+    pub criterion: String,
+    pub non_resync_true_drift_count: u64,
+    pub pass: bool,
+}
+
+/// Periodic or final cumulative report for one process run.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReportKind {
+    Periodic,
+    Final,
+}
+
+/// Cumulative summary written to JSONL and stdout.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SummaryReport {
+    pub record_type: String,
+    pub report_kind: ReportKind,
+    pub run_id: String,
+    pub started_at_ms: u64,
+    pub generated_at_ms: u64,
+    pub elapsed_ms: u64,
+    pub rounds_completed: u64,
+    pub asset_count: usize,
+    pub total_checks: u64,
+    pub counts: VerdictCounts,
+    pub exact_rate: f64,
+    pub true_drift_checks: u64,
+    pub true_drift_episodes: u64,
+    pub longest_true_drift_ms: u64,
+    pub first_true_drift_at_ms: Option<u64>,
+    pub last_true_drift_at_ms: Option<u64>,
+    pub current_true_drift_assets: Vec<String>,
+    pub current_verdicts: std::collections::BTreeMap<String, Verdict>,
+    pub soak: SoakAssessment,
+}

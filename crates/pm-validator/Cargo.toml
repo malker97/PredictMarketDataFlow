@@ -1,0 +1,18 @@
+[package]
+name = "pm-validator"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pm-validator"
+path = "src/main.rs"
+
+[dependencies]
+pm-core = { path = "../pm-core" }
+pm-orderbook = { path = "../pm-orderbook" }
+redis = { version = "0.27.6", features = ["tokio-comp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full", "test-util"] }
