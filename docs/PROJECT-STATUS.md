@@ -61,16 +61,18 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T1.1e | f40d6db | 保留 last-trade wire spelling 与 Metrics v1 兼容性 |
 | T1.3c | 3a25978 | resync recovery queue + hash cutoff + 事务 replay（回放失败 67→29）|
 | T3.1b | b339808 | `[race,freshness]` 方向性 view-lag 归 `VIEW_STALE`；未来 REST fail closed |
+| T1.3d | 2992422 | recovery control-event fences：迟到 REST/WS handoff + tick metadata proof |
 
 ### 进行中
-- 无（T3.1b 已提交；下一项是 T1.3d recovery control races）。
+- 无（T1.3d 已提交；下一项是 T3.1c validator freshness dimensions）。
 
 ### 待派发（队列，顺序执行避免同仓并发冲突）
-- **T1.3d**（T1.3c 审查发现）：WS snapshot 抢先完成/迟到 REST race，以及 recovery
-  窗口 tick-size 丢失。卡：`docs/tasks/T1.3d-resync-control-event-races.md`；独立任务，未混入 T1.3c。
 - **T3.1c**（T3.1b 审查发现）：validator 需拆分 exchange-age 与 publication-age
   freshness；单阈值与 60s publisher heartbeat 语义不一致。卡：
   `docs/tasks/T3.1c-validator-freshness-dimensions.md`。
+- **T1.3e**（T1.3d 审查发现）：为 resync attempt 加 generation/owner token，防止未来
+  多 worker/API caller 下的 ABA；当前 daemon 单 worker + per-asset dedupe 约束下不可达。卡：
+  `docs/tasks/T1.3e-resync-attempt-ownership.md`。
 - **（新，未建卡）观测缺口 bug #4**：JSONL v1 缺 live apply/resync journal，无法把 live 计数映射回物理行。T3.2a 报告。低优先，M1 非必需。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
@@ -88,13 +90,13 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T1.3d recovery control race**：WS snapshot 抢先完成后，迟到 REST response 可把健康
-   book 再打 Dirty；tick-size change 在 Dirty/Resyncing 尚未进入 recovery fence。已另卡。
-2. **T3.1c validator freshness 时钟域**：exchange timestamp 与 top/snapshot
+1. **T3.1c validator freshness 时钟域**：exchange timestamp 与 top/snapshot
    `published_at_ms` 仍共用一个阈值；与 60s publisher heartbeat 的默认契约不一致。已另卡。
+2. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+   未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
 3. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
 4. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
-   →29 by T1.3c）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
+   →29 by T1.3c；T1.3d 不变）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
    不含 live attempt/apply journal，剩余项不能全部映射回生产 in-flight 区间。
 
 ## 8. 后续里程碑（不在 M1）
