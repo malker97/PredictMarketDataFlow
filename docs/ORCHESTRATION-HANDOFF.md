@@ -33,16 +33,19 @@
 ## 剩余任务队列（按序）
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
-T2.4d `9e24e09`、T3.5 `870857f`。T1.3c 同一录制回放
-`hash_failed 67→29`；T3.1b/T1.3d/T3.1c 保持 29 不变，完整离线门禁与 172 tests 全绿。
-这些本地修复与 dashboard 尚未部署到 VM，不能据此宣称新 soak 原始 DRIFT 已归零或
-control-event race 已在生产 soak 验证。
+T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d（本提交）。T3.1d 后
+workspace 200 tests 与离线门禁全绿；同一录制回放 `39912/34/3822` 不变。T1.3f/T3.1d 已
+部署到 VM，strict validator 不再允许 stale/缺覆盖产生 false PASS。
 
-1. **T3.2c 干净 soak 跑满 24h** — VM 已部署三项 binary，daily-temperature stopped；
-   crypto-hourly 为 BTC/ETH，validator 从 catalog 动态取 24 assets，阈值为
-   `8000/150000/5000ms`。正式窗口从 `2026-07-24T07:49:23Z` 开始，首个 summary
-   raw DRIFT=0 且 `non_resync_true_drift_count=0`。必须继续跑满，不要把 PASS-SO-FAR 当终验。
-2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+1. **T2.3c periodic REST audit + repair** — strict validator 在同 timestamp 捕获持续
+   full-depth/hash mismatch；实现双采样 persistent reference、fail-closed、并发 fence 与主动
+   resync。卡：`docs/tasks/T2.3c-periodic-rest-audit-repair.md`。
+2. **T3.5a dashboard truth rendering** — 修 REST depth 方向、Dirty retained snapshot、跨
+   asset stale UI 与 catalog rollover。卡：`docs/tasks/T3.5a-dashboard-truth-rendering.md`。
+3. **T3.2c 干净 soak 跑满 24h** — 当前 strict 窗口从
+   `2026-07-24T08:59:36Z` 起并绑定 `1784883576466-25841`，但第 7 轮已有 raw
+   DRIFT/MISMATCH，永久不合格。完成 repair 后归档并重置，不要把任意早期 PASS-SO-FAR 当终验。
+4. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 
@@ -66,4 +69,5 @@ ssh zhengmao@192.168.50.110 'cd ~/polymarket && ~/.cargo/bin/cargo build --relea
 systemd unit 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；开机自启需操作员显式 `systemctl add-wants`。
 
 ## 验收总标准（M1 完成的定义）
-见 `docs/PROJECT-STATUS.md` §4。核心：24h soak `non_resync_true_drift_count == 0` + 全部测试通过 + 根因回归覆盖 + 两地 mirror 部署跑通。
+见 `docs/PROJECT-STATUS.md` §4。核心：24h soak raw/cumulative DRIFT=0、latest catalog round
+100% raw-reconciled content-exact + 全部测试通过 + 根因回归覆盖 + 两地 mirror 部署跑通。

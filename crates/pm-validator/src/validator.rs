@@ -8,9 +8,9 @@ use thiserror::Error;
 
 use crate::clients::{RedisViewPayload, RedisViewReader, RestBookReader};
 use crate::model::{
-    BookDiff, HashComparison, LevelDifference, Severity, Side, SourceError, SourceKind,
-    ValidationInspection, ValidationOutcome, Verdict, ViewSnapshotDocument, ViewSyncState,
-    ViewTopDocument, VIEW_SCHEMA_VERSION,
+    BookDiff, ContentComparison, HashComparison, LevelDifference, Severity, Side, SourceError,
+    SourceKind, ValidationInspection, ValidationOutcome, Verdict, ViewSnapshotDocument,
+    ViewSyncState, ViewTopDocument, VIEW_SCHEMA_VERSION,
 };
 
 /// Default maximum age for the view's exchange timestamp.
@@ -155,6 +155,7 @@ where
             checked_at_ms,
             elapsed_ms: 0,
             verdict: Verdict::Unavailable,
+            content_comparison: ContentComparison::NotComparable,
             severity: Severity::Error,
             reason_codes: Vec::new(),
             timestamp_delta_ms: None,
@@ -390,9 +391,7 @@ where
                 ("view_snapshot_published_at", snapshot.published_at_ms),
             ],
         );
-        if exchange_stale || publication_stale {
-            return completed!(outcome, Verdict::ViewStale, monotonic_start.elapsed());
-        }
+        let view_stale = exchange_stale || publication_stale;
 
         let rest = match rest_book {
             Some(rest) => rest,
@@ -484,7 +483,8 @@ where
         if identity_mismatch {
             push_reason(&mut outcome.reason_codes, "condition_id_mismatch");
         }
-        if snapshot.timestamp != rest.timestamp {
+        let timestamps_match = snapshot.timestamp == rest.timestamp;
+        if !timestamps_match {
             push_reason(&mut outcome.reason_codes, "timestamp_mismatch");
         }
         if !outcome.diff.levels.is_empty() {
@@ -503,13 +503,43 @@ where
 
         let timestamp_delta_ms = view_timestamp_ms.abs_diff(rest_timestamp_ms);
         outcome.timestamp_delta_ms = Some(timestamp_delta_ms);
-        if outcome.reason_codes.is_empty() {
-            return completed!(outcome, Verdict::Exact, monotonic_start.elapsed());
+
+        if identity_mismatch {
+            return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
         }
 
-        let race_eligible = !identity_mismatch
-            && timestamp_delta_ms > 0
-            && timestamp_delta_ms <= self.race_tolerance_ms;
+        if timestamps_match {
+            let content_mismatch = !outcome.diff.levels.is_empty()
+                || view_best_bid != rest_best_bid
+                || view_best_ask != rest_best_ask
+                || outcome.hashes.all_three_match != Some(true);
+            outcome.content_comparison = if content_mismatch {
+                ContentComparison::Mismatch
+            } else {
+                ContentComparison::Exact
+            };
+            if content_mismatch {
+                return completed!(outcome, Verdict::Drift, monotonic_start.elapsed());
+            }
+            return completed!(
+                outcome,
+                if view_stale {
+                    Verdict::ViewStale
+                } else {
+                    Verdict::Exact
+                },
+                monotonic_start.elapsed(),
+            );
+        }
+
+        // Different exchange timestamps are not content-comparable. Preserve the established
+        // fail-closed freshness verdict (including future clock domains) before applying the
+        // narrower cross-source race classification.
+        if view_stale {
+            return completed!(outcome, Verdict::ViewStale, monotonic_start.elapsed());
+        }
+
+        let race_eligible = timestamp_delta_ms > 0 && timestamp_delta_ms <= self.race_tolerance_ms;
         if race_eligible {
             push_reason(&mut outcome.reason_codes, "within_race_tolerance");
             return completed!(
@@ -518,8 +548,7 @@ where
                 monotonic_start.elapsed(),
             );
         }
-        let view_lags_within_exchange_freshness_gap = !identity_mismatch
-            && view_timestamp_ms < rest_timestamp_ms
+        let view_lags_within_exchange_freshness_gap = view_timestamp_ms < rest_timestamp_ms
             && timestamp_delta_ms > self.race_tolerance_ms
             && timestamp_delta_ms <= self.exchange_freshness_limit_ms;
         if view_lags_within_exchange_freshness_gap {

@@ -386,7 +386,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 cli.publication_freshness,
             )
             .await?;
-            cli.assets = reader.read_assets().await?;
+            match reader.read_assets().await {
+                Ok(assets) => cli.assets = assets,
+                Err(error) => {
+                    eprintln!(
+                        "pm-validator: initial catalog read failed; first round will remain fail-closed until refresh succeeds: {error}"
+                    );
+                }
+            }
             Some(reader)
         }
         None => None,
@@ -430,23 +437,43 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 break;
             }
             _ = validation_tick.tick() => {
+                let mut catalog_refresh_succeeded = catalog_reader.is_none();
                 if let Some(reader) = catalog_reader.as_mut() {
                     match reader.read_assets().await {
-                        Ok(assets) => cli.assets = assets,
+                        Ok(assets) => {
+                            cli.assets = assets;
+                            catalog_refresh_succeeded = true;
+                        }
                         Err(error) => {
                             eprintln!("pm-validator: catalog refresh failed; retaining last valid asset set: {error}");
                         }
                     }
                 }
-                rounds_completed = rounds_completed.saturating_add(1);
-                for asset_id in &cli.assets {
+                let round = rounds_completed.saturating_add(1);
+                let expected_assets = cli.assets.clone();
+                history.begin_round(
+                    round,
+                    unix_timestamp_ms(),
+                    expected_assets.clone(),
+                    catalog_refresh_succeeded,
+                );
+                for asset_id in &expected_assets {
                     let outcome = validator.validate_asset(asset_id).await;
-                    let event = history.record(rounds_completed, outcome);
+                    let event = history.record(round, outcome);
                     jsonl.write_record(&event)?;
                 }
+                let _ = history.complete_round(round, unix_timestamp_ms());
+                rounds_completed = round;
                 if cli.once {
                     break;
                 }
+                let report = history.summary(
+                    unix_timestamp_ms(),
+                    rounds_completed,
+                    ReportKind::Periodic,
+                );
+                jsonl.write_record(&report)?;
+                write_summary_stdout(&report)?;
             }
             _ = summary_tick.tick() => {
                 let report = history.summary(

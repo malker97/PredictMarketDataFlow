@@ -13,10 +13,10 @@ pub use clients::{
     RestBookReadError, RestBookReadFuture, RestBookReader,
 };
 pub use model::{
-    BookDiff, HashComparison, LevelDifference, ReportKind, Severity, Side, SoakAssessment,
-    SourceError, SourceKind, StateContinuity, StateTransition, SummaryReport, ValidationEvent,
-    ValidationInspection, ValidationOutcome, Verdict, VerdictCounts, ViewSnapshotDocument,
-    ViewSyncState, ViewTopDocument, VIEW_SCHEMA_VERSION,
+    BookDiff, ContentComparison, HashComparison, LevelDifference, ReportKind, RoundCoverage,
+    Severity, Side, SoakAssessment, SourceError, SourceKind, StateContinuity, StateTransition,
+    SummaryReport, ValidationEvent, ValidationInspection, ValidationOutcome, Verdict,
+    VerdictCounts, ViewSnapshotDocument, ViewSyncState, ViewTopDocument, VIEW_SCHEMA_VERSION,
 };
 pub use report::{HistoryTracker, JsonlWriteError, JsonlWriter};
 pub use validator::{

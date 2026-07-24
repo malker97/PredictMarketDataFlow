@@ -8,10 +8,11 @@ use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_orderbook::generate_orderbook_summary_hash;
 use pm_validator::{
-    HistoryTracker, JsonlWriter, MirrorValidator, RedisReadError, RedisViewPayload,
-    RedisViewReadFuture, RedisViewReader, ReportKind, RestBookReadError, RestBookReadFuture,
-    RestBookReader, StateTransition, ValidatorConfig, ValidatorConfigError, Verdict,
-    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS,
+    ContentComparison, HistoryTracker, JsonlWriter, MirrorValidator, RedisReadError,
+    RedisViewPayload, RedisViewReadFuture, RedisViewReader, ReportKind, RestBookReadError,
+    RestBookReadFuture, RestBookReader, StateTransition, SummaryReport, ValidationOutcome,
+    ValidatorConfig, ValidatorConfigError, Verdict, DEFAULT_EXCHANGE_FRESHNESS_MS,
+    DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS,
 };
 use serde_json::{json, Value};
 
@@ -120,6 +121,14 @@ fn signed_book(timestamp: u64, bid_size: &str) -> OrderBookResponse {
     book
 }
 
+fn signed_multilevel_book(timestamp: u64) -> OrderBookResponse {
+    let mut book = signed_book(timestamp, "9");
+    book.bids.push(level("0.48", "4"));
+    book.asks.push(level("0.52", "6"));
+    book.hash = generate_orderbook_summary_hash(&book).expect("test REST book must be hashable");
+    book
+}
+
 fn synced_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPayload {
     let mut bids = book.bids.clone();
     bids.sort_by_key(|level| Reverse(level.price));
@@ -210,6 +219,55 @@ fn change_view_bid_size(view: &mut RedisViewPayload, size: &str) {
     view.snapshot_json = Some(snapshot.to_string());
 }
 
+fn change_view_deep_bid_size(view: &mut RedisViewPayload, size: &str) {
+    let mut snapshot: Value =
+        serde_json::from_str(view.snapshot_json.as_deref().expect("snapshot exists"))
+            .expect("valid snapshot");
+    snapshot["bids"][1]["size"] = json!(size);
+    view.snapshot_json = Some(snapshot.to_string());
+}
+
+fn outcome_for_asset(
+    template: &ValidationOutcome,
+    asset_id: &str,
+    checked_at_ms: u64,
+    verdict: Verdict,
+    content_comparison: ContentComparison,
+) -> ValidationOutcome {
+    let mut outcome = template.clone();
+    outcome.asset_id = asset_id.to_owned();
+    outcome.started_at_ms = checked_at_ms;
+    outcome.checked_at_ms = checked_at_ms;
+    outcome.verdict = verdict;
+    outcome.content_comparison = content_comparison;
+    outcome
+}
+
+fn record_round(
+    history: &mut HistoryTracker,
+    round: u64,
+    expected_assets: &[&str],
+    outcomes: Vec<ValidationOutcome>,
+    catalog_refresh_succeeded: bool,
+) -> u64 {
+    let started_at_ms = 20_000 + round * 1_000;
+    let completed_at_ms = started_at_ms + 100;
+    history.begin_round(
+        round,
+        started_at_ms,
+        expected_assets
+            .iter()
+            .map(|asset| (*asset).to_owned())
+            .collect(),
+        catalog_refresh_succeeded,
+    );
+    for outcome in outcomes {
+        history.record(round, outcome);
+    }
+    let _ = history.complete_round(round, completed_at_ms);
+    completed_at_ms
+}
+
 #[tokio::test]
 async fn injected_exact_requires_full_depth_top_and_three_way_hash_agreement() {
     let book = signed_book(10_000, "9");
@@ -218,6 +276,7 @@ async fn injected_exact_requires_full_depth_top_and_three_way_hash_agreement() {
         .await;
 
     assert_eq!(outcome.verdict, Verdict::Exact);
+    assert_eq!(outcome.content_comparison, ContentComparison::Exact);
     assert!(outcome.reason_codes.is_empty());
     assert!(outcome.diff.levels.is_empty());
     assert_eq!(
@@ -264,6 +323,7 @@ async fn injected_drift_marks_synced_but_different_view_as_critical() {
         .await;
 
     assert_eq!(outcome.verdict, Verdict::Drift);
+    assert_eq!(outcome.content_comparison, ContentComparison::Mismatch);
     assert!(outcome
         .reason_codes
         .iter()
@@ -281,6 +341,7 @@ async fn injected_view_dirty_preserves_daemon_self_knowledge() {
         .await;
 
     assert_eq!(outcome.verdict, Verdict::ViewDirty);
+    assert_eq!(outcome.content_comparison, ContentComparison::NotComparable);
     assert!(outcome
         .reason_codes
         .iter()
@@ -309,10 +370,78 @@ async fn injected_view_stale_is_not_mislabeled_as_drift() {
         .await;
 
     assert_eq!(outcome.verdict, Verdict::ViewStale);
+    assert_eq!(outcome.content_comparison, ContentComparison::Exact);
     assert!(outcome
         .reason_codes
         .iter()
         .any(|reason| reason.ends_with("_stale")));
+}
+
+#[tokio::test]
+async fn stale_same_timestamp_still_performs_an_exact_full_depth_comparison() {
+    let book = signed_multilevel_book(1_000);
+    let outcome =
+        validator_with_freshness(Ok(synced_view(&book, 9_950)), Ok(book), 2_000, 1_000, 200)
+            .validate_asset_at(ASSET, 10_000)
+            .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewStale);
+    assert_eq!(outcome.content_comparison, ContentComparison::Exact);
+    assert!(outcome.diff.levels.is_empty());
+    assert_eq!(outcome.hashes.all_three_match, Some(true));
+    assert_eq!(
+        outcome.diff.view_snapshot_best_bid,
+        outcome.diff.rest_best_bid
+    );
+    assert_eq!(
+        outcome.diff.view_snapshot_best_ask,
+        outcome.diff.rest_best_ask
+    );
+}
+
+#[tokio::test]
+async fn stale_same_timestamp_deep_level_difference_is_content_mismatch() {
+    let book = signed_multilevel_book(1_000);
+    let mut view = synced_view(&book, 9_950);
+    change_view_deep_bid_size(&mut view, "7");
+    let outcome = validator_with_freshness(Ok(view), Ok(book), 2_000, 1_000, 200)
+        .validate_asset_at(ASSET, 10_000)
+        .await;
+
+    assert_eq!(outcome.verdict, Verdict::Drift);
+    assert_eq!(outcome.content_comparison, ContentComparison::Mismatch);
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "full_depth_mismatch"));
+    assert_eq!(outcome.diff.levels.len(), 1);
+    assert_eq!(outcome.diff.levels[0].price, "0.48");
+    assert_eq!(outcome.diff.levels[0].view_size.as_deref(), Some("7"));
+    assert_eq!(outcome.diff.levels[0].rest_size.as_deref(), Some("4"));
+}
+
+#[tokio::test]
+async fn stale_view_cannot_hide_an_unverifiable_rest_hash() {
+    let valid_book = signed_multilevel_book(1_000);
+    let mut invalid_rest = valid_book.clone();
+    invalid_rest.hash = "not-the-calculated-hash".to_owned();
+    let outcome = validator_with_freshness(
+        Ok(synced_view(&valid_book, 9_950)),
+        Ok(invalid_rest),
+        2_000,
+        1_000,
+        200,
+    )
+    .validate_asset_at(ASSET, 10_000)
+    .await;
+
+    assert_eq!(outcome.verdict, Verdict::Unavailable);
+    assert_eq!(outcome.content_comparison, ContentComparison::NotComparable);
+    assert_eq!(outcome.hashes.rest_reported_calculated_match, Some(false));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_reported_hash_verification_failed"));
 }
 
 #[test]
@@ -585,6 +714,7 @@ async fn injected_race_inconclusive_requires_nonzero_timestamp_delta_inside_wind
     .await;
 
     assert_eq!(outcome.verdict, Verdict::RaceInconclusive);
+    assert_eq!(outcome.content_comparison, ContentComparison::NotComparable);
     assert_eq!(outcome.timestamp_delta_ms, Some(100));
     assert!(outcome
         .reason_codes
@@ -767,7 +897,410 @@ async fn internally_unverifiable_rest_reference_is_unavailable_not_daemon_drift(
     .await;
 
     assert_eq!(outcome.verdict, Verdict::Unavailable);
+    assert_eq!(outcome.content_comparison, ContentComparison::NotComparable);
     assert_eq!(outcome.hashes.rest_reported_calculated_match, Some(false));
+}
+
+#[tokio::test]
+async fn legacy_validation_outcome_without_content_field_defaults_fail_closed() {
+    let book = signed_book(10_000, "9");
+    let outcome = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(outcome.content_comparison, ContentComparison::Exact);
+
+    let mut legacy = serde_json::to_value(outcome).expect("outcome serializes");
+    legacy
+        .as_object_mut()
+        .expect("outcome is an object")
+        .remove("content_comparison");
+    let decoded: ValidationOutcome =
+        serde_json::from_value(legacy).expect("legacy outcome remains readable");
+
+    assert_eq!(decoded.content_comparison, ContentComparison::NotComparable);
+}
+
+#[test]
+fn legacy_summary_without_round_coverage_cannot_gain_strict_evidence() {
+    let history = HistoryTracker::new("legacy-summary", 10_000);
+    let summary = history.summary(11_000, 0, ReportKind::Final);
+    let mut legacy = serde_json::to_value(summary).expect("summary serializes");
+    let object = legacy.as_object_mut().expect("summary is an object");
+    object.remove("latest_round");
+    object
+        .get_mut("soak")
+        .and_then(Value::as_object_mut)
+        .expect("soak is an object")
+        .remove("drift_free");
+
+    let decoded: SummaryReport =
+        serde_json::from_value(legacy).expect("legacy summary remains readable");
+
+    assert!(decoded.latest_round.is_none());
+    assert!(!decoded.soak.drift_free);
+    assert!(!decoded.soak.pass);
+}
+
+#[tokio::test]
+async fn latest_catalog_round_requires_every_asset_to_be_content_exact() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("complete-round", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1", "asset-2", "asset-3"],
+        vec![
+            outcome_for_asset(
+                &exact,
+                "asset-1",
+                21_001,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+            outcome_for_asset(
+                &exact,
+                "asset-2",
+                21_002,
+                Verdict::ViewStale,
+                ContentComparison::Exact,
+            ),
+            outcome_for_asset(
+                &exact,
+                "asset-3",
+                21_003,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+        ],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert_eq!(
+        coverage.expected_asset_ids,
+        vec!["asset-1", "asset-2", "asset-3"]
+    );
+    assert_eq!(coverage.expected_asset_count, 3);
+    assert_eq!(coverage.checked_asset_count, 3);
+    assert_eq!(coverage.content_comparable_asset_count, 3);
+    assert_eq!(coverage.content_exact_asset_count, 3);
+    assert_eq!(coverage.content_mismatch_asset_count, 0);
+    assert!(coverage.missing_asset_ids.is_empty());
+    assert!(coverage.non_comparable_asset_ids.is_empty());
+    assert!(coverage.mismatch_asset_ids.is_empty());
+    assert!(coverage.complete);
+    assert!(coverage.all_catalog_assets_content_comparable);
+    assert!(coverage.all_catalog_assets_content_exact);
+    assert!(summary.soak.pass);
+}
+
+#[tokio::test]
+async fn duplicate_asset_result_permanently_invalidates_round_coverage() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("duplicate-round", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1"],
+        vec![
+            outcome_for_asset(
+                &exact,
+                "asset-1",
+                21_001,
+                Verdict::ViewDirty,
+                ContentComparison::NotComparable,
+            ),
+            outcome_for_asset(
+                &exact,
+                "asset-1",
+                21_002,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+        ],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert_eq!(coverage.checked_asset_count, 1);
+    assert_eq!(coverage.duplicate_asset_ids, vec!["asset-1"]);
+    assert_eq!(coverage.non_comparable_asset_ids, vec!["asset-1"]);
+    assert!(!coverage.complete);
+    assert!(!coverage.all_catalog_assets_content_comparable);
+    assert!(!coverage.all_catalog_assets_content_exact);
+    assert!(!summary.soak.pass);
+}
+
+#[tokio::test]
+async fn dirty_assets_make_latest_catalog_round_incomplete_for_proof() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("dirty-round", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1", "asset-2", "asset-3"],
+        vec![
+            outcome_for_asset(
+                &exact,
+                "asset-1",
+                21_001,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+            outcome_for_asset(
+                &exact,
+                "asset-2",
+                21_002,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+            outcome_for_asset(
+                &exact,
+                "asset-3",
+                21_003,
+                Verdict::ViewDirty,
+                ContentComparison::NotComparable,
+            ),
+        ],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert_eq!(coverage.expected_asset_count, 3);
+    assert_eq!(coverage.checked_asset_count, 3);
+    assert_eq!(coverage.content_comparable_asset_count, 2);
+    assert_eq!(coverage.content_exact_asset_count, 2);
+    assert_eq!(coverage.content_mismatch_asset_count, 0);
+    assert!(coverage.missing_asset_ids.is_empty());
+    assert_eq!(coverage.non_comparable_asset_ids, vec!["asset-3"]);
+    assert!(coverage.mismatch_asset_ids.is_empty());
+    assert!(coverage.complete);
+    assert!(!coverage.all_catalog_assets_content_comparable);
+    assert!(!coverage.all_catalog_assets_content_exact);
+    assert!(!summary.soak.pass);
+}
+
+#[tokio::test]
+async fn every_non_comparable_or_mismatched_asset_blocks_latest_round_pass() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let cases = [
+        (
+            "race",
+            Verdict::RaceInconclusive,
+            ContentComparison::NotComparable,
+        ),
+        (
+            "unavailable",
+            Verdict::Unavailable,
+            ContentComparison::NotComparable,
+        ),
+        ("mismatch", Verdict::Drift, ContentComparison::Mismatch),
+    ];
+
+    for (name, verdict, comparison) in cases {
+        let mut history = HistoryTracker::new(format!("{name}-round"), 10_000);
+        let completed_at_ms = record_round(
+            &mut history,
+            1,
+            &["asset-1", "asset-2"],
+            vec![
+                outcome_for_asset(
+                    &exact,
+                    "asset-1",
+                    21_001,
+                    Verdict::Exact,
+                    ContentComparison::Exact,
+                ),
+                outcome_for_asset(&exact, "asset-2", 21_002, verdict, comparison),
+            ],
+            true,
+        );
+        let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+        let coverage = summary
+            .latest_round
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing round for {name}"));
+        assert_eq!(
+            coverage.expected_asset_count, 2,
+            "wrong expected count for {name}"
+        );
+        assert_eq!(
+            coverage.checked_asset_count, 2,
+            "wrong checked count for {name}"
+        );
+        assert!(
+            coverage.missing_asset_ids.is_empty(),
+            "unexpected missing asset for {name}"
+        );
+        assert!(coverage.complete, "round should be complete for {name}");
+        match comparison {
+            ContentComparison::NotComparable => {
+                assert_eq!(coverage.content_comparable_asset_count, 1);
+                assert_eq!(coverage.content_exact_asset_count, 1);
+                assert_eq!(coverage.content_mismatch_asset_count, 0);
+                assert_eq!(coverage.non_comparable_asset_ids, vec!["asset-2"]);
+                assert!(coverage.mismatch_asset_ids.is_empty());
+            }
+            ContentComparison::Mismatch => {
+                assert_eq!(coverage.content_comparable_asset_count, 2);
+                assert_eq!(coverage.content_exact_asset_count, 1);
+                assert_eq!(coverage.content_mismatch_asset_count, 1);
+                assert!(coverage.non_comparable_asset_ids.is_empty());
+                assert_eq!(coverage.mismatch_asset_ids, vec!["asset-2"]);
+            }
+            ContentComparison::Exact => unreachable!("case table only contains failure modes"),
+        }
+        assert!(!coverage.all_catalog_assets_content_exact);
+        assert!(!summary.soak.pass, "{name} must block soak pass");
+    }
+}
+
+#[tokio::test]
+async fn failed_catalog_refresh_blocks_an_otherwise_exact_round() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("stale-catalog", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1"],
+        vec![outcome_for_asset(
+            &exact,
+            "asset-1",
+            21_001,
+            Verdict::Exact,
+            ContentComparison::Exact,
+        )],
+        false,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert!(!coverage.catalog_refresh_succeeded);
+    assert_eq!(coverage.expected_asset_count, 1);
+    assert_eq!(coverage.checked_asset_count, 1);
+    assert_eq!(coverage.content_comparable_asset_count, 1);
+    assert_eq!(coverage.content_exact_asset_count, 1);
+    assert_eq!(coverage.content_mismatch_asset_count, 0);
+    assert!(coverage.complete);
+    assert!(!coverage.all_catalog_assets_content_comparable);
+    assert!(!coverage.all_catalog_assets_content_exact);
+    assert!(!summary.soak.pass);
+}
+
+#[tokio::test]
+async fn catalog_rotation_coverage_uses_only_the_latest_expected_set() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("rotation", 10_000);
+    record_round(
+        &mut history,
+        1,
+        &["old-1", "old-2"],
+        vec![
+            outcome_for_asset(
+                &exact,
+                "old-1",
+                21_001,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+            outcome_for_asset(
+                &exact,
+                "old-2",
+                21_002,
+                Verdict::Exact,
+                ContentComparison::Exact,
+            ),
+        ],
+        true,
+    );
+    let completed_at_ms = record_round(
+        &mut history,
+        2,
+        &["new-1"],
+        vec![outcome_for_asset(
+            &exact,
+            "new-1",
+            22_001,
+            Verdict::Exact,
+            ContentComparison::Exact,
+        )],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 2, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert_eq!(coverage.round, 2);
+    assert_eq!(coverage.expected_asset_ids, vec!["new-1"]);
+    assert_eq!(coverage.expected_asset_count, 1);
+    assert_eq!(coverage.checked_asset_count, 1);
+    assert_eq!(coverage.content_comparable_asset_count, 1);
+    assert_eq!(coverage.content_exact_asset_count, 1);
+    assert_eq!(coverage.content_mismatch_asset_count, 0);
+    assert!(coverage.missing_asset_ids.is_empty());
+    assert!(coverage.non_comparable_asset_ids.is_empty());
+    assert!(coverage.mismatch_asset_ids.is_empty());
+    assert!(coverage.complete);
+    assert!(coverage.all_catalog_assets_content_exact);
+    assert!(summary.soak.pass);
+}
+
+#[tokio::test]
+async fn missing_catalog_asset_blocks_round_coverage() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(Ok(synced_view(&book, 10_050)), Ok(book), 1_000, 200)
+        .validate_asset_at(ASSET, 10_100)
+        .await;
+    let mut history = HistoryTracker::new("missing-asset", 10_000);
+    let completed_at_ms = record_round(
+        &mut history,
+        1,
+        &["asset-1", "asset-2"],
+        vec![outcome_for_asset(
+            &exact,
+            "asset-1",
+            21_001,
+            Verdict::Exact,
+            ContentComparison::Exact,
+        )],
+        true,
+    );
+    let summary = history.summary(completed_at_ms + 1, 1, ReportKind::Periodic);
+
+    let coverage = summary.latest_round.as_ref().expect("latest round exists");
+    assert_eq!(coverage.expected_asset_ids, vec!["asset-1", "asset-2"]);
+    assert_eq!(coverage.expected_asset_count, 2);
+    assert_eq!(coverage.checked_asset_count, 1);
+    assert_eq!(coverage.content_comparable_asset_count, 1);
+    assert_eq!(coverage.content_exact_asset_count, 1);
+    assert_eq!(coverage.content_mismatch_asset_count, 0);
+    assert_eq!(coverage.missing_asset_ids, vec!["asset-2"]);
+    assert!(coverage.non_comparable_asset_ids.is_empty());
+    assert!(coverage.mismatch_asset_ids.is_empty());
+    assert!(!coverage.complete);
+    assert!(!coverage.all_catalog_assets_content_comparable);
+    assert!(!coverage.all_catalog_assets_content_exact);
+    assert!(!summary.soak.pass);
 }
 
 #[tokio::test]

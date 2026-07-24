@@ -60,6 +60,22 @@ pub enum Verdict {
     RaceInconclusive,
 }
 
+/// Whether two trustworthy, identity- and timestamp-aligned books have equal content.
+///
+/// Freshness is intentionally independent: a quiet book may be `VIEW_STALE` while its latest
+/// materialized content is still exactly equal to the authoritative REST snapshot.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContentComparison {
+    /// One side was unavailable/untrusted, or identity/timestamps did not align.
+    #[default]
+    NotComparable,
+    /// Full depth, top of book, and all trusted hashes agree.
+    Exact,
+    /// Comparable books differ in depth, top of book, or hash.
+    Mismatch,
+}
+
 /// Operational severity kept separate from verdict semantics.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -137,6 +153,8 @@ pub struct ValidationOutcome {
     pub checked_at_ms: u64,
     pub elapsed_ms: u64,
     pub verdict: Verdict,
+    #[serde(default)]
+    pub content_comparison: ContentComparison,
     pub severity: Severity,
     pub reason_codes: Vec<String>,
     pub timestamp_delta_ms: Option<u64>,
@@ -214,6 +232,29 @@ pub struct VerdictCounts {
     pub race_inconclusive: u64,
 }
 
+/// Completeness and content evidence for the most recently finished validation round.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RoundCoverage {
+    pub round: u64,
+    pub started_at_ms: u64,
+    pub completed_at_ms: u64,
+    pub catalog_refresh_succeeded: bool,
+    pub expected_asset_ids: Vec<String>,
+    pub expected_asset_count: usize,
+    pub checked_asset_count: usize,
+    pub content_comparable_asset_count: usize,
+    pub content_exact_asset_count: usize,
+    pub content_mismatch_asset_count: usize,
+    pub missing_asset_ids: Vec<String>,
+    pub non_comparable_asset_ids: Vec<String>,
+    pub mismatch_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub duplicate_asset_ids: Vec<String>,
+    pub complete: bool,
+    pub all_catalog_assets_content_comparable: bool,
+    pub all_catalog_assets_content_exact: bool,
+}
+
 impl VerdictCounts {
     pub(crate) fn increment(&mut self, verdict: Verdict) {
         match verdict {
@@ -234,6 +275,8 @@ impl VerdictCounts {
 pub struct SoakAssessment {
     pub criterion: String,
     pub non_resync_true_drift_count: u64,
+    #[serde(default)]
+    pub drift_free: bool,
     pub pass: bool,
 }
 
@@ -266,5 +309,7 @@ pub struct SummaryReport {
     pub last_true_drift_at_ms: Option<u64>,
     pub current_true_drift_assets: Vec<String>,
     pub current_verdicts: std::collections::BTreeMap<String, Verdict>,
+    #[serde(default)]
+    pub latest_round: Option<RoundCoverage>,
     pub soak: SoakAssessment,
 }

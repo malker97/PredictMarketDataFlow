@@ -1,12 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::model::{
-    ReportKind, SoakAssessment, StateContinuity, StateTransition, SummaryReport, ValidationEvent,
-    ValidationOutcome, Verdict, VerdictCounts,
+    ContentComparison, ReportKind, RoundCoverage, SoakAssessment, StateContinuity, StateTransition,
+    SummaryReport, ValidationEvent, ValidationOutcome, Verdict, VerdictCounts,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +14,16 @@ struct ActiveState {
     verdict: Verdict,
     first_seen_at_ms: u64,
     consecutive_checks: u64,
+}
+
+#[derive(Debug)]
+struct ActiveRound {
+    round: u64,
+    started_at_ms: u64,
+    catalog_refresh_succeeded: bool,
+    expected_asset_ids: BTreeSet<String>,
+    checked: BTreeMap<String, ContentComparison>,
+    duplicate_asset_ids: BTreeSet<String>,
 }
 
 /// Append-only per-run history and cumulative soak statistics.
@@ -28,6 +38,8 @@ pub struct HistoryTracker {
     longest_completed_true_drift_ms: u64,
     first_true_drift_at_ms: Option<u64>,
     last_true_drift_at_ms: Option<u64>,
+    active_round: Option<ActiveRound>,
+    latest_round: Option<RoundCoverage>,
 }
 
 impl HistoryTracker {
@@ -44,13 +56,48 @@ impl HistoryTracker {
             longest_completed_true_drift_ms: 0,
             first_true_drift_at_ms: None,
             last_true_drift_at_ms: None,
+            active_round: None,
+            latest_round: None,
         }
+    }
+
+    /// Freezes the authoritative asset set and catalog health for one validation round.
+    pub fn begin_round(
+        &mut self,
+        round: u64,
+        started_at_ms: u64,
+        expected_asset_ids: Vec<String>,
+        catalog_refresh_succeeded: bool,
+    ) {
+        self.active_round = Some(ActiveRound {
+            round,
+            started_at_ms,
+            catalog_refresh_succeeded,
+            expected_asset_ids: expected_asset_ids.into_iter().collect(),
+            checked: BTreeMap::new(),
+            duplicate_asset_ids: BTreeSet::new(),
+        });
     }
 
     /// Attaches transition metadata and permanently advances cumulative counters.
     pub fn record(&mut self, round: u64, outcome: ValidationOutcome) -> ValidationEvent {
         let asset_id = outcome.asset_id.clone();
         let now_ms = outcome.checked_at_ms;
+        if let Some(active_round) = self
+            .active_round
+            .as_mut()
+            .filter(|active_round| active_round.round == round)
+        {
+            if active_round.expected_asset_ids.contains(&asset_id) {
+                if active_round.checked.contains_key(&asset_id) {
+                    active_round.duplicate_asset_ids.insert(asset_id.clone());
+                } else {
+                    active_round
+                        .checked
+                        .insert(asset_id.clone(), outcome.content_comparison);
+                }
+            }
+        }
         let previous = self.active.get(&asset_id).copied();
         let (transition, active, previous_duration_ms, recovered_from, recovered_at_ms) =
             match previous {
@@ -135,6 +182,86 @@ impl HistoryTracker {
         }
     }
 
+    /// Completes the current round and retains its strict catalog/content coverage evidence.
+    pub fn complete_round(&mut self, round: u64, completed_at_ms: u64) -> Option<RoundCoverage> {
+        let active_round = self.active_round.take()?;
+        if active_round.round != round {
+            self.active_round = Some(active_round);
+            return None;
+        }
+
+        let expected_asset_ids = active_round
+            .expected_asset_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let missing_asset_ids = active_round
+            .expected_asset_ids
+            .iter()
+            .filter(|asset_id| !active_round.checked.contains_key(*asset_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let non_comparable_asset_ids = active_round
+            .checked
+            .iter()
+            .filter(|(_, comparison)| **comparison == ContentComparison::NotComparable)
+            .map(|(asset_id, _)| asset_id.clone())
+            .collect::<Vec<_>>();
+        let mismatch_asset_ids = active_round
+            .checked
+            .iter()
+            .filter(|(_, comparison)| **comparison == ContentComparison::Mismatch)
+            .map(|(asset_id, _)| asset_id.clone())
+            .collect::<Vec<_>>();
+        let duplicate_asset_ids = active_round
+            .duplicate_asset_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let content_exact_asset_count = active_round
+            .checked
+            .values()
+            .filter(|comparison| **comparison == ContentComparison::Exact)
+            .count();
+        let content_mismatch_asset_count = mismatch_asset_ids.len();
+        let content_comparable_asset_count =
+            content_exact_asset_count.saturating_add(content_mismatch_asset_count);
+        let expected_asset_count = expected_asset_ids.len();
+        let checked_asset_count = active_round.checked.len();
+        let complete = missing_asset_ids.is_empty()
+            && duplicate_asset_ids.is_empty()
+            && checked_asset_count == expected_asset_count;
+        let all_catalog_assets_content_comparable = active_round.catalog_refresh_succeeded
+            && expected_asset_count > 0
+            && complete
+            && content_comparable_asset_count == expected_asset_count
+            && non_comparable_asset_ids.is_empty();
+        let all_catalog_assets_content_exact = all_catalog_assets_content_comparable
+            && content_exact_asset_count == expected_asset_count
+            && content_mismatch_asset_count == 0;
+        let coverage = RoundCoverage {
+            round,
+            started_at_ms: active_round.started_at_ms,
+            completed_at_ms,
+            catalog_refresh_succeeded: active_round.catalog_refresh_succeeded,
+            expected_asset_ids,
+            expected_asset_count,
+            checked_asset_count,
+            content_comparable_asset_count,
+            content_exact_asset_count,
+            content_mismatch_asset_count,
+            missing_asset_ids,
+            non_comparable_asset_ids,
+            mismatch_asset_ids,
+            duplicate_asset_ids,
+            complete,
+            all_catalog_assets_content_comparable,
+            all_catalog_assets_content_exact,
+        };
+        self.latest_round = Some(coverage.clone());
+        Some(coverage)
+    }
+
     /// Builds a directly consumable periodic or final soak report.
     #[must_use]
     pub fn summary(
@@ -168,6 +295,11 @@ impl HistoryTracker {
             }
         }
 
+        let drift_free = self.counts.drift == 0;
+        let strict_latest_round_pass = self
+            .latest_round
+            .as_ref()
+            .is_some_and(|round| round.all_catalog_assets_content_exact);
         SummaryReport {
             record_type: "summary".to_owned(),
             report_kind,
@@ -187,10 +319,12 @@ impl HistoryTracker {
             last_true_drift_at_ms: self.last_true_drift_at_ms,
             current_true_drift_assets,
             current_verdicts,
+            latest_round: self.latest_round.clone(),
             soak: SoakAssessment {
-                criterion: "non_resync_true_drift_count == 0".to_owned(),
+                criterion: "non_resync_true_drift_count == 0 and latest catalog round is complete with every asset content-exact".to_owned(),
                 non_resync_true_drift_count: self.counts.drift,
-                pass: self.counts.drift == 0,
+                drift_free,
+                pass: drift_free && strict_latest_round_pass,
             },
         }
     }
