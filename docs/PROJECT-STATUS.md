@@ -73,13 +73,16 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T1.3f | 1ee7a6a | proof-carrying 旧 REST replay；continuity-gap proof invalidation |
 | T3.1d | 10de209 | stale-independent 内容比较；strict catalog/raw round coverage |
 | T2.3c | 4b0dfbe | periodic REST audit；WS hash lineage；generation-gated 主动恢复 |
-| T3.5a | （本提交） | dashboard 双侧 trust gate；canonical depth；catalog/selection 竞态修复 |
+| T3.5a | ecc561f | dashboard 双侧 trust gate；canonical depth；catalog/selection 竞态修复 |
+| T3.2d | （本提交） | soak 绑定 marketdata process/release continuity；daily journal 永久 breach latch |
 
 ### 进行中
-- **T3.2c**：T2.3c/T3.5a 已统一部署。旧失败窗口已归档；新 strict 窗口从
+- **T3.2c**：T2.3c/T3.5a 已统一部署，T3.2d continuity proof 已在不重启业务服务、不重置
+  窗口的前提下补齐。旧失败窗口已归档；新 strict 窗口从
   `2026-07-24T13:52:41Z` 开始并绑定 run `1784901161061-33098` / MainPID 33098。部署前
-  warmup 10 rounds / 280 validations 与早期正式 10 rounds / 280 validations 均为 DRIFT=0、
-  CONTENT_MISMATCH=0；24h 尚未跑满。卡：
+  warmup 10 rounds / 280 validations 与截至 15:06 UTC 的正式 4,144 validations 均为
+  DRIFT=0、CONTENT_MISMATCH=0、`non_resync_true_drift_count=0`；最新 round 148 为 28 checked /
+  25 content-resolved，按设计 REVIEW；24h 尚未跑满。卡：
   `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
@@ -107,12 +110,19 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `~/soak/pre-t23c-t35a-20260724T134504Z/`，warmup 归档到
   `~/soak/warmup-t23c-t35a-20260724T135218Z/`。正式窗口起点
   `2026-07-24T13:52:41Z`，绑定 `SOAK-RUN-ID=1784901161061-33098`；未清 Redis。
+  T3.2d proof 为 `~/soak/SOAK-MARKETDATA-PROOF.json`（mode `0444`，SHA256
+  `8cbdfc8c21bc4ab5298f9b48f70840e0ed33a6aa1283daccc14f40c4ba51f625`），绑定 marketdata
+  PID 31965 / InvocationID `a229e44879284cb28f85f9b4ed11099c` / `NRestarts=0` 与 release
+  hashes，backfill journal 至 `2026-07-24T15:05:51Z`；health `continuity_ok=true`，breach absent。
+  soak scripts/evidence release 为 `/home/zhengmao/releases/soak-20260724T150550Z-t32d`。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
   新 24h crypto-only 窗口。
-- **自监控产物**：`~/soak/SOAK-START.txt` + `SOAK-RUN-ID.txt`（正式窗口/进程绑定）、
-  `SOAK-VERDICT.txt`（滚动裁决）、`validation.jsonl`（每轮每 asset 判定）、
-  `health-log.jsonl`。修复前基线归档在 `~/soak/baseline-pre-fixes/`。
+- **自监控产物**：`~/soak/SOAK-START.txt` + `SOAK-RUN-ID.txt`（正式窗口/validator 绑定）、
+  `SOAK-MARKETDATA-PROOF.json`（marketdata process/release/journal continuity）、
+  `SOAK-CONTINUITY-BREACH.json`（仅在违规时原子创建并永久锁存）、`SOAK-VERDICT.txt`（滚动
+  裁决）、`validation.jsonl`（每轮每 asset 判定）、`health-log.jsonl`。修复前基线归档在
+  `~/soak/baseline-pre-fixes/`。
 - **切换前最后读数（约 07:00 UTC）**：90,160 records；EXACT 1,190、VIEW_DIRTY 23,261、
   VIEW_STALE 64,493、RACE 670、UNAVAILABLE 10、raw DRIFT 298，但外部核心口径仍为
   `non_resync_true_drift_count = 0`。大量 VIEW_STALE/脏状态主要来自过载 temperature source，

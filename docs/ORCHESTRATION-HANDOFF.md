@@ -34,12 +34,15 @@
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
-T3.5a（本提交）。T3.5a 后 workspace 227 tests、Node 6 tests 与离线门禁全绿；同一录制回放
-`39912/34/3822` 不变。T2.3c/T3.5a 已部署到 VM，28/28 API 与真实浏览器验收通过。
+T3.5a `ecc561f`、T3.2d（本提交）。T3.2d 后 workspace 227 Rust tests、continuity fixtures 与
+离线门禁全绿；T3.5a 的 Node 6 tests 保持全绿，同一录制回放 `39912/34/3822` 不变。
+T2.3c/T3.5a 已部署到 VM，28/28 API 与真实浏览器验收通过；T3.2d 已在不重启业务服务、不重置
+窗口的前提下绑定 marketdata process/release continuity。
 
 1. **T3.2c 干净 soak 跑满 24h** — 当前 strict 窗口从
-   `2026-07-24T13:52:41Z` 起并绑定 `1784901161061-33098` / MainPID 33098。早期 10 轮 / 280
-   validations 的 raw DRIFT=0、CONTENT_MISMATCH=0；必须跑满后再判终验，任意早期
+   `2026-07-24T13:52:41Z` 起并绑定 `1784901161061-33098` / MainPID 33098。截至 15:06 UTC
+   的 4,144 validations 为 raw DRIFT=0、CONTENT_MISMATCH=0、non-resync true drift=0；
+   T3.2d health continuity 全绿且无 breach。必须跑满后再判终验，任意早期
    PASS-SO-FAR 都不等于 24h。
 2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
@@ -73,8 +76,10 @@ ssh zhengmao@192.168.50.110 \
    再启动 dashboard，完成全 catalog API/浏览器验收。
 4. validator 先跑不带 START/RUN sidecar 的 warmup；归档 warmup 后从空输出原子写 START，启动
    validator，以首条 JSON 的 run_id 绑定 MainPID，再恢复 timers。
-5. soak 还须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口
-   失效。具体卡：`docs/tasks/T3.2d-marketdata-continuity-proof.md`。
+5. soak 须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口
+   失效。T3.2d 已实现并部署，当前 proof 为 `~/soak/SOAK-MARKETDATA-PROOF.json`，滚动 verdict/
+   health 会校验 process/release/journal continuity；具体证据见
+   `docs/tasks/T3.2d-marketdata-continuity-proof.md`。
 
 systemd unit 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；开机自启需操作员显式 `systemctl add-wants`。
 
