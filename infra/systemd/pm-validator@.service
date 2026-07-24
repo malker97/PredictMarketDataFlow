@@ -1,0 +1,32 @@
+[Unit]
+Description=Polymarket Redis/CLOB mirror validator (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=pm-validator-%i
+WorkingDirectory=/var/lib/pm-validator-%i
+EnvironmentFile=/etc/pm-validator/%i.env
+ExecStart=/usr/local/bin/pm-validator
+
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=120s
+KillSignal=SIGTERM
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pm-validator-%i
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+# Intentionally no WantedBy. Operators must review the source-specific assets and freshness policy
+# before explicitly starting or opting an instance into boot-time startup.

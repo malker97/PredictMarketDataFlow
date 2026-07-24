@@ -139,12 +139,17 @@ pub struct ValidationOutcome {
     pub severity: Severity,
     pub reason_codes: Vec<String>,
     pub timestamp_delta_ms: Option<u64>,
+    #[serde(default)]
+    pub exchange_freshness_limit_ms: u64,
+    #[serde(default)]
+    pub publication_freshness_limit_ms: u64,
     pub race_tolerance_ms: u64,
     pub view_sync_state: Option<ViewSyncState>,
     pub view_sync_reason: Option<Value>,
     pub view_version: Option<u64>,
     pub view_timestamp: Option<String>,
     pub view_published_at_ms: Option<u64>,
+    pub view_snapshot_published_at_ms: Option<u64>,
     pub rest_timestamp: Option<String>,
     pub hashes: HashComparison,
     pub diff: BookDiff,

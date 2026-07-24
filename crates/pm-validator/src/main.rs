@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pm_validator::{
     ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter, MirrorValidator,
     RedisViewReaderClient, ReportKind, SummaryReport, ValidatorConfig,
+    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
 };
 use tokio::time::{interval, interval_at, Instant, MissedTickBehavior};
 
@@ -27,7 +28,9 @@ Options:
   --output PATH                 Append-only JSONL path (default: pm-validator.jsonl)
   --interval-ms N               Validation interval (default: 30000)
   --summary-interval-ms N       Periodic report interval (default: 60000)
-  --freshness-ms N              Maximum Redis view age (default: 10000)
+  --exchange-freshness-ms N     Maximum exchange timestamp age (default: 10000)
+  --publication-freshness-ms N  Maximum top/snapshot publish age (default: 150000)
+  --freshness-ms N              Deprecated compatibility alias; sets both dimensions
   --race-window-ms N            Cross-source timestamp tolerance (default: 5000)
   --redis-timeout-ms N          Per Redis connect/MGET timeout (default: 2000)
   --rest-timeout-ms N           Per REST request timeout (default: 15000)
@@ -37,7 +40,9 @@ Options:
 Environment fallbacks:
   PM_VALIDATOR_ASSETS, PM_VALIDATOR_REDIS_URL, PM_VALIDATOR_CLOB_URL,
   PM_VALIDATOR_OUTPUT, PM_VALIDATOR_INTERVAL_MS, PM_VALIDATOR_SUMMARY_INTERVAL_MS,
-  PM_VALIDATOR_FRESHNESS_MS, PM_VALIDATOR_RACE_WINDOW_MS,
+  PM_VALIDATOR_EXCHANGE_FRESHNESS_MS, PM_VALIDATOR_PUBLICATION_FRESHNESS_MS,
+  PM_VALIDATOR_FRESHNESS_MS (deprecated compatibility fallback),
+  PM_VALIDATOR_RACE_WINDOW_MS,
   PM_VALIDATOR_REDIS_TIMEOUT_MS, PM_VALIDATOR_REST_TIMEOUT_MS
 ";
 
@@ -49,40 +54,63 @@ struct Cli {
     output: PathBuf,
     interval: Duration,
     summary_interval: Duration,
-    freshness: Duration,
+    exchange_freshness: Duration,
+    publication_freshness: Duration,
     race_window: Duration,
     redis_timeout: Duration,
     rest_timeout: Duration,
     once: bool,
+    legacy_freshness_used: bool,
 }
 
 enum CliCommand {
-    Run(Cli),
+    Run(Box<Cli>),
     Help,
 }
 
 impl Cli {
     fn parse() -> Result<CliCommand, String> {
-        let mut assets = env::var("PM_VALIDATOR_ASSETS")
-            .ok()
+        Self::parse_from(env::args().skip(1), |name| env::var(name))
+    }
+
+    fn parse_from<I, F>(arguments: I, mut read_env: F) -> Result<CliCommand, String>
+    where
+        I: IntoIterator<Item = String>,
+        F: FnMut(&str) -> Result<String, env::VarError>,
+    {
+        let mut assets = env_optional(&mut read_env, "PM_VALIDATOR_ASSETS")?
             .map(|value| split_assets(&value))
             .unwrap_or_default();
-        let mut redis_url =
-            env::var("PM_VALIDATOR_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".to_owned());
-        let mut clob_url = env::var("PM_VALIDATOR_CLOB_URL")
-            .unwrap_or_else(|_| "https://clob.polymarket.com".to_owned());
-        let mut output = env::var("PM_VALIDATOR_OUTPUT")
+        let mut redis_url = env_optional(&mut read_env, "PM_VALIDATOR_REDIS_URL")?
+            .unwrap_or_else(|| "redis://127.0.0.1/".to_owned());
+        let mut clob_url = env_optional(&mut read_env, "PM_VALIDATOR_CLOB_URL")?
+            .unwrap_or_else(|| "https://clob.polymarket.com".to_owned());
+        let mut output = env_optional(&mut read_env, "PM_VALIDATOR_OUTPUT")?
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("pm-validator.jsonl"));
-        let mut interval_ms = env_millis("PM_VALIDATOR_INTERVAL_MS", 30_000)?;
-        let mut summary_interval_ms = env_millis("PM_VALIDATOR_SUMMARY_INTERVAL_MS", 60_000)?;
-        let mut freshness_ms = env_millis("PM_VALIDATOR_FRESHNESS_MS", 10_000)?;
-        let mut race_window_ms = env_u64("PM_VALIDATOR_RACE_WINDOW_MS", 5_000)?;
-        let mut redis_timeout_ms = env_millis("PM_VALIDATOR_REDIS_TIMEOUT_MS", 2_000)?;
-        let mut rest_timeout_ms = env_millis("PM_VALIDATOR_REST_TIMEOUT_MS", 15_000)?;
+            .unwrap_or_else(|| PathBuf::from("pm-validator.jsonl"));
+        let mut interval_ms = env_millis(&mut read_env, "PM_VALIDATOR_INTERVAL_MS", 30_000)?;
+        let mut summary_interval_ms =
+            env_millis(&mut read_env, "PM_VALIDATOR_SUMMARY_INTERVAL_MS", 60_000)?;
+        let legacy_freshness_env = env_optional_millis(&mut read_env, "PM_VALIDATOR_FRESHNESS_MS")?;
+        let exchange_freshness_env =
+            env_optional_millis(&mut read_env, "PM_VALIDATOR_EXCHANGE_FRESHNESS_MS")?;
+        let publication_freshness_env =
+            env_optional_millis(&mut read_env, "PM_VALIDATOR_PUBLICATION_FRESHNESS_MS")?;
+        let mut race_window_ms = env_u64(
+            &mut read_env,
+            "PM_VALIDATOR_RACE_WINDOW_MS",
+            pm_validator::DEFAULT_RACE_TOLERANCE_MS,
+        )?;
+        let mut redis_timeout_ms =
+            env_millis(&mut read_env, "PM_VALIDATOR_REDIS_TIMEOUT_MS", 2_000)?;
+        let mut rest_timeout_ms =
+            env_millis(&mut read_env, "PM_VALIDATOR_REST_TIMEOUT_MS", 15_000)?;
+        let mut legacy_freshness_cli = None;
+        let mut exchange_freshness_cli = None;
+        let mut publication_freshness_cli = None;
         let mut once = false;
 
-        let mut arguments = env::args().skip(1);
+        let mut arguments = arguments.into_iter();
         while let Some(argument) = arguments.next() {
             let (flag, inline_value) = argument
                 .split_once('=')
@@ -120,8 +148,22 @@ impl Cli {
                         parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
                 }
                 "--freshness-ms" => {
-                    freshness_ms =
-                        parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                    legacy_freshness_cli = Some(parse_millis(
+                        flag,
+                        &option_value(inline_value, &mut arguments, flag)?,
+                    )?);
+                }
+                "--exchange-freshness-ms" => {
+                    exchange_freshness_cli = Some(parse_millis(
+                        flag,
+                        &option_value(inline_value, &mut arguments, flag)?,
+                    )?);
+                }
+                "--publication-freshness-ms" => {
+                    publication_freshness_cli = Some(parse_millis(
+                        flag,
+                        &option_value(inline_value, &mut arguments, flag)?,
+                    )?);
                 }
                 "--race-window-ms" => {
                     race_window_ms =
@@ -156,20 +198,36 @@ impl Cli {
         if output.as_os_str().is_empty() {
             return Err("--output must not be empty".to_owned());
         }
+        let (exchange_freshness_ms, exchange_used_legacy) = resolve_freshness_dimension(
+            exchange_freshness_cli,
+            legacy_freshness_cli,
+            exchange_freshness_env,
+            legacy_freshness_env,
+            DEFAULT_EXCHANGE_FRESHNESS_MS,
+        );
+        let (publication_freshness_ms, publication_used_legacy) = resolve_freshness_dimension(
+            publication_freshness_cli,
+            legacy_freshness_cli,
+            publication_freshness_env,
+            legacy_freshness_env,
+            DEFAULT_PUBLICATION_FRESHNESS_MS,
+        );
 
-        Ok(CliCommand::Run(Self {
+        Ok(CliCommand::Run(Box::new(Self {
             assets,
             redis_url,
             clob_url,
             output,
             interval: Duration::from_millis(interval_ms),
             summary_interval: Duration::from_millis(summary_interval_ms),
-            freshness: Duration::from_millis(freshness_ms),
+            exchange_freshness: Duration::from_millis(exchange_freshness_ms),
+            publication_freshness: Duration::from_millis(publication_freshness_ms),
             race_window: Duration::from_millis(race_window_ms),
             redis_timeout: Duration::from_millis(redis_timeout_ms),
             rest_timeout: Duration::from_millis(rest_timeout_ms),
             once,
-        }))
+            legacy_freshness_used: exchange_used_legacy || publication_used_legacy,
+        })))
     }
 }
 
@@ -192,6 +250,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     };
+    if cli.legacy_freshness_used {
+        eprintln!(
+            "pm-validator: --freshness-ms/PM_VALIDATOR_FRESHNESS_MS is deprecated; migrate to the exchange/publication-specific settings"
+        );
+    }
     let redis = RedisViewReaderClient::new(&cli.redis_url, cli.redis_timeout)?;
     let rest = ClobBookReader::new(ClobBookReaderConfig {
         base_url: cli.clob_url,
@@ -202,7 +265,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         redis,
         rest,
         ValidatorConfig {
-            freshness_limit: cli.freshness,
+            exchange_freshness_limit: cli.exchange_freshness,
+            publication_freshness_limit: cli.publication_freshness,
             race_tolerance: cli.race_window,
         },
     )?;
@@ -290,20 +354,62 @@ fn split_assets(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn env_millis(name: &str, default: u64) -> Result<u64, String> {
-    let milliseconds = env_u64(name, default)?;
+fn resolve_freshness_dimension(
+    specific_cli: Option<u64>,
+    legacy_cli: Option<u64>,
+    specific_env: Option<u64>,
+    legacy_env: Option<u64>,
+    default: u64,
+) -> (u64, bool) {
+    if let Some(value) = specific_cli {
+        (value, false)
+    } else if let Some(value) = legacy_cli {
+        (value, true)
+    } else if let Some(value) = specific_env {
+        (value, false)
+    } else if let Some(value) = legacy_env {
+        (value, true)
+    } else {
+        (default, false)
+    }
+}
+
+fn env_optional<F>(read_env: &mut F, name: &str) -> Result<Option<String>, String>
+where
+    F: FnMut(&str) -> Result<String, env::VarError>,
+{
+    match read_env(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("failed to read {name}: {error}")),
+    }
+}
+
+fn env_optional_millis<F>(read_env: &mut F, name: &str) -> Result<Option<u64>, String>
+where
+    F: FnMut(&str) -> Result<String, env::VarError>,
+{
+    env_optional(read_env, name)?
+        .map(|value| parse_millis(name, &value))
+        .transpose()
+}
+
+fn env_millis<F>(read_env: &mut F, name: &str, default: u64) -> Result<u64, String>
+where
+    F: FnMut(&str) -> Result<String, env::VarError>,
+{
+    let milliseconds = env_u64(read_env, name, default)?;
     if milliseconds == 0 {
         return Err(format!("{name} must be greater than zero"));
     }
     Ok(milliseconds)
 }
 
-fn env_u64(name: &str, default: u64) -> Result<u64, String> {
-    match env::var(name) {
-        Ok(value) => parse_u64(name, &value),
-        Err(env::VarError::NotPresent) => Ok(default),
-        Err(error) => Err(format!("failed to read {name}: {error}")),
-    }
+fn env_u64<F>(read_env: &mut F, name: &str, default: u64) -> Result<u64, String>
+where
+    F: FnMut(&str) -> Result<String, env::VarError>,
+{
+    env_optional(read_env, name)?.map_or(Ok(default), |value| parse_u64(name, &value))
 }
 
 fn parse_millis(name: &str, value: &str) -> Result<u64, String> {
@@ -352,4 +458,114 @@ async fn shutdown_signal() -> io::Result<()> {
 #[cfg(not(unix))]
 async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn parse_cli(arguments: &[&str], environment: &[(&str, &str)]) -> Result<Cli, String> {
+        let environment = environment.iter().copied().collect::<BTreeMap<_, _>>();
+        match Cli::parse_from(arguments.iter().map(|value| (*value).to_owned()), |name| {
+            environment
+                .get(name)
+                .map(|value| (*value).to_owned())
+                .ok_or(env::VarError::NotPresent)
+        })? {
+            CliCommand::Run(cli) => Ok(*cli),
+            CliCommand::Help => Err("unexpected help command".to_owned()),
+        }
+    }
+
+    #[test]
+    fn split_freshness_defaults_match_validator_contract() {
+        let cli = parse_cli(&["--asset", "asset-1"], &[]).unwrap();
+
+        assert_eq!(
+            cli.exchange_freshness,
+            Duration::from_millis(DEFAULT_EXCHANGE_FRESHNESS_MS)
+        );
+        assert_eq!(
+            cli.publication_freshness,
+            Duration::from_millis(DEFAULT_PUBLICATION_FRESHNESS_MS)
+        );
+        assert!(!cli.legacy_freshness_used);
+    }
+
+    #[test]
+    fn specific_environment_values_override_legacy_per_dimension() {
+        let legacy = parse_cli(
+            &["--asset", "asset-1"],
+            &[("PM_VALIDATOR_FRESHNESS_MS", "8000")],
+        )
+        .unwrap();
+        assert_eq!(legacy.exchange_freshness, Duration::from_millis(8_000));
+        assert_eq!(legacy.publication_freshness, Duration::from_millis(8_000));
+        assert!(legacy.legacy_freshness_used);
+
+        let split = parse_cli(
+            &["--asset", "asset-1"],
+            &[
+                ("PM_VALIDATOR_FRESHNESS_MS", "8000"),
+                ("PM_VALIDATOR_EXCHANGE_FRESHNESS_MS", "9000"),
+                ("PM_VALIDATOR_PUBLICATION_FRESHNESS_MS", "140000"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(split.exchange_freshness, Duration::from_millis(9_000));
+        assert_eq!(split.publication_freshness, Duration::from_millis(140_000));
+        assert!(!split.legacy_freshness_used);
+    }
+
+    #[test]
+    fn specific_cli_overrides_legacy_cli_regardless_of_argument_order() {
+        let environment = [
+            ("PM_VALIDATOR_EXCHANGE_FRESHNESS_MS", "9000"),
+            ("PM_VALIDATOR_PUBLICATION_FRESHNESS_MS", "140000"),
+        ];
+        let forward = parse_cli(
+            &[
+                "--asset",
+                "asset-1",
+                "--freshness-ms",
+                "7000",
+                "--exchange-freshness-ms",
+                "6000",
+            ],
+            &environment,
+        )
+        .unwrap();
+        let reverse = parse_cli(
+            &[
+                "--asset",
+                "asset-1",
+                "--exchange-freshness-ms",
+                "6000",
+                "--freshness-ms",
+                "7000",
+            ],
+            &environment,
+        )
+        .unwrap();
+
+        for cli in [forward, reverse] {
+            assert_eq!(cli.exchange_freshness, Duration::from_millis(6_000));
+            assert_eq!(cli.publication_freshness, Duration::from_millis(7_000));
+            assert!(cli.legacy_freshness_used);
+        }
+    }
+
+    #[test]
+    fn every_freshness_cli_rejects_zero() {
+        for flag in [
+            "--exchange-freshness-ms",
+            "--publication-freshness-ms",
+            "--freshness-ms",
+        ] {
+            let error = parse_cli(&["--asset", "asset-1", flag, "0"], &[]).unwrap_err();
+            assert!(error.contains("must be greater than zero"), "{error}");
+        }
+    }
 }

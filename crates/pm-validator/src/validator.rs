@@ -12,18 +12,27 @@ use crate::model::{
     VIEW_SCHEMA_VERSION,
 };
 
-/// Fail-closed freshness and race thresholds.
+/// Default maximum age for the view's exchange timestamp.
+pub const DEFAULT_EXCHANGE_FRESHNESS_MS: u64 = 10_000;
+/// Default maximum age for top/snapshot publication timestamps.
+pub const DEFAULT_PUBLICATION_FRESHNESS_MS: u64 = 150_000;
+/// Default cross-source timestamp tolerance.
+pub const DEFAULT_RACE_TOLERANCE_MS: u64 = 5_000;
+
+/// Fail-closed exchange, publication, and race thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidatorConfig {
-    pub freshness_limit: Duration,
+    pub exchange_freshness_limit: Duration,
+    pub publication_freshness_limit: Duration,
     pub race_tolerance: Duration,
 }
 
 impl Default for ValidatorConfig {
     fn default() -> Self {
         Self {
-            freshness_limit: Duration::from_secs(10),
-            race_tolerance: Duration::from_secs(5),
+            exchange_freshness_limit: Duration::from_millis(DEFAULT_EXCHANGE_FRESHNESS_MS),
+            publication_freshness_limit: Duration::from_millis(DEFAULT_PUBLICATION_FRESHNESS_MS),
+            race_tolerance: Duration::from_millis(DEFAULT_RACE_TOLERANCE_MS),
         }
     }
 }
@@ -31,8 +40,10 @@ impl Default for ValidatorConfig {
 /// Invalid validator settings.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ValidatorConfigError {
-    #[error("freshness limit must be greater than zero")]
-    ZeroFreshnessLimit,
+    #[error("exchange freshness limit must be greater than zero")]
+    ZeroExchangeFreshnessLimit,
+    #[error("publication freshness limit must be greater than zero")]
+    ZeroPublicationFreshnessLimit,
     #[error("{field} exceeds the supported millisecond range")]
     DurationTooLarge { field: &'static str },
 }
@@ -41,7 +52,8 @@ pub enum ValidatorConfigError {
 pub struct MirrorValidator<R, C> {
     redis: R,
     rest: C,
-    freshness_limit_ms: u64,
+    exchange_freshness_limit_ms: u64,
+    publication_freshness_limit_ms: u64,
     race_tolerance_ms: u64,
 }
 
@@ -52,15 +64,24 @@ where
 {
     /// Constructs a validator. A call performs one Redis MGET and one REST request with no retry.
     pub fn new(redis: R, rest: C, config: ValidatorConfig) -> Result<Self, ValidatorConfigError> {
-        if config.freshness_limit.is_zero() {
-            return Err(ValidatorConfigError::ZeroFreshnessLimit);
+        if config.exchange_freshness_limit.is_zero() {
+            return Err(ValidatorConfigError::ZeroExchangeFreshnessLimit);
         }
-        let freshness_limit_ms = duration_ms(config.freshness_limit, "freshness_limit")?;
+        if config.publication_freshness_limit.is_zero() {
+            return Err(ValidatorConfigError::ZeroPublicationFreshnessLimit);
+        }
+        let exchange_freshness_limit_ms =
+            duration_ms(config.exchange_freshness_limit, "exchange_freshness_limit")?;
+        let publication_freshness_limit_ms = duration_ms(
+            config.publication_freshness_limit,
+            "publication_freshness_limit",
+        )?;
         let race_tolerance_ms = duration_ms(config.race_tolerance, "race_tolerance")?;
         Ok(Self {
             redis,
             rest,
-            freshness_limit_ms,
+            exchange_freshness_limit_ms,
+            publication_freshness_limit_ms,
             race_tolerance_ms,
         })
     }
@@ -95,12 +116,15 @@ where
             severity: Severity::Error,
             reason_codes: Vec::new(),
             timestamp_delta_ms: None,
+            exchange_freshness_limit_ms: self.exchange_freshness_limit_ms,
+            publication_freshness_limit_ms: self.publication_freshness_limit_ms,
             race_tolerance_ms: self.race_tolerance_ms,
             view_sync_state: None,
             view_sync_reason: None,
             view_version: None,
             view_timestamp: None,
             view_published_at_ms: None,
+            view_snapshot_published_at_ms: None,
             rest_timestamp: None,
             hashes: HashComparison::default(),
             diff: BookDiff::default(),
@@ -201,6 +225,7 @@ where
             }
         };
         outcome.hashes.view_snapshot_hash = Some(snapshot.last_verified_hash.clone());
+        outcome.view_snapshot_published_at_ms = Some(snapshot.published_at_ms);
         update_hash_relations(&mut outcome.hashes);
 
         if snapshot.schema_version != VIEW_SCHEMA_VERSION {
@@ -303,17 +328,22 @@ where
         let Some(view_timestamp_ms) = view_timestamp_ms else {
             return finish(outcome, Verdict::Drift, monotonic_start.elapsed());
         };
-        let stale = check_freshness(
+        let exchange_stale = check_freshness(
             &mut outcome.reason_codes,
             checked_at_ms,
-            self.freshness_limit_ms,
+            self.exchange_freshness_limit_ms,
+            &[("view_exchange_timestamp", view_timestamp_ms)],
+        );
+        let publication_stale = check_freshness(
+            &mut outcome.reason_codes,
+            checked_at_ms,
+            self.publication_freshness_limit_ms,
             &[
-                ("view_exchange_timestamp", view_timestamp_ms),
                 ("view_top_published_at", top.published_at_ms),
                 ("view_snapshot_published_at", snapshot.published_at_ms),
             ],
         );
-        if stale {
+        if exchange_stale || publication_stale {
             return finish(outcome, Verdict::ViewStale, monotonic_start.elapsed());
         }
 
@@ -441,11 +471,11 @@ where
                 monotonic_start.elapsed(),
             );
         }
-        let view_lags_within_freshness_gap = !identity_mismatch
+        let view_lags_within_exchange_freshness_gap = !identity_mismatch
             && view_timestamp_ms < rest_timestamp_ms
             && timestamp_delta_ms > self.race_tolerance_ms
-            && timestamp_delta_ms <= self.freshness_limit_ms;
-        if view_lags_within_freshness_gap {
+            && timestamp_delta_ms <= self.exchange_freshness_limit_ms;
+        if view_lags_within_exchange_freshness_gap {
             push_reason(
                 &mut outcome.reason_codes,
                 "view_lags_rest_between_race_and_freshness",

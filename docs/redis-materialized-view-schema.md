@@ -34,6 +34,21 @@ publisher 正常运行时，即使市场完全安静，当前 asset 的 `publish
 推进。`redis_republish_secs = 0` 会禁用该保证并恢复仅由发布意图、启动及故障恢复触发
 重发的旧行为；此时消费者必须另行约定更宽的 freshness 策略。
 
+仓库内的参考消费者 `pm-validator` 将这两个时钟域暴露为独立配置：
+
+- `--exchange-freshness-ms` / `PM_VALIDATOR_EXCHANGE_FRESHNESS_MS`：默认 10,000 ms，
+  约束 exchange `timestamp` 的绝对 age，同时作为 T3.1b 方向性 view-lag 带的上界；这是
+  业务/source 策略，安静的 daily-temperature 等 source 必须显式选择更宽值。
+- `--publication-freshness-ms` / `PM_VALIDATOR_PUBLICATION_FRESHNESS_MS`：默认 150,000 ms，
+  即默认 60s heartbeat 的两倍加 30s 调度/Redis 余量，并早于默认 180s top TTL。
+
+150s 是 fail-closed 的 operational threshold，不是 publisher 的硬实时保证：全量重发按
+asset 串行，Redis 故障重试与 round 时长没有硬上界。自定义 heartbeat/TTL 时必须同步审查
+publication 阈值。exchange 与 publication 任一超限或位于检查时钟之后，validator 都返回
+`VIEW_STALE`，且同轮保留所有维度的 reason；REST 恰好与旧 view 一致也不会豁免 exchange
+业务时效闸门。旧 `--freshness-ms` / `PM_VALIDATOR_FRESHNESS_MS` 仅作为 deprecated 迁移
+fallback，同时填充两维。
+
 非零 top TTL 必须严格大于 `redis_republish_secs`，配置加载和 publisher 启动都会拒绝
 小于或等于心跳周期的值；`redis_top_ttl_secs = 0` 是显式兼容开关，表示 top 继续作为
 无 TTL 的持久 key 写入。

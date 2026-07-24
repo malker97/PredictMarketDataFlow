@@ -19,4 +19,7 @@ pub use model::{
     ViewTopDocument, VIEW_SCHEMA_VERSION,
 };
 pub use report::{HistoryTracker, JsonlWriteError, JsonlWriter};
-pub use validator::{MirrorValidator, ValidatorConfig, ValidatorConfigError};
+pub use validator::{
+    MirrorValidator, ValidatorConfig, ValidatorConfigError, DEFAULT_EXCHANGE_FRESHNESS_MS,
+    DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS,
+};

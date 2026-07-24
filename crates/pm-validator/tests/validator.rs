@@ -10,7 +10,8 @@ use pm_orderbook::generate_orderbook_summary_hash;
 use pm_validator::{
     HistoryTracker, JsonlWriter, MirrorValidator, RedisReadError, RedisViewPayload,
     RedisViewReadFuture, RedisViewReader, ReportKind, RestBookReadError, RestBookReadFuture,
-    RestBookReader, StateTransition, ValidatorConfig, Verdict,
+    RestBookReader, StateTransition, ValidatorConfig, ValidatorConfigError, Verdict,
+    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS,
 };
 use serde_json::{json, Value};
 
@@ -69,11 +70,22 @@ fn validator(
     freshness_ms: u64,
     race_ms: u64,
 ) -> MirrorValidator<StubRedis, StubRest> {
+    validator_with_freshness(view, rest, freshness_ms, freshness_ms, race_ms)
+}
+
+fn validator_with_freshness(
+    view: Result<RedisViewPayload, RedisReadError>,
+    rest: Result<OrderBookResponse, RestBookReadError>,
+    exchange_freshness_ms: u64,
+    publication_freshness_ms: u64,
+    race_ms: u64,
+) -> MirrorValidator<StubRedis, StubRest> {
     MirrorValidator::new(
         StubRedis::returning(view),
         StubRest::returning(rest),
         ValidatorConfig {
-            freshness_limit: Duration::from_millis(freshness_ms),
+            exchange_freshness_limit: Duration::from_millis(exchange_freshness_ms),
+            publication_freshness_limit: Duration::from_millis(publication_freshness_ms),
             race_tolerance: Duration::from_millis(race_ms),
         },
     )
@@ -280,6 +292,211 @@ async fn injected_view_stale_is_not_mislabeled_as_drift() {
         .any(|reason| reason.ends_with("_stale")));
 }
 
+#[test]
+fn freshness_defaults_and_zero_validation_are_dimension_specific() {
+    let defaults = ValidatorConfig::default();
+    assert_eq!(
+        defaults.exchange_freshness_limit,
+        Duration::from_millis(DEFAULT_EXCHANGE_FRESHNESS_MS)
+    );
+    assert_eq!(
+        defaults.publication_freshness_limit,
+        Duration::from_millis(DEFAULT_PUBLICATION_FRESHNESS_MS)
+    );
+    assert_eq!(
+        defaults.race_tolerance,
+        Duration::from_millis(DEFAULT_RACE_TOLERANCE_MS)
+    );
+
+    let source = || {
+        (
+            StubRedis::returning(Err(RedisReadError("unused".to_owned()))),
+            StubRest::returning(Err(RestBookReadError::Transport("unused".to_owned()))),
+        )
+    };
+    let (redis, rest) = source();
+    let exchange_error = MirrorValidator::new(
+        redis,
+        rest,
+        ValidatorConfig {
+            exchange_freshness_limit: Duration::ZERO,
+            ..defaults
+        },
+    )
+    .err();
+    assert_eq!(
+        exchange_error,
+        Some(ValidatorConfigError::ZeroExchangeFreshnessLimit)
+    );
+
+    let (redis, rest) = source();
+    let publication_error = MirrorValidator::new(
+        redis,
+        rest,
+        ValidatorConfig {
+            publication_freshness_limit: Duration::ZERO,
+            ..defaults
+        },
+    )
+    .err();
+    assert_eq!(
+        publication_error,
+        Some(ValidatorConfigError::ZeroPublicationFreshnessLimit)
+    );
+}
+
+#[tokio::test]
+async fn quiet_exact_uses_source_appropriate_exchange_and_fresh_publication_limits() {
+    let book = signed_book(50_000, "9");
+    let outcome = validator_with_freshness(
+        Ok(synced_view(&book, 199_000)),
+        Ok(book),
+        200_000,
+        5_000,
+        200,
+    )
+    .validate_asset_at(ASSET, 200_000)
+    .await;
+
+    assert_eq!(outcome.verdict, Verdict::Exact);
+    assert!(outcome.reason_codes.is_empty());
+    assert_eq!(outcome.exchange_freshness_limit_ms, 200_000);
+    assert_eq!(outcome.publication_freshness_limit_ms, 5_000);
+    assert_eq!(outcome.view_published_at_ms, Some(199_000));
+    assert_eq!(outcome.view_snapshot_published_at_ms, Some(199_000));
+}
+
+#[tokio::test]
+async fn default_publication_contract_accepts_two_heartbeats_plus_margin_boundary() {
+    let quiet_book = signed_book(145_000, "9");
+    let quiet = MirrorValidator::new(
+        StubRedis::returning(Ok(synced_view(&quiet_book, 30_000))),
+        StubRest::returning(Ok(quiet_book)),
+        ValidatorConfig::default(),
+    )
+    .unwrap()
+    .validate_asset_at(ASSET, 150_000)
+    .await;
+    assert_eq!(quiet.verdict, Verdict::Exact);
+
+    let current = signed_book(300_000, "9");
+    let at_boundary = MirrorValidator::new(
+        StubRedis::returning(Ok(synced_view(&current, 150_000))),
+        StubRest::returning(Ok(current.clone())),
+        ValidatorConfig::default(),
+    )
+    .unwrap()
+    .validate_asset_at(ASSET, 300_000)
+    .await;
+    assert_eq!(at_boundary.verdict, Verdict::Exact);
+
+    let beyond_boundary = MirrorValidator::new(
+        StubRedis::returning(Ok(synced_view(&current, 149_999))),
+        StubRest::returning(Ok(current)),
+        ValidatorConfig::default(),
+    )
+    .unwrap()
+    .validate_asset_at(ASSET, 300_000)
+    .await;
+    assert_eq!(beyond_boundary.verdict, Verdict::ViewStale);
+    assert!(beyond_boundary
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_top_published_at_stale"));
+}
+
+#[tokio::test]
+async fn exchange_and_publication_staleness_preserve_all_dimension_reasons() {
+    let book = signed_book(1_000, "9");
+    let outcome =
+        validator_with_freshness(Ok(synced_view(&book, 2_000)), Ok(book), 5_000, 5_000, 200)
+            .validate_asset_at(ASSET, 10_000)
+            .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewStale);
+    for reason in [
+        "view_exchange_timestamp_stale",
+        "view_top_published_at_stale",
+        "view_snapshot_published_at_stale",
+    ] {
+        assert!(
+            outcome.reason_codes.iter().any(|actual| actual == reason),
+            "missing {reason:?} from {:?}",
+            outcome.reason_codes
+        );
+    }
+}
+
+#[tokio::test]
+async fn stopped_publisher_is_stale_even_when_exchange_timestamp_is_fresh() {
+    let book = signed_book(99_500, "9");
+    let outcome =
+        validator_with_freshness(Ok(synced_view(&book, 80_000)), Ok(book), 1_000, 10_000, 200)
+            .validate_asset_at(ASSET, 100_000)
+            .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewStale);
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_top_published_at_stale"));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_snapshot_published_at_stale"));
+    assert!(!outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_exchange_timestamp_stale"));
+}
+
+#[tokio::test]
+async fn future_exchange_and_publication_timestamps_report_their_own_clock_domain() {
+    let future_exchange = signed_book(100_001, "9");
+    let exchange_outcome = validator_with_freshness(
+        Ok(synced_view(&future_exchange, 99_900)),
+        Ok(signed_book(100_000, "9")),
+        1_000,
+        1_000,
+        200,
+    )
+    .validate_asset_at(ASSET, 100_000)
+    .await;
+    assert_eq!(exchange_outcome.verdict, Verdict::ViewStale);
+    assert!(exchange_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_exchange_timestamp_in_future"));
+    assert!(!exchange_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason.contains("published_at_in_future")));
+
+    let current = signed_book(100_000, "9");
+    let publication_outcome = validator_with_freshness(
+        Ok(synced_view(&current, 100_001)),
+        Ok(current),
+        1_000,
+        1_000,
+        200,
+    )
+    .validate_asset_at(ASSET, 100_000)
+    .await;
+    assert_eq!(publication_outcome.verdict, Verdict::ViewStale);
+    assert!(publication_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_top_published_at_in_future"));
+    assert!(publication_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_snapshot_published_at_in_future"));
+    assert!(!publication_outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_exchange_timestamp_in_future"));
+}
+
 #[tokio::test]
 async fn injected_unavailable_records_rest_failure_without_retry() {
     let book = signed_book(10_000, "9");
@@ -293,7 +510,8 @@ async fn injected_unavailable_records_rest_failure_without_retry() {
         redis,
         rest,
         ValidatorConfig {
-            freshness_limit: Duration::from_millis(1_000),
+            exchange_freshness_limit: Duration::from_millis(1_000),
+            publication_freshness_limit: Duration::from_millis(1_000),
             race_tolerance: Duration::from_millis(200),
         },
     )
@@ -374,6 +592,32 @@ async fn injected_view_lag_between_race_and_freshness_is_view_stale() {
         .reason_codes
         .iter()
         .any(|reason| reason == "full_depth_mismatch"));
+}
+
+#[tokio::test]
+async fn active_lag_gap_uses_exchange_not_publication_freshness() {
+    let view_book = signed_book(10_000, "7");
+    let rest_book = signed_book(16_000, "9");
+    let outcome = validator_with_freshness(
+        Ok(synced_view(&view_book, 16_900)),
+        Ok(rest_book),
+        8_000,
+        1_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 17_000)
+    .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewStale);
+    assert_eq!(outcome.timestamp_delta_ms, Some(6_000));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_lags_rest_between_race_and_freshness"));
+    assert!(!outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason.contains("published_at_stale")));
 }
 
 #[tokio::test]
