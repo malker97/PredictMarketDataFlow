@@ -1,0 +1,16 @@
+[Unit]
+Description=Polymarket crypto-only soak validator
+After=redis-server.service pm-marketdata@crypto-hourly.service
+Requires=pm-marketdata@crypto-hourly.service
+
+[Service]
+Type=simple
+User=zhengmao
+WorkingDirectory=/home/zhengmao/soak
+EnvironmentFile=/etc/pm-validator/crypto-hourly.env
+ExecStart=/usr/local/bin/pm-validator
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+KillSignal=SIGTERM
+

@@ -38,11 +38,10 @@ T2.4d `9e24e09`、T3.5 `870857f`。T1.3c 同一录制回放
 这些本地修复与 dashboard 尚未部署到 VM，不能据此宣称新 soak 原始 DRIFT 已归零或
 control-event race 已在生产 soak 验证。
 
-1. **T3.2 干净 soak 跑满 24h** — 已获准 SSH/部署。备份后部署三项 binary，保持
-   daily-temperature stopped；crypto-hourly 设 `PM_MD_CRYPTO_SYMBOLS=bitcoin,ethereum`，
-   validator 从 `pm:v2:catalog:crypto-hourly` 动态取资产并用 exchange/publication/race
-   `8000/150000/5000ms`。稳定观察后重开 24h 窗口，验收 raw DRIFT=0 且
-   `non_resync_true_drift_count == 0`。
+1. **T3.2c 干净 soak 跑满 24h** — VM 已部署三项 binary，daily-temperature stopped；
+   crypto-hourly 为 BTC/ETH，validator 从 catalog 动态取 24 assets，阈值为
+   `8000/150000/5000ms`。正式窗口从 `2026-07-24T07:49:23Z` 开始，首个 summary
+   raw DRIFT=0 且 `non_resync_true_drift_count=0`。必须继续跑满，不要把 PASS-SO-FAR 当终验。
 2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：

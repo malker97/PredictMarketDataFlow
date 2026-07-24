@@ -69,8 +69,10 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T3.5 | 870857f | validator inspection + 动态 catalog assets + LAN dashboard |
 
 ### 进行中
-- **T3.2**：已获准部署 VM；下一步备份旧二进制/unit/env/soak 产物，部署上述本地提交，
-  停止 daily-temperature，以 BTC/ETH crypto-only 重新打开干净 24h 窗口。
+- **T3.2c**：VM 已部署，BTC/ETH crypto-only 正式 24h 窗口从
+  `2026-07-24T07:49:23Z` 开始。首个 summary 48 checks：raw DRIFT=0、
+  `non_resync_true_drift_count=0`；需持续跑满。卡：
+  `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -90,6 +92,9 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
+- **soak v4（当前）**：BTC/ETH 12 markets / 24 assets，crypto/validator/dashboard active，
+  daily-temperature inactive；dashboard `http://192.168.50.110:8080`。不清 Redis，validator/
+  dashboard 只从 source catalog 取资产。正式开始时间见 `~/soak/SOAK-START.txt`。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
   新 24h crypto-only 窗口。
