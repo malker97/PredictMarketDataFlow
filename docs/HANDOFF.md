@@ -12,16 +12,19 @@
 - **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 stopped；钱包私钥仅存该 EBS，terminate 前需确认备份。
 
 ## 当前状态一句话
-里程碑 1 数据层：24 任务已完成提交（每任务一 commit，HEAD=`953d347`，working tree 干净），干净 soak v3 早期 `non_resync_true_drift_count = 0`（验收核心指标），回放 hash 失败已从 893 压到 67。剩余：T1.3c（resync buffer）→ 校验器分类夹缝小改 → 24h soak 跑满 → AWS 部署对比。
+里程碑 1 数据层：T1.3c 与 T3.1b 已分别提交为 `3a25978` / `b339808`；全仓 149 tests
+全绿，录制回放 hash 失败已从 893 压到 29。干净 soak v3 早期外部裁决口径
+`non_resync_true_drift_count = 0`，但最新本地修复尚未部署。剩余：T1.3d → T3.1c →
+低优先观测补全 → 24h soak → AWS 部署对比。
 
 ## 剩余任务队列（按序，一次一个）
-1. **T1.3c** — resync 期间 delta buffer + watermark（bug #2）。卡 `docs/tasks/T1.3c-resync-delta-buffer.md`。**下一个该做的。** 回放残余 67 失败主要在此领域。
-2. **校验器 [5s,8s] 分类夹缝**（小改，未建卡）— validator freshness 设 = race-window，或让 `[race,freshness]` 带内容差异归 VIEW_STALE 而非 DRIFT。目标：原始 DRIFT 也归 0。见 PROJECT-STATUS §7.1。
+1. **T1.3d** — WS snapshot/迟到 REST control race + recovery 窗口 tick-size 丢失。卡 `docs/tasks/T1.3d-resync-control-event-races.md`。**下一个该做的。**
+2. **T3.1c** — 拆分 validator exchange-age / publication-age freshness。卡 `docs/tasks/T3.1c-validator-freshness-dimensions.md`。
 3. **bug #4 观测缺口**（低优先，可延后）— JSONL v1 加 live apply/resync journal。
 4. **T3.2 干净 soak 跑满 24h** — VM 自监控中。验收 `non_resync_true_drift_count == 0`。
 5. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建实例，部署，对比 WS 延迟。
 
-（T1.1d 已完成，commit 1ce34ed：last_trade_price，回放失败 190→67、ws_book 109→0。）
+（已完成：T1.1d `1ce34ed`、T1.1e `f40d6db`、T1.3c `3a25978`、T3.1b `b339808`。）
 
 ## 铁律
 - 所有 cargo 命令加 `--offline`（sandbox 无 crates.io，依赖已预取）。
@@ -45,10 +48,10 @@
 掌握架构、已完成任务台账、剩余队列、工作协议与环境约束。
 
 然后按 ORCHESTRATION-HANDOFF.md 的「剩余任务队列」逐个推进（一次一个，做完提交再下一个）：
-1. T1.3c（resync delta buffer + watermark）— 下一个该做的
-2. 校验器 [5s,8s] 分类夹缝清理
+1. T1.3d（WS snapshot/迟到 REST race + recovery tick-size）— 下一个该做的
+2. T3.1c（拆分 validator exchange-age / publication-age freshness）
 3. bug #4 观测缺口（低优先，可延后）
-（T1.1d 已完成 commit 1ce34ed，无需再做。）
+（T1.1d/T1.1e/T1.3c/T3.1b 已提交，无需再做。）
 
 铁律：
 - 所有 cargo 命令加 --offline（sandbox 无 crates.io，依赖已预取）。

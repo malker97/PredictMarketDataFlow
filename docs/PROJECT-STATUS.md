@@ -60,14 +60,17 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T1.1d | 1ce34ed | 应用 last_trade_price（回放失败 190→67，ws_book 109→0）|
 | T1.1e | f40d6db | 保留 last-trade wire spelling 与 Metrics v1 兼容性 |
 | T1.3c | 3a25978 | resync recovery queue + hash cutoff + 事务 replay（回放失败 67→29）|
+| T3.1b | b339808 | `[race,freshness]` 方向性 view-lag 归 `VIEW_STALE`；未来 REST fail closed |
 
 ### 进行中
-- 无（T1.3c 已提交；下一项是 validator [5s,8s] 分类夹缝）。
+- 无（T3.1b 已提交；下一项是 T1.3d recovery control races）。
 
 ### 待派发（队列，顺序执行避免同仓并发冲突）
-- **（新，未建卡）校验器 [5s,8s] 分类夹缝**：见 §7。小改。
 - **T1.3d**（T1.3c 审查发现）：WS snapshot 抢先完成/迟到 REST race，以及 recovery
   窗口 tick-size 丢失。卡：`docs/tasks/T1.3d-resync-control-event-races.md`；独立任务，未混入 T1.3c。
+- **T3.1c**（T3.1b 审查发现）：validator 需拆分 exchange-age 与 publication-age
+  freshness；单阈值与 60s publisher heartbeat 语义不一致。卡：
+  `docs/tasks/T3.1c-validator-freshness-dimensions.md`。
 - **（新，未建卡）观测缺口 bug #4**：JSONL v1 缺 live apply/resync journal，无法把 live 计数映射回物理行。T3.2a 报告。低优先，M1 非必需。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
@@ -78,15 +81,18 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
 - **干净 soak v3**（2026-07-24 03:51 UTC 起，T2.4c 二进制 + Redis flushed）：systemd `pm-marketdata@crypto-hourly` / `@daily-temperature` / `pm-soak-validator`（120s 循环，分批 400 asset）/ `pm-soak-health.timer`（小时快照）/ `pm-soak-verdict.timer`（每 20min 出裁决）。
 - **自监控产物**：`~/soak/SOAK-VERDICT.txt`（滚动 pass/fail）、`~/soak/validation.jsonl`（每轮每 asset 判定）、`~/soak/health-log.jsonl`。修复前基线归档在 `~/soak/baseline-pre-fixes/`。
-- **v3 早期读数（前 8min）**：`non_resync_true_drift_count = 0` ✅，残余 DRIFT=48 全在 [5,8]s 带（分类夹缝，非 daemon 错误）。
+- **v3 早期读数（前 8min，历史 VM 产物）**：外部裁决口径
+  `non_resync_true_drift_count = 0` ✅，validator 原始 DRIFT=48 全在 [5,8]s 带。
+  T3.1b 已在本地修正该分类，但尚未 SSH/部署/重启 soak，因此 VM 原始 DRIFT 是否归零未验证。
 - **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 **stopped**（保留 EBS）。⚠️ `/etc/polymarket-executor.env` 的钱包私钥仅存于该 EBS，terminate 前需确认另有备份。SSH 恢复方式见记忆库。
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **校验器 [5s,8s] 分类夹缝**（次要）：视图比 REST 陈旧 5–8 秒且内容有差异时被判 DRIFT（超 race 窗口 5s、未到 freshness 8s）。这是"陈旧但诚实"落进分类缝，非 daemon 报错。真漂移计数（`non_resync_true_drift_count`）已正确排除，值为 0。清理方案二选一：把 validator freshness 设 = race-window（消除该带），或细化 T3.1 判定逻辑（[race,freshness] 带的内容差异归 VIEW_STALE 而非 DRIFT）。
-2. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
-3. **T1.3d recovery control race**：WS snapshot 抢先完成后，迟到 REST response 可把健康
+1. **T1.3d recovery control race**：WS snapshot 抢先完成后，迟到 REST response 可把健康
    book 再打 Dirty；tick-size change 在 Dirty/Resyncing 尚未进入 recovery fence。已另卡。
+2. **T3.1c validator freshness 时钟域**：exchange timestamp 与 top/snapshot
+   `published_at_ms` 仍共用一个阈值；与 60s publisher heartbeat 的默认契约不一致。已另卡。
+3. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
 4. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
    →29 by T1.3c）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
    不含 live attempt/apply journal，剩余项不能全部映射回生产 in-flight 区间。
