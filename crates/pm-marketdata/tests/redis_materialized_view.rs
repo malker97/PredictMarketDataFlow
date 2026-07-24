@@ -7,8 +7,9 @@ use pm_core::types::events::{PriceChange, PriceChangeEvent, Side, TickSizeChange
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
-    asset_snapshot_key, asset_top_key, BackoffPolicy, BookSet, DiscoveredMarket, HealthComponent,
-    MarketSource, MarketWsProtocol, RedisAssetWrite, RedisEnqueueResult, RedisHealthWrite,
+    asset_snapshot_key, asset_top_key, source_catalog_key, BackoffPolicy, BookSet,
+    DiscoveredMarket, HealthComponent, MarketSource, MarketWsProtocol, RedisAssetWrite,
+    RedisCatalogDocument, RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite,
     RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
     RedisPublisherHandle, RedisRuntimeHealth, RedisViewClient, RedisViewError, RedisViewFuture,
     SharedBookSet,
@@ -156,9 +157,11 @@ struct FakeRedisState {
     available: bool,
     asset_attempts: u64,
     health_attempts: u64,
+    catalog_attempts: u64,
     invalidations: u64,
     asset_writes: Vec<RedisAssetWrite>,
     health_batches: Vec<Vec<RedisHealthWrite>>,
+    catalog_writes: Vec<RedisCatalogWrite>,
     snapshots: BTreeMap<String, String>,
 }
 
@@ -169,9 +172,11 @@ impl FakeRedisClient {
                 available,
                 asset_attempts: 0,
                 health_attempts: 0,
+                catalog_attempts: 0,
                 invalidations: 0,
                 asset_writes: Vec::new(),
                 health_batches: Vec::new(),
+                catalog_writes: Vec::new(),
                 snapshots: BTreeMap::new(),
             })),
             changed: Arc::new(Notify::new()),
@@ -206,6 +211,10 @@ impl FakeRedisClient {
             .iter()
             .map(|write| write.top_key.clone())
             .collect()
+    }
+
+    fn catalog_writes(&self) -> Vec<RedisCatalogWrite> {
+        self.lock().catalog_writes.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FakeRedisState> {
@@ -269,6 +278,23 @@ impl RedisViewClient for FakeRedisClient {
         })
     }
 
+    fn write_catalog<'a>(&'a self, write: &'a RedisCatalogWrite) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                state.catalog_attempts = state.catalog_attempts.saturating_add(1);
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else {
+                    state.catalog_writes.push(write.clone());
+                    Ok(())
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
     fn invalidate(&self) {
         let mut state = self.lock();
         state.invalidations = state.invalidations.saturating_add(1);
@@ -323,6 +349,10 @@ impl RedisViewClient for BlockingRedisClient {
         self.inner.write_health(writes)
     }
 
+    fn write_catalog<'a>(&'a self, write: &'a RedisCatalogWrite) -> RedisViewFuture<'a> {
+        self.inner.write_catalog(write)
+    }
+
     fn invalidate(&self) {
         self.inner.invalidate();
     }
@@ -371,6 +401,40 @@ fn publisher_rejects_top_ttl_not_above_republish_interval() {
             Err(RedisPublisherConfigError::TopTtlNotAboveRepublishInterval)
         ));
     }
+}
+
+#[tokio::test]
+async fn source_catalog_is_published_on_startup_and_full_resync() {
+    let books = shared_books();
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.top_ttl = Duration::from_secs(7);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+
+    fake.wait_until(|state| !state.catalog_writes.is_empty())
+        .await;
+    let startup = fake
+        .catalog_writes()
+        .last()
+        .cloned()
+        .expect("startup catalog must exist");
+    assert_eq!(startup.key, source_catalog_key("test-source"));
+    assert_eq!(startup.ttl_seconds, Some(7));
+    let document: RedisCatalogDocument =
+        serde_json::from_str(&startup.json).expect("catalog must be valid JSON");
+    assert_eq!(document.schema_version, 1);
+    assert_eq!(document.source, "test-source");
+    assert_eq!(document.markets.len(), 1);
+    assert_eq!(document.markets[0].condition_id, CONDITION);
+    assert_eq!(document.markets[0].outcomes[0].asset_id, YES_ASSET);
+    assert_eq!(document.markets[0].outcomes[1].asset_id, NO_ASSET);
+
+    let baseline = fake.catalog_writes().len();
+    let _ = handle.request_full_resync();
+    fake.wait_until(|state| state.catalog_writes.len() > baseline)
+        .await;
+    assert!(handle.metrics().catalog_writes_succeeded >= 2);
+    shutdown(handle, task).await;
 }
 
 #[tokio::test]
@@ -454,6 +518,10 @@ async fn zero_top_ttl_preserves_persistent_top_writes() {
         .asset_writes_for(&top_key)
         .iter()
         .all(|write| write.top_ttl_seconds.is_none()));
+    assert!(fake
+        .catalog_writes()
+        .iter()
+        .all(|write| write.ttl_seconds.is_none()));
     shutdown(handle, task).await;
 }
 
@@ -847,7 +915,7 @@ async fn redis_outage_does_not_block_or_change_book_application() {
     let fake = FakeRedisClient::new(false);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
 
-    fake.wait_until(|state| state.asset_attempts >= 1).await;
+    fake.wait_until(|state| state.catalog_attempts >= 1).await;
     let outcome = install_verified_snapshot(&books, YES_ASSET, "100", "0.4");
     assert!(matches!(
         outcome,
@@ -879,7 +947,7 @@ async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
     let fake = FakeRedisClient::new(false);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books, test_config()).unwrap();
 
-    fake.wait_until(|state| state.asset_attempts >= 1).await;
+    fake.wait_until(|state| state.catalog_attempts >= 1).await;
     wait_for_metric(&handle, |metrics| metrics.publish_failures >= 1).await;
     fake.set_available(true);
 

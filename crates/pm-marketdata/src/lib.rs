@@ -29,12 +29,13 @@ pub use observability::{
     init_tracing, init_tracing_from_env, LogFormat, LOG_FORMAT_ENV, TRACING_FIELD_CONVENTIONS,
 };
 pub use redis::{
-    asset_snapshot_key, asset_top_key, runtime_health_key, HealthComponent, RedisAssetWrite,
-    RedisEnqueueResult, RedisHealthWrite, RedisMaterializedViewClient, RedisPublishChange,
-    RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError, RedisPublisherHandle,
-    RedisPublisherMetrics, RedisPublisherReport, RedisRuntimeHealth, RedisSnapshotDocument,
-    RedisSnapshotWrite, RedisSyncReason, RedisSyncState, RedisTopDocument, RedisViewClient,
-    RedisViewError, RedisViewFuture,
+    asset_snapshot_key, asset_top_key, runtime_health_key, source_catalog_key, HealthComponent,
+    RedisAssetWrite, RedisCatalogDocument, RedisCatalogMarket, RedisCatalogOutcome,
+    RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite, RedisMaterializedViewClient,
+    RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
+    RedisPublisherHandle, RedisPublisherMetrics, RedisPublisherReport, RedisRuntimeHealth,
+    RedisSnapshotDocument, RedisSnapshotWrite, RedisSyncReason, RedisSyncState, RedisTopDocument,
+    RedisViewClient, RedisViewError, RedisViewFuture,
 };
 pub use resync::{
     ClobRestClient, ClobRestClientConfig, RestBookClient, RestBookPayload, RestClientError,

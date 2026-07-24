@@ -599,6 +599,11 @@ impl MarketWsProtocol {
     ) -> Result<BookSetUpdate, BookSetError> {
         let update = self.books.write().apply_subscription_diff(diff)?;
         self.notify_assets(&update.added_assets, RedisPublishChange::StateChanged);
+        if !diff.is_empty() {
+            if let Some(publisher) = &self.redis_publisher {
+                publisher.request_full_resync();
+            }
+        }
         Ok(update)
     }
 

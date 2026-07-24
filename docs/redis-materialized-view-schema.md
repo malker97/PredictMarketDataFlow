@@ -1,6 +1,6 @@
 # Redis 物化视图 Schema（pm-marketdata v2）
 
-更新时间：2026-07-23
+更新时间：2026-07-24
 
 ## 定位与一致性约束
 
@@ -57,6 +57,7 @@ fallback，同时填充两维。
 
 | Key | Redis 类型 | TTL | 更新时机 |
 |---|---|---:|---|
+| `pm:v2:catalog:<source>` | STRING（紧凑 JSON） | 与 top 相同，默认 180 秒；0 可禁用 | 启动、发现集合变化、Redis 恢复、默认每 60 秒 publisher 心跳 |
 | `pm:v2:{asset:<asset_id>}:top` | STRING（紧凑 JSON） | 默认 180 秒；0 可禁用 | 每次合并后的 asset 发布意图，以及启动、Redis 恢复和默认每 60 秒 publisher 心跳的全量重发；每次写入均续期 |
 | `pm:v2:{asset:<asset_id>}:snapshot` | STRING（紧凑 JSON） | 默认 3600 秒 | 仅当内存 book 为 `Synced`；与 top 在同一 `MULTI/EXEC` pipeline 写入 |
 | `pm:v1:runtime:<source>:market_ws` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
@@ -76,6 +77,25 @@ snapshot 已先因 TTL 到期而消失。若显式禁用 top TTL，则此关系�
 
 健康 key 保留旧 dashboard 使用的 `pm:v1:runtime:<source>:<component>` 命名和 HASH
 类型。v2 只改变 order-book 视图，不另造一套健康前缀。
+
+## Source catalog 文档
+
+catalog 是当前 daemon 成功发现并实际安装到 `BookSet` 的完整市场集合，不是历史 key
+索引。消费者必须先从 catalog 取得允许的 asset id，再读取对应 top/snapshot；禁止扫描
+`pm:v2:{asset:*}:top` 来推断当前订阅集合。这样即便 Redis 中仍有旧 key，也不会混入
+validator 或 dashboard。
+
+示例：
+
+```json
+{"schema_version":1,"source":"crypto-hourly","published_at_ms":1784930000123,"markets":[{"condition_id":"0xabc","event_slug":"bitcoin-up-or-down-july-24-1pm-et","slug":"bitcoin-up-or-down-july-24-1pm-et","question":"Bitcoin Up or Down?","end_time":"2026-07-24T18:00:00Z","outcomes":[{"label":"Up","asset_id":"123"},{"label":"Down","asset_id":"456"}],"tick_size":"0.01","neg_risk":false}]}
+```
+
+`markets` 按 `condition_id` 稳定排序；每个市场固定包含正、负两个 outcome，顺序分别为
+Gamma 的 Yes/Up 与 No/Down。`tick_size` 保留原始十进制字符串，价格与数量消费端不得转为
+二进制浮点后再用于一致性判断。catalog 使用 top TTL 策略：在订 source 持续续期，daemon
+或 publisher 停止后自然消失。key 缺失、schema/source 不符、过期或 asset 不在 catalog 时
+均须 fail closed。
 
 ## Top 文档
 

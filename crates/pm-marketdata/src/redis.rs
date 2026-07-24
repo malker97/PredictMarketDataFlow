@@ -14,12 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::{BookLevel, Price};
 use pm_orderbook::{DirtyReason, OrderBook, SyncState, SyncStateKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
 
+use crate::discovery::DiscoveredMarket;
 use crate::metrics::MetricsHandle;
 use crate::ws::SharedBookSet;
 
@@ -36,6 +37,66 @@ pub fn asset_top_key(asset_id: &str) -> String {
 #[must_use]
 pub fn asset_snapshot_key(asset_id: &str) -> String {
     format!("pm:v2:{{asset:{asset_id}}}:snapshot")
+}
+
+/// Redis key for the complete market catalog of one daemon source.
+#[must_use]
+pub fn source_catalog_key(source: &str) -> String {
+    format!("pm:v2:catalog:{source}")
+}
+
+/// One outcome entry in a source catalog market.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedisCatalogOutcome {
+    /// Human-readable Gamma outcome label.
+    pub label: String,
+    /// CLOB outcome token / asset id.
+    pub asset_id: String,
+}
+
+/// One binary market in a source catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedisCatalogMarket {
+    /// Polymarket condition identifier.
+    pub condition_id: String,
+    /// Parent event slug.
+    pub event_slug: String,
+    /// Market slug.
+    pub slug: String,
+    /// Human-readable question.
+    pub question: String,
+    /// Gamma end time, when supplied.
+    pub end_time: Option<String>,
+    /// Positive and negative outcomes, in that order.
+    pub outcomes: [RedisCatalogOutcome; 2],
+    /// Minimum price increment, preserving the source decimal spelling.
+    pub tick_size: Option<String>,
+    /// Negative-risk flag from Gamma.
+    pub neg_risk: Option<bool>,
+}
+
+/// Source-scoped catalog consumed by validators and dashboards.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedisCatalogDocument {
+    /// JSON schema revision.
+    pub schema_version: u8,
+    /// Stable daemon source name.
+    pub source: String,
+    /// Local wall-clock publication timestamp.
+    pub published_at_ms: u64,
+    /// Markets sorted by condition id.
+    pub markets: Vec<RedisCatalogMarket>,
+}
+
+/// One source catalog Redis write request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedisCatalogWrite {
+    /// Source-scoped key.
+    pub key: String,
+    /// Compact serialized [`RedisCatalogDocument`].
+    pub json: String,
+    /// Catalog lifetime in whole seconds; `None` preserves a persistent key.
+    pub ttl_seconds: Option<u64>,
 }
 
 /// Redis key for a source-scoped legacy-compatible runtime health hash.
@@ -226,13 +287,18 @@ impl RedisViewError {
 pub type RedisViewFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), RedisViewError>> + Send + 'a>>;
 
-/// Injectable Redis boundary; full fakes need implement only these two write operations.
+/// Injectable Redis boundary. Catalog writes default to a no-op for source-compatible fakes.
 pub trait RedisViewClient: Send + Sync {
     /// Atomically writes one top document and, when present, its verified snapshot.
     fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a>;
 
     /// Pipelines the three legacy-compatible health hash heartbeats.
     fn write_health<'a>(&'a self, writes: &'a [RedisHealthWrite]) -> RedisViewFuture<'a>;
+
+    /// Replaces one source catalog. The default keeps existing injectable fakes source compatible.
+    fn write_catalog<'a>(&'a self, _write: &'a RedisCatalogWrite) -> RedisViewFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Discards any cached connection after a failure or operation timeout.
     fn invalidate(&self) {}
@@ -333,6 +399,18 @@ impl RedisViewClient for RedisMaterializedViewClient {
                     .arg(write.ttl_seconds)
                     .ignore();
             }
+            self.execute(&pipeline).await
+        })
+    }
+
+    fn write_catalog<'a>(&'a self, write: &'a RedisCatalogWrite) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let mut pipeline = ::redis::pipe();
+            let command = pipeline.cmd("SET").arg(&write.key).arg(&write.json);
+            if let Some(ttl_seconds) = write.ttl_seconds {
+                command.arg("EX").arg(ttl_seconds);
+            }
+            command.ignore();
             self.execute(&pipeline).await
         })
     }
@@ -551,6 +629,8 @@ pub struct RedisPublisherMetrics {
     pub heartbeat_republish_rounds: u64,
     /// Successful asset writes completed during periodic freshness republish attempts.
     pub heartbeat_republish_writes: u64,
+    /// Successful source catalog replacements.
+    pub catalog_writes_succeeded: u64,
 }
 
 #[derive(Debug, Default)]
@@ -568,6 +648,7 @@ pub(crate) struct PublisherCounters {
     recoveries_completed: AtomicU64,
     heartbeat_republish_rounds: AtomicU64,
     heartbeat_republish_writes: AtomicU64,
+    catalog_writes_succeeded: AtomicU64,
 }
 
 impl PublisherCounters {
@@ -586,6 +667,7 @@ impl PublisherCounters {
             recoveries_completed: self.recoveries_completed.load(Ordering::Relaxed),
             heartbeat_republish_rounds: self.heartbeat_republish_rounds.load(Ordering::Relaxed),
             heartbeat_republish_writes: self.heartbeat_republish_writes.load(Ordering::Relaxed),
+            catalog_writes_succeeded: self.catalog_writes_succeeded.load(Ordering::Relaxed),
         }
     }
 }
@@ -1036,6 +1118,7 @@ where
         health: &BTreeMap<HealthComponent, HealthIntent>,
         heartbeat_republish: bool,
     ) -> Result<FullRepublishCoverage, RedisViewError> {
+        self.publish_catalog().await?;
         let asset_ids = {
             let books = self.books.read();
             books.asset_ids()
@@ -1067,6 +1150,37 @@ where
         }
         self.publish_health(health).await?;
         Ok(FullRepublishCoverage { asset_revisions })
+    }
+
+    async fn publish_catalog(&self) -> Result<(), RedisViewError> {
+        let markets = {
+            let books = self.books.read();
+            books.markets().values().cloned().collect::<Vec<_>>()
+        };
+        let write = materialize_catalog(
+            &self.config.source,
+            &markets,
+            self.next_published_at_ms(),
+            self.config.top_ttl,
+        )?;
+        match timeout(
+            self.config.operation_timeout,
+            self.client.write_catalog(&write),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                self.counters
+                    .catalog_writes_succeeded
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(RedisViewError::new(format!(
+                "catalog write timed out after {} ms",
+                self.config.operation_timeout.as_millis()
+            ))),
+        }
     }
 
     async fn publish_pending(
@@ -1381,6 +1495,48 @@ fn materialize_asset(
         top_json,
         top_ttl_seconds: (!top_ttl.is_zero()).then_some(top_ttl.as_secs()),
         snapshot,
+    })
+}
+
+fn materialize_catalog(
+    source: &str,
+    markets: &[DiscoveredMarket],
+    published_at_ms: u64,
+    ttl: Duration,
+) -> Result<RedisCatalogWrite, RedisViewError> {
+    let document = RedisCatalogDocument {
+        schema_version: REDIS_VIEW_SCHEMA_VERSION,
+        source: source.to_owned(),
+        published_at_ms,
+        markets: markets
+            .iter()
+            .map(|market| RedisCatalogMarket {
+                condition_id: market.condition_id.clone(),
+                event_slug: market.event_slug.clone(),
+                slug: market.slug.clone(),
+                question: market.question.clone(),
+                end_time: market.end_time.clone(),
+                outcomes: [
+                    RedisCatalogOutcome {
+                        label: market.yes_label.clone(),
+                        asset_id: market.yes_asset_id.clone(),
+                    },
+                    RedisCatalogOutcome {
+                        label: market.no_label.clone(),
+                        asset_id: market.no_asset_id.clone(),
+                    },
+                ],
+                tick_size: market.tick_size.clone(),
+                neg_risk: market.neg_risk,
+            })
+            .collect(),
+    };
+    let json =
+        serde_json::to_string(&document).map_err(|error| RedisViewError::new(error.to_string()))?;
+    Ok(RedisCatalogWrite {
+        key: source_catalog_key(source),
+        json,
+        ttl_seconds: (!ttl.is_zero()).then_some(ttl.as_secs()),
     })
 }
 
