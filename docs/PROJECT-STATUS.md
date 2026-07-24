@@ -75,15 +75,16 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3c | 4b0dfbe | periodic REST audit；WS hash lineage；generation-gated 主动恢复 |
 | T3.5a | ecc561f | dashboard 双侧 trust gate；canonical depth；catalog/selection 竞态修复 |
 | T3.2d | eadfd9e | soak 绑定 marketdata process/release continuity；daily journal 永久 breach latch |
-| T1.3g | （本提交） | resync equal-cutoff 保留 proof-carrying WS lineage；REST prefix 不再误判 DRIFT |
+| T1.3g | c6a6dac | resync equal-cutoff 保留 proof-carrying WS lineage；REST prefix 不再误判 DRIFT |
 
 ### 进行中
-- **T3.2c**：当前窗口从 `2026-07-24T13:52:41Z` 开始并绑定 run
-  `1784901161061-33098` / MainPID 33098，continuity 仍有效，但累计
-  `non_resync_true_drift_count=2`，已按 strict 标准永久不合格。T1.3g 本地修复、232 个 Rust
-  tests、贯通测试、录制回放与离线门禁均全绿；待批准后统一部署，归档当前产物并重新起算
-  24h。卡：
-  `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
+- **T3.2c**：T1.3g release 已部署，新 strict 窗口从 `2026-07-24T17:36:56Z` 开始，绑定
+  validator run `1784914616393-57244` 与 marketdata PID 48788 / InvocationID
+  `fa5cc5e363d642fbbe6e82d43e5011f3`。17:42 UTC 自动裁决累计 264 validations，raw
+  `DRIFT=0`、`CONTENT_MISMATCH=0`、`non_resync_true_drift_count=0`；continuity 全通过，因
+  最新轮仅 19/24 content-resolved 而按设计保持 `REVIEW`。最早满 24h 时间为
+  `2026-07-25T17:36:56Z`，届时再做 duration/cadence/WS/recorder/Redis/strict coverage 终验。
+  卡：`docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -98,31 +99,39 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
-- **T3.2**：部署新版本后，干净 BTC/ETH 24h soak 跑满（见 §6）。
+- **T3.2**：等待当前干净 BTC/ETH 窗口跑满 24h 并执行独立终验（见 §6）。
 - **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **soak v4（当前）**：BTC/ETH 动态 catalog 当前 14 markets / 28 assets，crypto/validator/
-  dashboard active，daily-temperature inactive；dashboard `http://192.168.50.110:8080`。
-  T2.3c/T3.5a release 为
-  `/home/zhengmao/releases/polymarket-20260724T134427Z-t23c-t35a`，旧失败窗口归档到
-  `~/soak/pre-t23c-t35a-20260724T134504Z/`，warmup 归档到
-  `~/soak/warmup-t23c-t35a-20260724T135218Z/`。正式窗口起点
-  `2026-07-24T13:52:41Z`，绑定 `SOAK-RUN-ID=1784901161061-33098`；未清 Redis。
-  T3.2d proof 为 `~/soak/SOAK-MARKETDATA-PROOF.json`（mode `0444`，SHA256
-  `8cbdfc8c21bc4ab5298f9b48f70840e0ed33a6aa1283daccc14f40c4ba51f625`），绑定 marketdata
-  PID 31965 / InvocationID `a229e44879284cb28f85f9b4ed11099c` / `NRestarts=0` 与 release
-  hashes，backfill journal 至 `2026-07-24T15:05:51Z`；health `continuity_ok=true`，breach absent。
-  soak scripts/evidence release 为 `/home/zhengmao/releases/soak-20260724T150550Z-t32d`。16:00 UTC
-  verdict 已累计 raw `DRIFT=2` / `CONTENT_MISMATCH=2` /
-  `non_resync_true_drift_count=2`，因此 continuity 虽未中断，本窗口也已永久不合格；服务仅继续
-  用于观察，等待 T1.3g 修复后归档并重启新窗口。
+- **soak v4（当前）**：T1.3g commit `c6a6dac` 的 VM-native release 为
+  `/home/zhengmao/releases/polymarket-20260724T170151Z-t13g`，manifest SHA256
+  `3b734e8d6adc8eb3d732555c01e41d0a2d8d14aaefdc05582575050545cb32b9`。旧失败窗口完整归档到
+  `~/soak/pre-t13g-20260724T170806Z/`；未清 Redis，daily-temperature 全程 inactive。动态
+  catalog 在切换时为 12 markets / 24 assets，crypto/validator/dashboard 与 health/verdict
+  timers 均 active，dashboard 为 `http://192.168.50.110:8080`。
+- **T1.3g warmup**：归档于 `~/soak/warmup-t13g-20260724T173432Z/`，43 个完整 round / 1,032
+  validations，raw `DRIFT=0`、`CONTENT_MISMATCH=0`、non-resync drift=0，所有 assets 都至少
+  content-resolved 一次。高更新频率下没有单轮 24/24 resolved（最高 22/24），因此它只作为
+  rolling/final verdict 条件，不作为起跑前置；最终 24h 验收仍不放宽。warmup 中一次 WS 重连/
+  resync 波段在正式 START 前已恢复 24/24 Synced；正式 metrics baseline 冻结 `disconnects=1`，
+  后续只计算窗口增量，recorder/Redis/recording failure baseline 全为 0。
+- **当前正式窗口**：起点 `2026-07-24T17:36:56Z`，validator run
+  `1784914616393-57244`；marketdata PID 48788 / InvocationID
+  `fa5cc5e363d642fbbe6e82d43e5011f3` / `NRestarts=0`。continuity proof 为
+  `~/soak/SOAK-MARKETDATA-PROOF.json`（mode `0444`，SHA256
+  `e9309833ffa0843aedae4c5e442b1f35cf42f714772c7df1b8f941ae7ad123af`），journal backfill 至
+  `2026-07-24T17:37:58Z`，daily entries=0；health 三项 continuity checks 全 true、breach absent。
+  17:42 UTC timer verdict 为 264 validations、raw DRIFT/MISMATCH/non-resync drift 全 0；最新轮
+  19/24 content-resolved，故 `RESULT: REVIEW` 正确 fail closed。最早完成时间
+  `2026-07-25T17:36:56Z`。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
   新 24h crypto-only 窗口。
 - **自监控产物**：`~/soak/SOAK-START.txt` + `SOAK-RUN-ID.txt`（正式窗口/validator 绑定）、
   `SOAK-MARKETDATA-PROOF.json`（marketdata process/release/journal continuity）、
+  `SOAK-METRICS-BASELINE.json`（正式起点前累计指标基线）、
+  `SOAK-EARLIEST-COMPLETION.txt`（最早 86,400 秒完成时间）、
   `SOAK-CONTINUITY-BREACH.json`（仅在违规时原子创建并永久锁存）、`SOAK-VERDICT.txt`（滚动
   裁决）、`validation.jsonl`（每轮每 asset 判定）、`health-log.jsonl`。修复前基线归档在
   `~/soak/baseline-pre-fixes/`。

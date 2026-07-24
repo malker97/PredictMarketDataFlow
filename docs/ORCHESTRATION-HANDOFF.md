@@ -34,18 +34,19 @@
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
-T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g（本提交）。T1.3g 后 workspace 232 Rust tests、
+T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`。T1.3g 后 workspace 232 Rust tests、
 continuity fixtures 与离线门禁全绿；T3.5a 的 Node 6 tests 保持全绿，同一录制回放
 `39912/34/3822` 不变。
-T2.3c/T3.5a 已部署到 VM，28/28 API 与真实浏览器验收通过；T3.2d 已在不重启业务服务、不重置
-窗口的前提下绑定 marketdata process/release continuity。
+T1.3g 已统一部署到 VM；当前动态 catalog 12 markets / 24 assets 的 API 与真实浏览器验收通过，
+T3.2d continuity 已绑定到新 release/process，新 strict 窗口正在运行。
 
-1. **T3.2c 重新启动干净 24h soak** — T1.3g 已在本地保留 proof-carrying
-   `[cutoff,current]` lineage，端到端 Redis/validator/REST-audit 测试、232 tests、离线门禁与
-   录制前后对比全绿。现窗口 continuity 虽仍有效，但 round 204 已累计
-   raw DRIFT=2 / CONTENT_MISMATCH=2 / `non_resync_true_drift_count=2`，strict 标准下永久不合格。
-   经 SSH/重启确认后统一部署、归档当前窗口，从空 validation 输出重新绑定 run/process proof
-   并起算 24h。
+1. **T3.2c 跑满并终验当前 24h soak** — 正式窗口从 `2026-07-24T17:36:56Z` 起，绑定
+   validator run `1784914616393-57244`、marketdata PID 48788 / InvocationID
+   `fa5cc5e363d642fbbe6e82d43e5011f3` 和 T1.3g release。17:42 UTC 自动裁决 raw DRIFT=0、
+   CONTENT_MISMATCH=0、`non_resync_true_drift_count=0`，continuity 全通过；因 latest round
+   19/24 content-resolved 而按设计 REVIEW。最早 `2026-07-25T17:36:56Z` 才可执行 duration、
+   cadence、raw/summary、process/journal、WS disconnect delta、recorder/Redis 和 strict coverage
+   全量终验，不能把 `PASS-SO-FAR` 当 24h PASS。
 2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
