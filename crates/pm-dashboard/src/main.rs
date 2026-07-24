@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,7 +50,7 @@ impl Config {
         let publication_freshness = duration_env("PM_DASHBOARD_PUBLICATION_FRESHNESS_MS", 150_000)?;
         let race_window = duration_env("PM_DASHBOARD_RACE_WINDOW_MS", 5_000)?;
         let catalog_cache = duration_env("PM_DASHBOARD_CATALOG_CACHE_MS", 30_000)?;
-        let comparison_cache = duration_env("PM_DASHBOARD_COMPARISON_CACHE_MS", 2_000)?;
+        let comparison_cache = duration_env("PM_DASHBOARD_COMPARISON_CACHE_MS", 500)?;
         let max_comparisons = env_value("PM_DASHBOARD_MAX_COMPARISONS", "8").parse()?;
         if max_comparisons == 0 {
             return Err("PM_DASHBOARD_MAX_COMPARISONS must be greater than zero".into());
@@ -82,13 +84,34 @@ struct Cached<T> {
     value: T,
 }
 
+#[derive(Default)]
+struct ComparisonState {
+    cache: HashMap<String, Cached<Value>>,
+    gates: HashMap<String, Arc<Mutex<()>>>,
+}
+
+type ComparisonFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, ApiError>> + Send + 'a>>;
+
+trait ComparisonInspector: Send + Sync {
+    fn inspect<'a>(&'a self, asset_id: &'a str) -> ComparisonFuture<'a>;
+}
+
+impl ComparisonInspector for Validator {
+    fn inspect<'a>(&'a self, asset_id: &'a str) -> ComparisonFuture<'a> {
+        Box::pin(async move {
+            serde_json::to_value(self.inspect_asset(asset_id).await)
+                .map_err(|error| ApiError::internal(error.to_string()))
+        })
+    }
+}
+
 struct AppState {
     config: Config,
-    validator: Validator,
+    validator: Box<dyn ComparisonInspector>,
     redis_client: redis::Client,
     redis_connection: Mutex<Option<redis::aio::MultiplexedConnection>>,
     catalog: Mutex<Option<Cached<RedisCatalogDocument>>>,
-    comparisons: Mutex<HashMap<String, Cached<Value>>>,
+    comparisons: Mutex<ComparisonState>,
     comparison_slots: Semaphore,
 }
 
@@ -109,6 +132,13 @@ impl AppState {
                 race_tolerance: config.race_window,
             },
         )?;
+        Self::with_inspector(config, Box::new(validator))
+    }
+
+    fn with_inspector(
+        config: Config,
+        validator: Box<dyn ComparisonInspector>,
+    ) -> Result<Self, BoxError> {
         Ok(Self {
             redis_client: redis::Client::open(config.redis_url.clone())?,
             comparison_slots: Semaphore::new(config.max_comparisons),
@@ -116,7 +146,7 @@ impl AppState {
             validator,
             redis_connection: Mutex::new(None),
             catalog: Mutex::new(None),
-            comparisons: Mutex::new(HashMap::new()),
+            comparisons: Mutex::new(ComparisonState::default()),
         })
     }
 
@@ -168,10 +198,15 @@ impl AppState {
         let catalog: RedisCatalogDocument = serde_json::from_str(&json)
             .map_err(|error| format!("catalog decode failed: {error}"))?;
         let candidate = validate_catalog(&self.config, catalog)?;
+        Ok(self.store_catalog(candidate).await)
+    }
+
+    async fn store_catalog(&self, candidate: RedisCatalogDocument) -> RedisCatalogDocument {
+        // Every nested acquisition uses catalog -> comparisons; neither lock crosses I/O.
         let mut cache = self.catalog.lock().await;
         if let Some(current) = cache.as_ref() {
             if !catalog_candidate_can_replace(&current.value, &candidate) {
-                return Ok(current.value.clone());
+                return current.value.clone();
             }
         }
         *cache = Some(Cached {
@@ -179,8 +214,9 @@ impl AppState {
             value: candidate.clone(),
         });
         let mut comparisons = self.comparisons.lock().await;
-        retain_catalog_comparisons(&mut comparisons, &candidate);
-        Ok(candidate)
+        retain_catalog_comparisons(&mut comparisons.cache, &candidate);
+        retain_catalog_gates(&mut comparisons.gates, &candidate);
+        candidate
     }
 
     async fn comparison(&self, asset_id: &str) -> Result<Value, ApiError> {
@@ -190,41 +226,61 @@ impl AppState {
                 "asset is not present in the current catalog",
             ));
         }
+        let gate = {
+            let catalog = self.catalog.lock().await;
+            ensure_current_asset(catalog.as_ref(), asset_id)?;
+            let mut comparisons = self.comparisons.lock().await;
+            if let Some(value) =
+                fresh_comparison(&comparisons.cache, asset_id, self.config.comparison_cache)
+            {
+                return Ok(value);
+            }
+            Arc::clone(
+                comparisons
+                    .gates
+                    .entry(asset_id.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+
+        let result = {
+            let _asset_guard = gate.lock().await;
+            self.comparison_under_gate(asset_id).await
+        };
+        self.prune_retired_gate(asset_id, &gate).await;
+        result
+    }
+
+    async fn comparison_under_gate(&self, asset_id: &str) -> Result<Value, ApiError> {
         {
             let catalog = self.catalog.lock().await;
-            if !catalog
-                .as_ref()
-                .is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id))
-            {
-                return Err(ApiError::not_found(
-                    "asset is not present in the current catalog",
-                ));
-            }
+            ensure_current_asset(catalog.as_ref(), asset_id)?;
             let comparisons = self.comparisons.lock().await;
-            if let Some(cached) = comparisons.get(asset_id) {
-                if cached.loaded_at.elapsed() <= self.config.comparison_cache {
-                    return Ok(cached.value.clone());
-                }
+            if let Some(value) =
+                fresh_comparison(&comparisons.cache, asset_id, self.config.comparison_cache)
+            {
+                return Ok(value);
             }
         }
-        let _permit = self
+
+        let permit = self
             .comparison_slots
             .acquire()
             .await
             .map_err(|_| ApiError::unavailable("comparison worker is shutting down"))?;
-        let inspection = self.validator.inspect_asset(asset_id).await;
-        let value = serde_json::to_value(inspection)
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let value = self.validator.inspect(asset_id).await?;
+        drop(permit);
+
         let catalog = self.catalog.lock().await;
-        let asset_is_current = catalog
+        if !catalog
             .as_ref()
-            .is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id));
-        if !asset_is_current {
+            .is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id))
+        {
             return Err(ApiError::not_found(
                 "asset left the catalog while comparison was running",
             ));
         }
-        self.comparisons.lock().await.insert(
+        self.comparisons.lock().await.cache.insert(
             asset_id.to_owned(),
             Cached {
                 loaded_at: Instant::now(),
@@ -232,6 +288,26 @@ impl AppState {
             },
         );
         Ok(value)
+    }
+
+    async fn prune_retired_gate(&self, asset_id: &str, gate: &Arc<Mutex<()>>) {
+        let catalog = self.catalog.lock().await;
+        if catalog
+            .as_ref()
+            .is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id))
+        {
+            return;
+        }
+        let mut comparisons = self.comparisons.lock().await;
+        // The map and this caller are the final two owners when no waiter can still use the gate.
+        let remove = comparisons
+            .gates
+            .get(asset_id)
+            .is_some_and(|current| Arc::ptr_eq(current, gate))
+            && Arc::strong_count(gate) == 2;
+        if remove {
+            comparisons.gates.remove(asset_id);
+        }
     }
 
     async fn health(&self) -> Result<Value, String> {
@@ -272,6 +348,7 @@ struct ErrorBody<'a> {
     error: &'a str,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: u16,
     message: String,
@@ -436,6 +513,30 @@ fn catalog_contains_asset(catalog: &RedisCatalogDocument, asset_id: &str) -> boo
         .any(|outcome| outcome.asset_id == asset_id)
 }
 
+fn ensure_current_asset(
+    catalog: Option<&Cached<RedisCatalogDocument>>,
+    asset_id: &str,
+) -> Result<(), ApiError> {
+    if catalog.is_some_and(|cached| catalog_contains_asset(&cached.value, asset_id)) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(
+            "asset is not present in the current catalog",
+        ))
+    }
+}
+
+fn fresh_comparison(
+    comparisons: &HashMap<String, Cached<Value>>,
+    asset_id: &str,
+    max_age: Duration,
+) -> Option<Value> {
+    comparisons
+        .get(asset_id)
+        .filter(|cached| cached.loaded_at.elapsed() <= max_age)
+        .map(|cached| cached.value.clone())
+}
+
 fn retain_catalog_comparisons<T>(
     comparisons: &mut HashMap<String, T>,
     catalog: &RedisCatalogDocument,
@@ -447,6 +548,22 @@ fn retain_catalog_comparisons<T>(
         .map(|outcome| outcome.asset_id.as_str())
         .collect();
     comparisons.retain(|asset_id, _| active_assets.contains(asset_id.as_str()));
+}
+
+fn retain_catalog_gates(
+    gates: &mut HashMap<String, Arc<Mutex<()>>>,
+    catalog: &RedisCatalogDocument,
+) {
+    let active_assets: HashSet<&str> = catalog
+        .markets
+        .iter()
+        .flat_map(|market| market.outcomes.iter())
+        .map(|outcome| outcome.asset_id.as_str())
+        .collect();
+    // Active retired gates remain shared until their last request performs final cleanup.
+    gates.retain(|asset_id, gate| {
+        active_assets.contains(asset_id.as_str()) || Arc::strong_count(gate) > 1
+    });
 }
 
 struct HttpResponse {
@@ -539,7 +656,133 @@ fn unix_timestamp_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[derive(Clone)]
+    struct StubInspector {
+        calls: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        failures_remaining: Arc<AtomicUsize>,
+        release: Option<Arc<Semaphore>>,
+    }
+
+    impl StubInspector {
+        fn immediate(failures: usize) -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                failures_remaining: Arc::new(AtomicUsize::new(failures)),
+                release: None,
+            }
+        }
+
+        fn blocked() -> Self {
+            Self {
+                release: Some(Arc::new(Semaphore::new(0))),
+                ..Self::immediate(0)
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn release(&self, permits: usize) {
+            self.release
+                .as_ref()
+                .expect("blocked inspector has a release semaphore")
+                .add_permits(permits);
+        }
+    }
+
+    impl ComparisonInspector for StubInspector {
+        fn inspect<'a>(&'a self, asset_id: &'a str) -> ComparisonFuture<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            let should_fail = self
+                .failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
+            let active_counter = Arc::clone(&self.active);
+            let release = self.release.clone();
+            let asset_id = asset_id.to_owned();
+            Box::pin(async move {
+                if let Some(release) = release {
+                    let permit = release.acquire_owned().await.map_err(|_| {
+                        ApiError::unavailable("test inspection release semaphore closed")
+                    })?;
+                    permit.forget();
+                }
+                active_counter.fetch_sub(1, Ordering::SeqCst);
+                if should_fail {
+                    Err(ApiError::unavailable("injected inspection failure"))
+                } else {
+                    Ok(json!({"asset_id": asset_id, "call": call}))
+                }
+            })
+        }
+    }
+
+    fn test_config() -> Config {
+        Config {
+            bind: "127.0.0.1:0".parse().expect("valid test bind"),
+            redis_url: "redis://127.0.0.1:6379/".to_owned(),
+            source: "crypto-hourly".to_owned(),
+            clob_endpoint: "https://clob.polymarket.com".to_owned(),
+            request_timeout: Duration::from_secs(1),
+            exchange_freshness: Duration::from_secs(8),
+            publication_freshness: Duration::from_secs(150),
+            race_window: Duration::from_secs(5),
+            catalog_cache: Duration::from_secs(30),
+            comparison_cache: Duration::from_secs(5),
+            max_comparisons: 8,
+        }
+    }
+
+    fn test_state(inspector: StubInspector) -> Arc<AppState> {
+        Arc::new(
+            AppState::with_inspector(test_config(), Box::new(inspector))
+                .expect("test state is valid"),
+        )
+    }
+
+    async fn wait_for_calls(inspector: &StubInspector, expected: usize) {
+        timeout(Duration::from_secs(1), async {
+            while inspector.calls() < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("inspection calls reached expected count");
+    }
+
+    async fn wait_for_gate_owners(state: &AppState, asset_id: &str, expected: usize) {
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let owner_count = state
+                    .comparisons
+                    .lock()
+                    .await
+                    .gates
+                    .get(asset_id)
+                    .map(Arc::strong_count)
+                    .unwrap_or_default();
+                if owner_count >= expected {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gate reached expected owner count");
+    }
 
     fn catalog_market(
         condition_id: &str,
@@ -565,6 +808,31 @@ mod tests {
             tick_size: Some("0.01".to_owned()),
             neg_risk: Some(false),
         }
+    }
+
+    fn catalog_with_market(
+        published_at_ms: u64,
+        condition_id: &str,
+        first_asset: &str,
+        second_asset: &str,
+    ) -> RedisCatalogDocument {
+        RedisCatalogDocument {
+            schema_version: 1,
+            source: "crypto-hourly".to_owned(),
+            published_at_ms,
+            markets: vec![catalog_market(condition_id, first_asset, second_asset)],
+        }
+    }
+
+    async fn install_test_catalog(state: &AppState) {
+        state
+            .store_catalog(catalog_with_market(
+                unix_timestamp_ms(),
+                "one",
+                "active-a",
+                "active-b",
+            ))
+            .await;
     }
 
     #[test]
@@ -637,5 +905,185 @@ mod tests {
         ));
         assert!(catalog_candidate_can_replace(&current, &current));
         assert!(catalog_candidate_can_replace(&current, &newer));
+    }
+
+    #[tokio::test]
+    async fn same_asset_concurrent_misses_share_one_inspection() {
+        let inspector = StubInspector::blocked();
+        let state = test_state(inspector.clone());
+        install_test_catalog(&state).await;
+
+        let first = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.comparison("active-a").await }
+        });
+        wait_for_calls(&inspector, 1).await;
+        let second = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.comparison("active-a").await }
+        });
+        wait_for_gate_owners(&state, "active-a", 3).await;
+        assert_eq!(inspector.calls(), 1);
+
+        inspector.release(1);
+        let first = first.await.expect("first task completes").expect("success");
+        let second = second
+            .await
+            .expect("second task completes")
+            .expect("success");
+        assert_eq!(first, second);
+        assert_eq!(inspector.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn different_assets_can_inspect_concurrently() {
+        let inspector = StubInspector::blocked();
+        let state = test_state(inspector.clone());
+        install_test_catalog(&state).await;
+
+        let first = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.comparison("active-a").await }
+        });
+        let second = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.comparison("active-b").await }
+        });
+        wait_for_calls(&inspector, 2).await;
+        assert_eq!(inspector.max_active.load(Ordering::SeqCst), 2);
+
+        inspector.release(2);
+        first.await.expect("first task completes").expect("success");
+        second
+            .await
+            .expect("second task completes")
+            .expect("success");
+        assert_eq!(inspector.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn fresh_comparison_cache_skips_inspection() {
+        let inspector = StubInspector::immediate(0);
+        let state = test_state(inspector.clone());
+        install_test_catalog(&state).await;
+
+        let first = state.comparison("active-a").await.expect("first success");
+        let second = state.comparison("active-a").await.expect("cache success");
+
+        assert_eq!(first, second);
+        assert_eq!(inspector.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_inspection_is_not_cached_and_next_request_retries() {
+        let inspector = StubInspector::immediate(1);
+        let state = test_state(inspector.clone());
+        install_test_catalog(&state).await;
+
+        let error = state
+            .comparison("active-a")
+            .await
+            .expect_err("first inspection fails");
+        assert_eq!(error.status, 503);
+        let success = state
+            .comparison("active-a")
+            .await
+            .expect("second inspection retries successfully");
+        let cached = state
+            .comparison("active-a")
+            .await
+            .expect("successful retry is cached");
+
+        assert_eq!(success, cached);
+        assert_eq!(inspector.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn catalog_retirement_prunes_cached_value_and_idle_gate() {
+        let inspector = StubInspector::immediate(0);
+        let state = test_state(inspector.clone());
+        install_test_catalog(&state).await;
+        state
+            .comparison("active-a")
+            .await
+            .expect("comparison populates cache and gate");
+        let next_timestamp = state
+            .catalog
+            .lock()
+            .await
+            .as_ref()
+            .expect("catalog installed")
+            .value
+            .published_at_ms
+            .saturating_add(1);
+
+        state
+            .store_catalog(catalog_with_market(
+                next_timestamp,
+                "two",
+                "active-c",
+                "active-d",
+            ))
+            .await;
+
+        let comparisons = state.comparisons.lock().await;
+        assert!(!comparisons.cache.contains_key("active-a"));
+        assert!(!comparisons.gates.contains_key("active-a"));
+        drop(comparisons);
+        let error = state
+            .comparison("active-a")
+            .await
+            .expect_err("retired asset is rejected");
+        assert_eq!(error.status, 404);
+        assert_eq!(inspector.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn active_gate_is_removed_after_asset_retires() {
+        let inspector = StubInspector::blocked();
+        let state = test_state(inspector.clone());
+        install_test_catalog(&state).await;
+        let request = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.comparison("active-a").await }
+        });
+        wait_for_calls(&inspector, 1).await;
+        let next_timestamp = state
+            .catalog
+            .lock()
+            .await
+            .as_ref()
+            .expect("catalog installed")
+            .value
+            .published_at_ms
+            .saturating_add(1);
+
+        state
+            .store_catalog(catalog_with_market(
+                next_timestamp,
+                "two",
+                "active-c",
+                "active-d",
+            ))
+            .await;
+        assert!(state
+            .comparisons
+            .lock()
+            .await
+            .gates
+            .contains_key("active-a"));
+
+        inspector.release(1);
+        let error = request
+            .await
+            .expect("request task completes")
+            .expect_err("retired result is rejected");
+        assert_eq!(error.status, 404);
+        assert!(!state
+            .comparisons
+            .lock()
+            .await
+            .gates
+            .contains_key("active-a"));
     }
 }

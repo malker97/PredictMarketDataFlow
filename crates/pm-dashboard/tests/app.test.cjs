@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { beforeEach, test } = require("node:test");
+const { afterEach, beforeEach, test } = require("node:test");
 
 const dashboard = require("../static/app.js");
 const liveFixture = require(path.join(
@@ -141,6 +141,7 @@ function installDom() {
 }
 
 function resetState() {
+  dashboard.cancelComparisonTimer();
   Object.assign(dashboard.state, {
     catalog: null,
     health: null,
@@ -151,6 +152,7 @@ function resetState() {
     catalogRequest: 0,
     selectionGeneration: 0,
     comparisonInFlight: null,
+    comparisonTimer: null,
   });
 }
 
@@ -168,11 +170,19 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function market(slug, outcomes, eventSlug = "shared-event") {
+function market(
+  slug,
+  outcomes,
+  eventSlug = "shared-event",
+  endTime = null,
+  conditionId = `condition-${slug}`,
+) {
   return {
+    condition_id: conditionId,
     event_slug: eventSlug,
     slug,
     question: `Question for ${slug}`,
+    end_time: endTime,
     outcomes,
   };
 }
@@ -216,9 +226,43 @@ function descendantsWithClass(root, className) {
   return matches;
 }
 
+function installFakeTimers() {
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const timers = new Map();
+  let nextId = 1;
+
+  global.setTimeout = (callback, delay) => {
+    const id = nextId++;
+    timers.set(id, { callback, delay });
+    return id;
+  };
+  global.clearTimeout = (id) => timers.delete(id);
+
+  return {
+    timers,
+    fire(id) {
+      const timer = timers.get(id);
+      assert(timer, `timer ${id} must exist`);
+      timers.delete(id);
+      timer.callback();
+      return timer;
+    },
+    restore() {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+    },
+  };
+}
+
 beforeEach(() => {
   resetState();
   installDom();
+  delete global.fetch;
+});
+
+afterEach(() => {
+  dashboard.cancelComparisonTimer();
   delete global.fetch;
 });
 
@@ -250,6 +294,112 @@ test("canonicalizes the real opposite-order REST book without Number coercion or
     dashboard.compareDecimal("0.123456789012345678", "0.123456789012345677"),
     1,
   );
+});
+
+test("uses the fast cadence only inside the future two-hour window", () => {
+  const now = Date.parse("2026-07-24T12:00:00Z");
+  const withEndTime = (endTime) =>
+    market("timed", [outcome("Up", "timed")], "timed-event", endTime);
+
+  assert.equal(
+    dashboard.comparisonRefreshDelay(withEndTime(new Date(now + 1).toISOString()), now),
+    500,
+  );
+  assert.equal(
+    dashboard.comparisonRefreshDelay(
+      withEndTime(new Date(now + 2 * 60 * 60 * 1_000).toISOString()),
+      now,
+    ),
+    500,
+  );
+  assert.equal(
+    dashboard.comparisonRefreshDelay(withEndTime(new Date(now).toISOString()), now),
+    2_000,
+  );
+  assert.equal(
+    dashboard.comparisonRefreshDelay(withEndTime(new Date(now - 1).toISOString()), now),
+    2_000,
+  );
+  assert.equal(
+    dashboard.comparisonRefreshDelay(
+      withEndTime(new Date(now + 2 * 60 * 60 * 1_000 + 1).toISOString()),
+      now,
+    ),
+    2_000,
+  );
+  assert.equal(dashboard.comparisonRefreshDelay(withEndTime("not-a-date"), now), 2_000);
+  assert.equal(dashboard.comparisonRefreshDelay(withEndTime(null), now), 2_000);
+});
+
+test("sorts event groups and markets by end time without mutating the catalog", () => {
+  const firstA = market(
+    "first-a",
+    [outcome("Up", "a-first")],
+    "event-a",
+    "2026-07-24T13:00:00Z",
+  );
+  const firstB = market(
+    "first-b",
+    [outcome("Up", "b-first")],
+    "event-b",
+    "2026-07-24T13:00:00Z",
+  );
+  const lateA = market(
+    "late-a",
+    [outcome("Up", "a-late")],
+    "event-a",
+    "2026-07-24T14:00:00Z",
+  );
+  const tiedConditionB = market(
+    "same-slug",
+    [outcome("Up", "condition-b")],
+    "event-b",
+    "2026-07-24T15:00:00Z",
+    "condition-b",
+  );
+  const tiedConditionA = market(
+    "same-slug",
+    [outcome("Up", "condition-a")],
+    "event-b",
+    "2026-07-24T15:00:00Z",
+    "condition-a",
+  );
+  const invalid = market(
+    "invalid",
+    [outcome("Up", "invalid")],
+    "event-c",
+    "not-a-date",
+  );
+  const missing = market("missing", [outcome("Up", "missing")], "event-d");
+  const catalog = {
+    source: "test",
+    markets: [missing, lateA, tiedConditionB, firstB, invalid, tiedConditionA, firstA],
+  };
+  const original = structuredClone(catalog);
+
+  assert.deepEqual(
+    dashboard.sortedCatalogMarkets(catalog).map((item) => item.outcomes[0].asset_id),
+    ["a-first", "b-first", "a-late", "condition-a", "condition-b", "invalid", "missing"],
+  );
+  assert.deepEqual(catalog, original);
+  assert.equal(dashboard.reconcileSelection(catalog, "b-first").outcome.asset_id, "b-first");
+  assert.equal(
+    dashboard.reconcileSelection(catalog, "retired").outcome.asset_id,
+    "a-first",
+  );
+
+  dashboard.state.catalog = catalog;
+  dashboard.renderCatalog();
+  const root = document.getElementById("catalog");
+  assert.deepEqual(
+    descendantsWithClass(root, "event-label").map((node) => node.textContent),
+    ["event-a", "event-b", "event-c", "event-d"],
+  );
+  assert.deepEqual(
+    descendantsWithClass(root, "market-slug").map((node) => node.textContent),
+    ["first-a", "late-a", "first-b", "same-slug", "same-slug", "invalid", "missing"],
+  );
+  assert.deepEqual(catalog, original);
 });
 
 test("retained depth renders only for a Synced, validator-trusted snapshot", () => {
@@ -316,15 +466,27 @@ test("retained depth renders only for a Synced, validator-trusted snapshot", () 
   assert.match(document.getElementById("raw").textContent, /"price": "0\.7"/);
 });
 
-test("slow comparison polling stays single-flight and eventually renders", async () => {
+test("slow comparison polling stays single-flight and schedules only after settle", async (t) => {
+  const clock = installFakeTimers();
+  t.after(() => {
+    dashboard.cancelComparisonTimer();
+    clock.restore();
+  });
   const selected = outcome("Yes", "slow-asset");
-  const selectedMarket = market("slow-market", [selected]);
+  const selectedMarket = market(
+    "slow-market",
+    [selected],
+    "slow-event",
+    new Date(Date.now() + 60 * 60 * 1_000).toISOString(),
+  );
   dashboard.state.catalog = { source: "test", markets: [selectedMarket] };
-  const slow = deferred();
+  const first = deferred();
+  const second = deferred();
+  const requests = [first, second];
   let requestCount = 0;
   global.fetch = () => {
     requestCount += 1;
-    return slow.promise;
+    return requests.shift().promise;
   };
 
   const initial = dashboard.selectAsset(selectedMarket, selected);
@@ -334,12 +496,135 @@ test("slow comparison polling stays single-flight and eventually renders", async
     dashboard.refreshComparison(),
   ];
   assert.equal(requestCount, 1);
+  assert.equal(clock.timers.size, 0);
 
-  slow.resolve(response(inspection("slow-asset", "SLOW-MARKER")));
+  first.resolve(response(inspection("slow-asset", "SLOW-MARKER")));
   await Promise.all([initial, ...polls]);
   assert.equal(dashboard.state.inspection.outcome.asset_id, "slow-asset");
   assert.match(document.getElementById("raw").textContent, /SLOW-MARKER/);
   assert.equal(dashboard.state.comparisonInFlight, null);
+  assert.equal(clock.timers.size, 1);
+  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+
+  clock.fire(dashboard.state.comparisonTimer.handle);
+  assert.equal(requestCount, 2);
+  assert.equal(clock.timers.size, 0);
+  const recursive = dashboard.state.comparisonInFlight.promise;
+  const coalesced = dashboard.refreshComparison();
+  assert.equal(requestCount, 2);
+  second.resolve(response(inspection("slow-asset", "SECOND-MARKER")));
+  await Promise.all([recursive, coalesced]);
+  assert.match(document.getElementById("raw").textContent, /SECOND-MARKER/);
+  assert.equal(clock.timers.size, 1);
+  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+});
+
+test("selection changes cancel the old generation timer", async (t) => {
+  const clock = installFakeTimers();
+  t.after(() => {
+    dashboard.cancelComparisonTimer();
+    clock.restore();
+  });
+  const first = outcome("Up", "asset-a");
+  const second = outcome("Down", "asset-b");
+  const firstMarket = market(
+    "market-a",
+    [first],
+    "event-a",
+    new Date(Date.now() + 60 * 60 * 1_000).toISOString(),
+  );
+  const secondMarket = market(
+    "market-b",
+    [second],
+    "event-b",
+    new Date(Date.now() + 3 * 60 * 60 * 1_000).toISOString(),
+  );
+  dashboard.state.catalog = { source: "test", markets: [firstMarket, secondMarket] };
+  let requestCount = 0;
+  global.fetch = async (url) => {
+    requestCount += 1;
+    const assetId = url.includes("asset-a") ? "asset-a" : "asset-b";
+    return response(inspection(assetId));
+  };
+
+  await dashboard.selectAsset(firstMarket, first);
+  const oldTimer = clock.timers.get(dashboard.state.comparisonTimer.handle);
+  const oldGeneration = dashboard.state.selectionGeneration;
+  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+
+  await dashboard.selectAsset(secondMarket, second);
+  assert.equal(requestCount, 2);
+  assert.equal(clock.timers.size, 1);
+  assert.equal(dashboard.state.comparisonTimer.assetId, "asset-b");
+  assert.equal(dashboard.state.comparisonTimer.selectionGeneration, oldGeneration + 1);
+  assert.equal(dashboard.state.comparisonTimer.delay, 2_000);
+
+  oldTimer.callback();
+  assert.equal(requestCount, 2);
+  assert.equal(dashboard.state.comparisonTimer.assetId, "asset-b");
+});
+
+test("visibility resume reconciles catalog before one immediate comparison", async (t) => {
+  const clock = installFakeTimers();
+  t.after(() => {
+    dashboard.cancelComparisonTimer();
+    clock.restore();
+  });
+  const retired = outcome("Old", "retired");
+  const retiredMarket = market("retired", [retired]);
+  dashboard.state.catalog = { source: "old", markets: [retiredMarket] };
+  global.fetch = async () => response(inspection("retired"));
+  await dashboard.selectAsset(retiredMarket, retired);
+  assert.equal(clock.timers.size, 1);
+
+  document.hidden = true;
+  await dashboard.handleVisibilityChange();
+  assert.equal(clock.timers.size, 0);
+
+  const live = outcome("Up", "live-asset");
+  const liveMarket = market(
+    "live-market",
+    [live],
+    "live-event",
+    new Date(Date.now() + 60 * 60 * 1_000).toISOString(),
+  );
+  const catalog = { source: "new", markets: [liveMarket] };
+  const catalogResponse = deferred();
+  const requested = [];
+  global.fetch = (url) => {
+    requested.push(url);
+    if (url === "/api/v1/catalog") return catalogResponse.promise;
+    if (url === "/api/v1/health") {
+      return Promise.resolve(
+        response({
+          source: "new",
+          components: {
+            marketdata: { state: "healthy" },
+            redis: { state: "connected" },
+            validator: { state: "healthy" },
+          },
+        }),
+      );
+    }
+    return Promise.resolve(response(inspection("live-asset", "LIVE-MARKER")));
+  };
+
+  document.hidden = false;
+  const resumed = dashboard.handleVisibilityChange();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requested.filter((url) => url.includes("/comparison")).length, 0);
+
+  catalogResponse.resolve(response(catalog));
+  await resumed;
+  assert.equal(dashboard.state.selected.outcome.asset_id, "live-asset");
+  assert.equal(requested.filter((url) => url.includes("/comparison")).length, 1);
+  assert.match(document.getElementById("raw").textContent, /LIVE-MARKER/);
+  assert.equal(clock.timers.size, 1);
+  assert.equal(dashboard.state.comparisonTimer.delay, 500);
+
+  document.hidden = true;
+  await dashboard.handleVisibilityChange();
+  assert.equal(clock.timers.size, 0);
 });
 
 test("A success to B error clears synchronously and ignores a late A success", async () => {
@@ -414,12 +699,18 @@ test("a late A error cannot overwrite the current B inspection", async () => {
 });
 
 test("catalog rollover reselects a live asset and renders event, market, and outcome topology", async () => {
-  const alpha = market("market-alpha", [outcome("Yes", "a1"), outcome("No", "a2")]);
-  const beta = market("market-beta", [
-    outcome("Up", "b1"),
-    outcome("Flat", "b2"),
-    outcome("Down", "b3"),
-  ]);
+  const alpha = market(
+    "market-alpha",
+    [outcome("Yes", "a1"), outcome("No", "a2")],
+    "shared-event",
+    "2026-07-24T14:00:00Z",
+  );
+  const beta = market(
+    "market-beta",
+    [outcome("Up", "b1"), outcome("Flat", "b2"), outcome("Down", "b3")],
+    "shared-event",
+    "2026-07-24T13:00:00Z",
+  );
   const catalog = { source: "crypto-hourly", markets: [alpha, beta] };
   dashboard.state.selected = {
     market: market("retired-market", [outcome("Old", "retired")]),
@@ -430,21 +721,21 @@ test("catalog rollover reselects a live asset and renders event, market, and out
   global.fetch = async (url) => {
     requested.push(url);
     if (url === "/api/v1/catalog") return response(catalog);
-    return response(inspection("a1"));
+    return response(inspection("b1"));
   };
   await dashboard.refreshCatalog();
   await new Promise((resolve) => setImmediate(resolve));
 
   const root = document.getElementById("catalog");
   assert.equal(dashboard.catalogAssetCount(catalog), 5);
-  assert.equal(dashboard.state.selected.outcome.asset_id, "a1");
+  assert.equal(dashboard.state.selected.outcome.asset_id, "b1");
   assert.equal(document.getElementById("market-count").textContent, "2 markets · 5 assets");
   assert.equal(descendantsWithClass(root, "event-group").length, 1);
   assert.deepEqual(
     descendantsWithClass(root, "market-slug").map((node) => node.textContent),
-    ["market-alpha", "market-beta"],
+    ["market-beta", "market-alpha"],
   );
   assert.equal(descendantsWithClass(root, "outcome-button").length, 5);
-  assert(requested.some((url) => url.includes("/assets/a1/comparison")));
+  assert(requested.some((url) => url.includes("/assets/b1/comparison")));
   assert(!requested.some((url) => url.includes("retired")));
 });

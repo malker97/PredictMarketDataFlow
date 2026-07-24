@@ -10,7 +10,12 @@ const state = {
   catalogRequest: 0,
   selectionGeneration: 0,
   comparisonInFlight: null,
+  comparisonTimer: null,
 };
+
+const COMPARISON_REFRESH_MS = 2_000;
+const NEAR_EXPIRY_REFRESH_MS = 500;
+const NEAR_EXPIRY_WINDOW_MS = 2 * 60 * 60 * 1_000;
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, value) => {
@@ -79,9 +84,53 @@ function catalogAssetCount(catalog) {
   );
 }
 
+function marketEndTimeMs(market) {
+  if (typeof market?.end_time !== "string" || !market.end_time.trim()) return null;
+  const value = Date.parse(market.end_time);
+  return Number.isFinite(value) ? value : null;
+}
+
+function compareText(left, right) {
+  const leftText = String(left || "");
+  const rightText = String(right || "");
+  if (leftText < rightText) return -1;
+  if (leftText > rightText) return 1;
+  return 0;
+}
+
+function compareMarketsByEndTime(left, right) {
+  const leftEnd = marketEndTimeMs(left);
+  const rightEnd = marketEndTimeMs(right);
+  if (leftEnd === null && rightEnd !== null) return 1;
+  if (leftEnd !== null && rightEnd === null) return -1;
+  if (leftEnd !== null && rightEnd !== null && leftEnd !== rightEnd) {
+    return leftEnd - rightEnd;
+  }
+  return (
+    compareText(left?.event_slug, right?.event_slug) ||
+    compareText(left?.slug, right?.slug) ||
+    compareText(left?.condition_id, right?.condition_id)
+  );
+}
+
+function sortedCatalogMarkets(catalog) {
+  return [...(catalog?.markets || [])].sort(compareMarketsByEndTime);
+}
+
+function comparisonRefreshDelay(market, nowMs = Date.now()) {
+  const endTimeMs = marketEndTimeMs(market);
+  if (endTimeMs !== null) {
+    const remainingMs = endTimeMs - nowMs;
+    if (remainingMs > 0 && remainingMs <= NEAR_EXPIRY_WINDOW_MS) {
+      return NEAR_EXPIRY_REFRESH_MS;
+    }
+  }
+  return COMPARISON_REFRESH_MS;
+}
+
 function reconcileSelection(catalog, selectedAssetId) {
   let first = null;
-  for (const market of catalog?.markets || []) {
+  for (const market of sortedCatalogMarkets(catalog)) {
     for (const outcome of market.outcomes || []) {
       const candidate = { market, outcome };
       if (!first) first = candidate;
@@ -112,7 +161,7 @@ function isCurrentComparison(assetId, selectionGeneration) {
   );
 }
 
-async function refreshCatalog() {
+async function refreshCatalog({ refreshComparisonOnSelection = true } = {}) {
   const requestId = ++state.catalogRequest;
   try {
     const catalog = await api("/api/v1/catalog");
@@ -131,7 +180,9 @@ async function refreshCatalog() {
       return;
     }
     if (next.outcome.asset_id !== previousAssetId) {
-      selectAsset(next.market, next.outcome);
+      selectAsset(next.market, next.outcome, {
+        refreshComparison: refreshComparisonOnSelection,
+      });
       return;
     }
 
@@ -178,7 +229,7 @@ function renderCatalog() {
 
   const query = $("search").value.trim().toLowerCase();
   const groups = new Map();
-  for (const market of catalog.markets || []) {
+  for (const market of sortedCatalogMarkets(catalog)) {
     const haystack = [
       market.event_slug,
       market.slug,
@@ -227,6 +278,7 @@ function renderSelectionHeader() {
 }
 
 function showNoSelection() {
+  cancelComparisonTimer();
   state.selectionGeneration += 1;
   state.comparisonInFlight = null;
   clearInspectionView();
@@ -234,7 +286,8 @@ function showNoSelection() {
   $("empty").classList.remove("hidden");
 }
 
-function selectAsset(market, outcome) {
+function selectAsset(market, outcome, { refreshComparison: shouldRefresh = true } = {}) {
+  cancelComparisonTimer();
   state.selectionGeneration += 1;
   state.comparisonInFlight = null;
   state.selected = { market, outcome };
@@ -243,7 +296,7 @@ function selectAsset(market, outcome) {
   $("inspection").classList.remove("hidden");
   renderSelectionHeader();
   setLoading();
-  return refreshComparison();
+  return shouldRefresh ? refreshComparison() : Promise.resolve();
 }
 
 function clearInspectionView() {
@@ -265,7 +318,29 @@ function setLoading() {
   verdict.querySelector("strong").textContent = "LOADING";
 }
 
+function cancelComparisonTimer() {
+  if (!state.comparisonTimer) return;
+  clearTimeout(state.comparisonTimer.handle);
+  state.comparisonTimer = null;
+}
+
+function scheduleNextComparison(assetId, selectionGeneration) {
+  cancelComparisonTimer();
+  if (document.hidden || !isCurrentComparison(assetId, selectionGeneration)) return;
+
+  const delay = comparisonRefreshDelay(state.selected.market);
+  const token = {};
+  const handle = setTimeout(() => {
+    if (state.comparisonTimer?.token !== token) return;
+    state.comparisonTimer = null;
+    if (document.hidden || !isCurrentComparison(assetId, selectionGeneration)) return;
+    void refreshComparison();
+  }, delay);
+  state.comparisonTimer = { assetId, selectionGeneration, token, handle, delay };
+}
+
 function refreshComparison() {
+  cancelComparisonTimer();
   if (!state.selected || document.hidden) return Promise.resolve();
   const assetId = state.selected.outcome.asset_id;
   const selectionGeneration = state.selectionGeneration;
@@ -292,11 +367,28 @@ function refreshComparison() {
     } finally {
       if (state.comparisonInFlight?.token === token) {
         state.comparisonInFlight = null;
+        scheduleNextComparison(assetId, selectionGeneration);
       }
     }
   })();
   state.comparisonInFlight = { assetId, selectionGeneration, token, promise };
   return promise;
+}
+
+async function refreshVisibleDashboard() {
+  cancelComparisonTimer();
+  const health = refreshHealth();
+  await refreshCatalog({ refreshComparisonOnSelection: false });
+  if (!document.hidden && state.selected) await refreshComparison();
+  await health;
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    cancelComparisonTimer();
+    return Promise.resolve();
+  }
+  return refreshVisibleDashboard();
 }
 
 function renderInspection() {
@@ -448,22 +540,12 @@ function levelRow(level, side, maxSize) {
 
 function init() {
   $("search").addEventListener("input", renderCatalog);
-  $("refresh").onclick = () => {
-    refreshCatalog();
-    refreshHealth();
-    refreshComparison();
-  };
+  $("refresh").onclick = refreshVisibleDashboard;
   $("full-depth").onchange = (event) => {
     state.full = event.target.checked;
     if (state.inspection) renderInspection();
   };
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
-      refreshCatalog();
-      refreshHealth();
-      refreshComparison();
-    }
-  });
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   setInterval(
     () => ($("clock").textContent = new Date().toLocaleTimeString([], { hour12: false })),
     1_000,
@@ -474,9 +556,6 @@ function init() {
   setInterval(() => {
     if (!document.hidden) refreshHealth();
   }, 30_000);
-  setInterval(() => {
-    if (!document.hidden) refreshComparison();
-  }, 2_000);
   refreshCatalog();
   refreshHealth();
 }
@@ -485,9 +564,13 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     state,
     bookModel,
+    cancelComparisonTimer,
     catalogAssetCount,
     clearInspectionView,
     compareDecimal,
+    compareMarketsByEndTime,
+    comparisonRefreshDelay,
+    handleVisibilityChange,
     isCurrentComparison,
     mirrorBookOrNull,
     reconcileSelection,
@@ -499,6 +582,7 @@ if (typeof module !== "undefined" && module.exports) {
     renderInspectionError,
     selectAsset,
     setLoading,
+    sortedCatalogMarkets,
   };
 }
 
