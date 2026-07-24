@@ -540,7 +540,7 @@ struct Analysis {
     reconstruction_disagreements: u64,
     price_change_stats: PriceChangeStats,
     rest_snapshot_rollbacks: u64,
-    ignored_last_trade_events: u64,
+    last_trade_events: u64,
     ignored_best_bid_ask_events: u64,
     tick_size_change_events: u64,
 }
@@ -576,7 +576,7 @@ impl Analysis {
             reconstruction_disagreements: 0,
             price_change_stats: PriceChangeStats::default(),
             rest_snapshot_rollbacks: 0,
-            ignored_last_trade_events: 0,
+            last_trade_events: 0,
             ignored_best_bid_ask_events: 0,
             tick_size_change_events: 0,
         }
@@ -697,6 +697,7 @@ impl Analysis {
             state
                 .metadata
                 .install_ws_snapshot(&snapshot, same_instrument);
+            state.metadata.last_trade_price = state.replayer.book().last_trade_price_wire();
         }
         state.last_target_recv_ts_us = Some(context.recv_ts_us);
         self.record_counter_delta("ws_book", &before, &after);
@@ -730,6 +731,7 @@ impl Analysis {
             state
                 .metadata
                 .install_rest_snapshot(&snapshot, same_instrument);
+            state.metadata.last_trade_price = state.replayer.book().last_trade_price_wire();
         }
         state.last_target_recv_ts_us = Some(context.recv_ts_us);
         self.record_counter_delta("rest_book", &before, &after);
@@ -801,20 +803,30 @@ impl Analysis {
         event: LastTradePriceEvent,
         context: EventContext,
     ) -> Result<(), AnyError> {
-        self.ignored_last_trade_events += 1;
-        let Some(state) = self.assets.get_mut(&event.asset_id) else {
-            return Ok(());
-        };
-        let _ = replay_ws_event(
-            &mut state.replayer,
-            context.recv_ts_us,
-            &MarketEvent::LastTradePrice(event),
-        )?;
-        state.last_target_recv_ts_us = Some(context.recv_ts_us);
-        state.last_ignored_last_trade = Some(IgnoredEvent {
-            location: context.location,
-            recv_ts_us: context.recv_ts_us,
-        });
+        self.last_trade_events += 1;
+        let target_assets = self
+            .assets
+            .iter()
+            .filter(|(_, state)| state.replayer.book().market() == event.market)
+            .map(|(asset_id, _)| asset_id.clone())
+            .collect::<Vec<_>>();
+        for asset_id in target_assets {
+            let state = self
+                .assets
+                .get_mut(&asset_id)
+                .expect("target asset was collected from the same map");
+            let _ = replay_ws_event(
+                &mut state.replayer,
+                context.recv_ts_us,
+                &MarketEvent::LastTradePrice(event.clone()),
+            )?;
+            state.metadata.last_trade_price = state.replayer.book().last_trade_price_wire();
+            state.last_target_recv_ts_us = Some(context.recv_ts_us);
+            state.last_ignored_last_trade = Some(IgnoredEvent {
+                location: context.location,
+                recv_ts_us: context.recv_ts_us,
+            });
+        }
         Ok(())
     }
 
@@ -859,6 +871,7 @@ impl Analysis {
                 context.recv_ts_us,
                 &MarketEvent::PriceChange(event.clone()),
             )?;
+            state.metadata.last_trade_price = state.replayer.book().last_trade_price_wire();
             let after = state.replayer.book().counters().clone();
             self.record_counter_delta("price_change", &before, &after);
 
@@ -1036,10 +1049,8 @@ impl Analysis {
             self.rejected, self.unverified, self.reconstruction_disagreements
         );
         println!(
-            "known_ws_events: ignored_last_trade_price={} ignored_best_bid_ask={} tick_size_change={}",
-            self.ignored_last_trade_events,
-            self.ignored_best_bid_ask_events,
-            self.tick_size_change_events
+            "known_ws_events: last_trade_price={} ignored_best_bid_ask={} tick_size_change={}",
+            self.last_trade_events, self.ignored_best_bid_ask_events, self.tick_size_change_events
         );
         println!("hash_success_by_event={:?}", self.hash_success_by_event);
         println!("hash_failure_by_event={:?}", self.hash_failure_by_event);

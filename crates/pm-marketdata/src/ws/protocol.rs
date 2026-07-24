@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use pm_core::types::events::{MarketEvent, PriceChangeEvent};
+use pm_core::types::events::{LastTradePriceEvent, MarketEvent, PriceChangeEvent};
 use pm_orderbook::{ApplyOutcome, DirtyReason, SyncState, SyncStateKind};
 use serde::Serialize;
 use serde_json::Value;
@@ -333,6 +333,11 @@ pub enum EventDisposition {
         /// Whether the order-book API accepted the update.
         applied: bool,
     },
+    /// A last-trade notification was staged or confirmed for the market's books.
+    LastTradePrice {
+        /// Subscribed assets whose summary metadata can use the observation.
+        affected_assets: Vec<String>,
+    },
     /// A documented event was intentionally observed but did not mutate depth.
     IgnoredKnown {
         /// Stable event type.
@@ -412,8 +417,8 @@ pub struct ProtocolCounters {
     pub tick_size_change_events: u64,
     /// Known top-of-book events intentionally ignored.
     pub best_bid_ask_ignored: u64,
-    /// Known trade events intentionally ignored.
-    pub last_trade_price_ignored: u64,
+    /// Last-trade notifications consumed by the order-book metadata path.
+    pub last_trade_price_events: u64,
     /// New-market notifications delegated to discovery.
     pub new_market_ignored: u64,
     /// Market-resolution notifications.
@@ -848,13 +853,7 @@ impl MarketWsProtocol {
                 );
             }
             MarketEvent::LastTradePrice(event) => {
-                self.increment_counter(Counter::WsLastTradePriceIgnored);
-                self.record_ignored_asset(
-                    "last_trade_price",
-                    event.asset_id,
-                    event.market,
-                    dispositions,
-                );
+                self.handle_last_trade_price(event, dispositions);
             }
             MarketEvent::NewMarket(_) => {
                 self.increment_counter(Counter::WsNewMarketIgnored);
@@ -997,6 +996,36 @@ impl MarketWsProtocol {
             self.record_apply_outcome(&outcome);
             dispositions.push(EventDisposition::PriceChange { asset_id, outcome });
         }
+    }
+
+    fn handle_last_trade_price(
+        &mut self,
+        event: LastTradePriceEvent,
+        dispositions: &mut Vec<EventDisposition>,
+    ) {
+        self.increment_counter(Counter::WsLastTradePriceEvents);
+        if !self.mapping_matches(
+            "last_trade_price",
+            &event.asset_id,
+            &event.market,
+            dispositions,
+        ) {
+            return;
+        }
+
+        let affected_assets = {
+            let mut books = self.books.write();
+            let targets = books.assets_for_market(&event.market);
+            targets
+                .into_iter()
+                .filter(|asset_id| {
+                    books
+                        .get_mut(asset_id)
+                        .is_some_and(|book| book.observe_last_trade_price(&event))
+                })
+                .collect::<Vec<_>>()
+        };
+        dispositions.push(EventDisposition::LastTradePrice { affected_assets });
     }
 
     fn record_apply_outcome(&mut self, outcome: &ApplyOutcome) {
@@ -1241,7 +1270,7 @@ impl MarketWsProtocol {
             Counter::WsPriceChangeEvents => &mut self.counters.price_change_events,
             Counter::WsTickSizeChangeEvents => &mut self.counters.tick_size_change_events,
             Counter::WsBestBidAskIgnored => &mut self.counters.best_bid_ask_ignored,
-            Counter::WsLastTradePriceIgnored => &mut self.counters.last_trade_price_ignored,
+            Counter::WsLastTradePriceEvents => &mut self.counters.last_trade_price_events,
             Counter::WsNewMarketIgnored => &mut self.counters.new_market_ignored,
             Counter::WsMarketResolvedEvents => &mut self.counters.market_resolved_events,
             Counter::WsUnknownEvents => &mut self.counters.unknown_events,

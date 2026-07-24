@@ -341,10 +341,9 @@ fn every_documented_event_type_has_an_explicit_disposition() {
     }));
     assert!(matches!(
         trade_report.dispositions.as_slice(),
-        [EventDisposition::IgnoredKnown {
-            event_type: "last_trade_price",
-            ..
-        }]
+        [EventDisposition::LastTradePrice { affected_assets }]
+            if affected_assets
+                == &vec![ASSET_A_YES.to_owned(), ASSET_A_NO.to_owned()]
     ));
 
     let new_market_report = protocol.handle_json_value(json!({
@@ -385,9 +384,73 @@ fn every_documented_event_type_has_an_explicit_disposition() {
     assert_eq!(counters.price_change_events, 1);
     assert_eq!(counters.tick_size_change_events, 1);
     assert_eq!(counters.best_bid_ask_ignored, 1);
-    assert_eq!(counters.last_trade_price_ignored, 1);
+    assert_eq!(counters.last_trade_price_events, 1);
     assert_eq!(counters.new_market_ignored, 1);
     assert_eq!(counters.market_resolved_events, 1);
+}
+
+#[test]
+fn last_trade_notification_candidates_reach_the_next_market_hash() {
+    let mut protocol = protocol_with_market();
+    install_initial_books(&mut protocol);
+
+    let trade_report = protocol.handle_json_value(json!({
+        "event_type": "last_trade_price",
+        "asset_id": ASSET_A_NO,
+        "market": MARKET_A,
+        "price": "0.82",
+        "size": "2",
+        "fee_rate_bps": "0",
+        "side": "BUY",
+        "timestamp": "1001"
+    }));
+    assert!(matches!(
+        trade_report.dispositions.as_slice(),
+        [EventDisposition::LastTradePrice { affected_assets }]
+            if affected_assets.len() == 2
+    ));
+
+    let mut final_snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1002",
+        vec![level("0.5", "80"), level("0.4", "100"), level("0.3", "100")],
+        vec![level("0.6", "100"), level("0.7", "100")],
+    );
+    final_snapshot.last_trade_price = Some(price("0.180").into());
+    final_snapshot.hash = generate_orderbook_summary_hash(&final_snapshot).unwrap();
+    let report = protocol.handle_json_value(
+        serde_json::to_value(MarketEvent::PriceChange(PriceChangeEvent {
+            market: MARKET_A.to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: ASSET_A_YES.to_owned(),
+                price: price("0.5"),
+                size: size("80"),
+                side: Side::Buy,
+                hash: Some(final_snapshot.hash.clone()),
+                best_bid: Some(price("0.5")),
+                best_ask: Some(price("0.6")),
+            }],
+            timestamp: "1002".to_owned(),
+        }))
+        .unwrap(),
+    );
+
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::PriceChange {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    let books = protocol.books();
+    let book = books.get(ASSET_A_YES).unwrap();
+    assert_eq!(book.calculate_hash().unwrap(), final_snapshot.hash);
+    assert_eq!(
+        serde_json::to_string(&book.last_trade_price_wire().unwrap()).unwrap(),
+        "\"0.180\""
+    );
+    assert_eq!(book.counters().hash_verifications_failed, 0);
 }
 
 #[test]

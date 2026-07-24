@@ -9,7 +9,9 @@ use std::error::Error;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use pm_core::types::events::{BookEvent, PriceChangeEvent, Side, TickSizeChangeEvent};
+use pm_core::types::events::{
+    BookEvent, LastTradePriceEvent, PriceChangeEvent, Side, TickSizeChangeEvent,
+};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, LastTradePrice, Price, Size};
 use serde::Serialize;
@@ -464,6 +466,17 @@ pub struct OrderBookCounters {
     pub pending_batch_flushes: u64,
 }
 
+enum HashResolution {
+    Matched {
+        hash: String,
+        last_trade_price: Option<LastTradePrice>,
+    },
+    Mismatched {
+        actual: String,
+    },
+    Unavailable(BookHashError),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LevelOrder {
     Ascending,
@@ -545,6 +558,9 @@ pub struct OrderBook {
     tick_size: Option<Price>,
     neg_risk: Option<bool>,
     last_trade_price: Option<LastTradePrice>,
+    announced_last_trade_candidates: Vec<LastTradePrice>,
+    pending_last_trade_candidates: Vec<LastTradePrice>,
+    last_trade_event_timestamp: Option<String>,
     last_event_hash: Option<String>,
     bids: BTreeMap<Price, Size>,
     asks: BTreeMap<Price, Size>,
@@ -564,6 +580,9 @@ impl Default for OrderBook {
             tick_size: None,
             neg_risk: None,
             last_trade_price: None,
+            announced_last_trade_candidates: Vec::new(),
+            pending_last_trade_candidates: Vec::new(),
+            last_trade_event_timestamp: None,
             last_event_hash: None,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -742,6 +761,12 @@ impl OrderBook {
         }
 
         let continuing_pending = matches!(self.sync_state, SyncState::Pending { .. });
+        if !continuing_pending {
+            self.pending_last_trade_candidates.clear();
+        }
+        for change in &event.price_changes {
+            self.add_pending_last_trade_candidates(change.price);
+        }
         for change in event
             .price_changes
             .iter()
@@ -784,18 +809,22 @@ impl OrderBook {
             };
         }
 
-        match self.calculate_hash() {
-            Ok(actual) if actual == expected_hash => {
+        match self.resolve_expected_hash(&expected_hash) {
+            HashResolution::Matched {
+                hash,
+                last_trade_price,
+            } => {
+                self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
                 self.sync_state = SyncState::Synced {
-                    last_verified_hash: actual,
+                    last_verified_hash: hash,
                 };
                 ApplyOutcome::Applied {
                     levels: matching_count,
                     verified: true,
                 }
             }
-            Ok(_) => {
+            HashResolution::Mismatched { .. } => {
                 self.counters.pending_batch_events += 1;
                 self.sync_state = SyncState::Pending {
                     timestamp: event.timestamp.clone(),
@@ -807,7 +836,7 @@ impl OrderBook {
                     verified: false,
                 }
             }
-            Err(error) => {
+            HashResolution::Unavailable(error) => {
                 self.counters.unverified_events += 1;
                 self.mark_dirty(DirtyReason::HashUnavailable {
                     detail: error.to_string(),
@@ -861,6 +890,45 @@ impl OrderBook {
         true
     }
 
+    /// Observes a market-scoped last-trade notification for later hash-authorized application.
+    ///
+    /// The notification's asset price may be either the value serialized by the book summary or
+    /// its binary complement, and the notification carries no summary hash. The book therefore
+    /// stages both losslessly normalized candidates. A later price-change or snapshot hash may
+    /// select and commit exactly one of them; an already matching value is treated as a late
+    /// confirmation and leaves the verified state unchanged.
+    pub fn observe_last_trade_price(&mut self, event: &LastTradePriceEvent) -> bool {
+        if event.market != self.market {
+            return false;
+        }
+        if self
+            .last_trade_event_timestamp
+            .as_deref()
+            .is_some_and(|current| {
+                compare_timestamps(&event.timestamp, current)
+                    .is_some_and(|ordering| ordering == Ordering::Less)
+            })
+        {
+            return false;
+        }
+
+        self.last_trade_event_timestamp = Some(event.timestamp.clone());
+        let candidates = LastTradePrice::candidates_from_event_price(event.price);
+        if self
+            .last_trade_price
+            .is_some_and(|current| candidates.contains(&current))
+        {
+            self.announced_last_trade_candidates.clear();
+            return true;
+        }
+
+        self.announced_last_trade_candidates.clear();
+        for candidate in candidates {
+            Self::push_unique_candidate(&mut self.announced_last_trade_candidates, candidate);
+        }
+        true
+    }
+
     /// Immediately settles the current pending batch, if any.
     ///
     /// This is the fallback used by time-based callers when no later event arrives to expose a
@@ -893,6 +961,8 @@ impl OrderBook {
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
             return;
         }
+        self.pending_last_trade_candidates.clear();
+        self.announced_last_trade_candidates.clear();
         self.sync_state = SyncState::Dirty {
             reason,
             since: Instant::now(),
@@ -936,6 +1006,16 @@ impl OrderBook {
     /// The bid/ask direction learned from the last full snapshot is retained because the official
     /// Python algorithm hashes array order exactly rather than sorting inside the hash function.
     pub fn calculate_hash(&self) -> Result<String, BookHashError> {
+        let last_trade_price = self
+            .last_trade_price
+            .ok_or(BookHashError::MissingField("last_trade_price"))?;
+        self.calculate_hash_with_last_trade_price(last_trade_price)
+    }
+
+    fn calculate_hash_with_last_trade_price(
+        &self,
+        last_trade_price: LastTradePrice,
+    ) -> Result<String, BookHashError> {
         let timestamp = self
             .timestamp
             .as_deref()
@@ -949,9 +1029,6 @@ impl OrderBook {
         let neg_risk = self
             .neg_risk
             .ok_or(BookHashError::MissingField("neg_risk"))?;
-        let last_trade_price = self
-            .last_trade_price
-            .ok_or(BookHashError::MissingField("last_trade_price"))?;
         let bids = ordered_levels(&self.bids, self.bid_hash_order);
         let asks = ordered_levels(&self.asks, self.ask_hash_order);
         hash_payload(
@@ -1042,6 +1119,12 @@ impl OrderBook {
             Some(last_trade_price) => last_trade_price.price(),
             None => None,
         }
+    }
+
+    /// Returns the exact summary-wire last-trade value, preserving empty and decimal spelling.
+    #[must_use]
+    pub const fn last_trade_price_wire(&self) -> Option<LastTradePrice> {
+        self.last_trade_price
     }
 
     /// Returns the most recently observed non-empty server hash.
@@ -1152,8 +1235,12 @@ impl OrderBook {
         let retained_tick_size = same_instrument.then_some(self.tick_size).flatten();
         let retained_neg_risk = same_instrument.then_some(self.neg_risk).flatten();
         let retained_last_trade_price = same_instrument.then_some(self.last_trade_price).flatten();
+        let retained_last_trade_event_timestamp = same_instrument
+            .then_some(self.last_trade_event_timestamp.clone())
+            .flatten();
         let retained_bid_order = same_instrument.then_some(self.bid_hash_order);
         let retained_ask_order = same_instrument.then_some(self.ask_hash_order);
+        let snapshot_last_trade_price = snapshot.last_trade_price();
 
         self.bids.clear();
         self.asks.clear();
@@ -1170,7 +1257,12 @@ impl OrderBook {
         self.min_order_size = snapshot.min_order_size().or(retained_min_order_size);
         self.tick_size = snapshot.tick_size().or(retained_tick_size);
         self.neg_risk = snapshot.neg_risk().or(retained_neg_risk);
-        self.last_trade_price = snapshot.last_trade_price().or(retained_last_trade_price);
+        self.last_trade_price = snapshot_last_trade_price.or(retained_last_trade_price);
+        self.last_trade_event_timestamp = retained_last_trade_event_timestamp;
+        self.pending_last_trade_candidates.clear();
+        if !same_instrument || snapshot_last_trade_price.is_some() {
+            self.announced_last_trade_candidates.clear();
+        }
         self.last_event_hash = non_empty_hash(snapshot.hash()).map(str::to_owned);
         self.bid_hash_order = LevelOrder::infer(snapshot.bids())
             .or(retained_bid_order)
@@ -1195,18 +1287,22 @@ impl OrderBook {
         };
         self.last_event_hash = Some(expected_hash.to_owned());
 
-        match self.calculate_hash() {
-            Ok(actual) if actual == expected_hash => {
+        match self.resolve_expected_hash(expected_hash) {
+            HashResolution::Matched {
+                hash,
+                last_trade_price,
+            } => {
+                self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
                 self.sync_state = SyncState::Synced {
-                    last_verified_hash: actual,
+                    last_verified_hash: hash,
                 };
                 ApplyOutcome::Applied {
                     levels,
                     verified: true,
                 }
             }
-            Ok(actual) => {
+            HashResolution::Mismatched { actual } => {
                 self.counters.hash_verifications_failed += 1;
                 self.mark_dirty(DirtyReason::HashMismatch {
                     expected: expected_hash.to_owned(),
@@ -1217,7 +1313,7 @@ impl OrderBook {
                     verified: false,
                 }
             }
-            Err(error) => {
+            HashResolution::Unavailable(error) => {
                 self.counters.unverified_events += 1;
                 self.mark_dirty(DirtyReason::HashUnavailable {
                     detail: error.to_string(),
@@ -1239,15 +1335,19 @@ impl OrderBook {
         };
         self.last_event_hash = Some(expected_hash.clone());
 
-        match self.calculate_hash() {
-            Ok(actual) if actual == expected_hash => {
+        match self.resolve_expected_hash(&expected_hash) {
+            HashResolution::Matched {
+                hash,
+                last_trade_price,
+            } => {
+                self.commit_hash_match(last_trade_price);
                 self.counters.hash_verifications_succeeded += 1;
                 self.sync_state = SyncState::Synced {
-                    last_verified_hash: actual.clone(),
+                    last_verified_hash: hash.clone(),
                 };
-                BatchFinalizeOutcome::Verified { hash: actual }
+                BatchFinalizeOutcome::Verified { hash }
             }
-            Ok(actual) => {
+            HashResolution::Mismatched { actual } => {
                 self.counters.hash_verifications_failed += 1;
                 let reason = DirtyReason::HashMismatch {
                     expected: expected_hash,
@@ -1256,7 +1356,7 @@ impl OrderBook {
                 self.mark_dirty(reason.clone());
                 BatchFinalizeOutcome::Failed { reason }
             }
-            Err(error) => {
+            HashResolution::Unavailable(error) => {
                 self.counters.unverified_events += 1;
                 let reason = DirtyReason::HashUnavailable {
                     detail: error.to_string(),
@@ -1279,6 +1379,71 @@ impl OrderBook {
         current
             .and_then(|current| compare_timestamps(incoming, current))
             .is_some_and(|ordering| ordering == Ordering::Less)
+    }
+
+    fn resolve_expected_hash(&self, expected_hash: &str) -> HashResolution {
+        let current = self.calculate_hash();
+        if let Ok(actual) = &current {
+            if actual == expected_hash {
+                return HashResolution::Matched {
+                    hash: actual.clone(),
+                    last_trade_price: None,
+                };
+            }
+        }
+
+        let mut matched = None;
+        for &candidate in self
+            .pending_last_trade_candidates
+            .iter()
+            .chain(&self.announced_last_trade_candidates)
+        {
+            if self
+                .calculate_hash_with_last_trade_price(candidate)
+                .as_deref()
+                != Ok(expected_hash)
+            {
+                continue;
+            }
+            if matched.is_some_and(|existing| existing != candidate) {
+                return match current {
+                    Ok(actual) => HashResolution::Mismatched { actual },
+                    Err(error) => HashResolution::Unavailable(error),
+                };
+            }
+            matched = Some(candidate);
+        }
+
+        if let Some(last_trade_price) = matched {
+            return HashResolution::Matched {
+                hash: expected_hash.to_owned(),
+                last_trade_price: Some(last_trade_price),
+            };
+        }
+        match current {
+            Ok(actual) => HashResolution::Mismatched { actual },
+            Err(error) => HashResolution::Unavailable(error),
+        }
+    }
+
+    fn commit_hash_match(&mut self, last_trade_price: Option<LastTradePrice>) {
+        self.pending_last_trade_candidates.clear();
+        if let Some(last_trade_price) = last_trade_price {
+            self.last_trade_price = Some(last_trade_price);
+            self.announced_last_trade_candidates.clear();
+        }
+    }
+
+    fn add_pending_last_trade_candidates(&mut self, price: Price) {
+        for candidate in LastTradePrice::candidates_from_event_price(price) {
+            Self::push_unique_candidate(&mut self.pending_last_trade_candidates, candidate);
+        }
+    }
+
+    fn push_unique_candidate(candidates: &mut Vec<LastTradePrice>, candidate: LastTradePrice) {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
     }
 
     fn set_level(levels: &mut BTreeMap<Price, Size>, price: Price, size: Size) {
@@ -1324,7 +1489,7 @@ fn ordered_levels(levels: &BTreeMap<Price, Size>, order: LevelOrder) -> Vec<Book
 
 #[cfg(test)]
 mod tests {
-    use pm_core::types::events::{PriceChange, PriceChangeEvent};
+    use pm_core::types::events::{LastTradePriceEvent, PriceChange, PriceChangeEvent};
 
     use super::*;
 
@@ -1387,6 +1552,19 @@ mod tests {
                 best_ask: Some(price("1")),
             }],
             timestamp: timestamp.to_owned(),
+        }
+    }
+
+    fn last_trade_event(price_value: &str, timestamp: &str) -> LastTradePriceEvent {
+        LastTradePriceEvent {
+            asset_id: "asset-b".to_owned(),
+            market: "market-a".to_owned(),
+            price: price(price_value),
+            size: size("1"),
+            fee_rate_bps: Some("0".to_owned()),
+            side: Side::Buy,
+            timestamp: timestamp.to_owned(),
+            transaction_hash: None,
         }
     }
 
@@ -2009,6 +2187,147 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn price_change_hash_selects_direct_or_complementary_last_trade_metadata() {
+        for (book_price, sibling_price, summary_last_trade) in
+            [("0.79", "0.21", "0.790"), ("0.82", "0.18", "0.180")]
+        {
+            let mut initial =
+                signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+            initial.last_trade_price = Some(price("0.160").into());
+            initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            let mut authority = book.clone();
+
+            let mut event = PriceChangeEvent {
+                market: "market-a".to_owned(),
+                price_changes: vec![
+                    PriceChange {
+                        asset_id: "asset-a".to_owned(),
+                        price: price(book_price),
+                        size: size("11"),
+                        side: Side::Sell,
+                        hash: None,
+                        best_bid: None,
+                        best_ask: None,
+                    },
+                    PriceChange {
+                        asset_id: "asset-b".to_owned(),
+                        price: price(sibling_price),
+                        size: size("11"),
+                        side: Side::Buy,
+                        hash: Some("sibling-hash".to_owned()),
+                        best_bid: None,
+                        best_ask: None,
+                    },
+                ],
+                timestamp: "110".to_owned(),
+            };
+            apply_unchecked(&mut authority, &event);
+            authority.last_trade_price = Some(price(summary_last_trade).into());
+            let expected_hash = authority.calculate_hash().unwrap();
+            event.price_changes[0].hash = Some(expected_hash.clone());
+
+            assert_eq!(
+                book.apply_price_change_checked(&event),
+                ApplyOutcome::Applied {
+                    levels: 1,
+                    verified: true
+                }
+            );
+            assert_eq!(book.calculate_hash().unwrap(), expected_hash);
+            assert_eq!(
+                serde_json::to_string(&book.last_trade_price_wire().unwrap()).unwrap(),
+                format!("\"{summary_last_trade}\"")
+            );
+            assert_eq!(book.counters().hash_verifications_failed, 0);
+        }
+    }
+
+    #[test]
+    fn last_trade_candidate_survives_across_one_pending_batch() {
+        let mut initial =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        initial.last_trade_price = Some(price("0.160").into());
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        let mut authority = book.clone();
+
+        let mut first = PriceChangeEvent {
+            market: "market-a".to_owned(),
+            price_changes: vec![
+                PriceChange {
+                    asset_id: "asset-a".to_owned(),
+                    price: price("0.4"),
+                    size: size("11"),
+                    side: Side::Buy,
+                    hash: None,
+                    best_bid: None,
+                    best_ask: None,
+                },
+                PriceChange {
+                    asset_id: "asset-b".to_owned(),
+                    price: price("0.83"),
+                    size: size("11"),
+                    side: Side::Sell,
+                    hash: Some("sibling-hash".to_owned()),
+                    best_bid: None,
+                    best_ask: None,
+                },
+            ],
+            timestamp: "110".to_owned(),
+        };
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        authority.last_trade_price = Some(price("0.830").into());
+        let expected_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(expected_hash.clone());
+        second.price_changes[0].hash = Some(expected_hash.clone());
+
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified {
+                hash: expected_hash
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&book.last_trade_price_wire().unwrap()).unwrap(),
+            "\"0.830\""
+        );
+    }
+
+    #[test]
+    fn prior_last_trade_notification_supplies_candidates_to_next_hash() {
+        let mut initial =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        initial.last_trade_price = Some(price("0.160").into());
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        let mut authority = book.clone();
+
+        assert!(book.observe_last_trade_price(&last_trade_event("0.82", "105")));
+        let mut event = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &event);
+        authority.last_trade_price = Some(price("0.180").into());
+        let expected_hash = authority.calculate_hash().unwrap();
+        event.price_changes[0].hash = Some(expected_hash);
+
+        assert!(matches!(
+            book.apply_price_change_checked(&event),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert_eq!(
+            serde_json::to_string(&book.last_trade_price_wire().unwrap()).unwrap(),
+            "\"0.180\""
+        );
+        assert!(book.observe_last_trade_price(&last_trade_event("0.82", "115")));
+        assert!(book.sync_state().is_synced());
     }
 
     #[test]

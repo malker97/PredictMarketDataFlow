@@ -613,8 +613,14 @@ impl OrderBookReplayer {
                 }
                 builder.record_transition(before, self.book.sync_state(), line_number);
             }
+            MarketEvent::LastTradePrice(event) => {
+                if self.book.observe_last_trade_price(&event) {
+                    builder.applied_updates += 1;
+                } else {
+                    builder.ignored_updates += 1;
+                }
+            }
             MarketEvent::BestBidAsk(_)
-            | MarketEvent::LastTradePrice(_)
             | MarketEvent::NewMarket(_)
             | MarketEvent::MarketResolved(_) => {
                 builder.ignored_updates += 1;

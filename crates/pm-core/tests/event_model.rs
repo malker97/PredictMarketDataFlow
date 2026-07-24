@@ -102,6 +102,18 @@ fn parses_last_trade_price_fixture_and_roundtrips() {
 }
 
 #[test]
+fn event_trade_prices_produce_lossless_summary_candidates() {
+    let candidates =
+        LastTradePrice::candidates_from_event_price("0.79".parse().expect("test price must parse"));
+    assert_eq!(serde_json::to_string(&candidates[0]).unwrap(), "\"0.790\"");
+    assert_eq!(serde_json::to_string(&candidates[1]).unwrap(), "\"0.210\"");
+
+    let precise =
+        LastTradePrice::from_event_price("0.1234".parse().expect("test price must parse"));
+    assert_eq!(serde_json::to_string(&precise).unwrap(), "\"0.1234\"");
+}
+
+#[test]
 fn parses_rest_book_fixture_and_roundtrips() {
     let book: OrderBookResponse = parse_and_assert_lossless_json_roundtrip(REST_BOOK);
 

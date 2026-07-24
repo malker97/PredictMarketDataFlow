@@ -190,6 +190,13 @@ pub enum LastTradePrice {
 }
 
 impl LastTradePrice {
+    /// Minimum fractional precision used by production book summaries for executed prices.
+    ///
+    /// Market-channel trade and price-change events commonly spell a price as `0.79`, while the
+    /// same value is serialized into the hash-bearing summary as `0.790`. Values that genuinely
+    /// need more precision retain it.
+    pub const SUMMARY_MIN_DECIMAL_PLACES: u8 = 3;
+
     /// Returns the contained price, or `None` when the wire value was empty.
     #[must_use]
     pub const fn price(self) -> Option<Price> {
@@ -197,6 +204,28 @@ impl LastTradePrice {
             Self::Empty => None,
             Self::Price(price) => Some(price),
         }
+    }
+
+    /// Converts an event price to its hash-bearing summary spelling.
+    ///
+    /// The conversion is numeric-lossless: it canonicalizes the integer spelling and pads only
+    /// trailing fractional zeroes up to [`SUMMARY_MIN_DECIMAL_PLACES`](Self::SUMMARY_MIN_DECIMAL_PLACES).
+    #[must_use]
+    pub fn from_event_price(price: Price) -> Self {
+        Self::Price(summary_price(price.as_scaled()))
+    }
+
+    /// Returns the two binary-market summary candidates implied by one executed price.
+    ///
+    /// The market channel does not identify which complementary outcome spelling the subsequent
+    /// order-book summary hash will use. Callers must select between these values with a complete
+    /// server-provided summary hash rather than guessing.
+    #[must_use]
+    pub fn candidates_from_event_price(price: Price) -> [Self; 2] {
+        [
+            Self::from_event_price(price),
+            Self::Price(summary_price(Price::SCALE - price.as_scaled())),
+        ]
     }
 }
 
@@ -477,6 +506,15 @@ fn canonical_integer_digits(scaled: u64) -> usize {
         digits += 1;
     }
     digits
+}
+
+fn summary_price(scaled: u64) -> Price {
+    Price(FixedPoint {
+        scaled,
+        decimal_places: canonical_decimal_places(scaled)
+            .max(LastTradePrice::SUMMARY_MIN_DECIMAL_PLACES),
+        integer_digits: canonical_integer_digits(scaled),
+    })
 }
 
 fn format_fixed_point(value: FixedPoint, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
