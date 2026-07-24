@@ -22,7 +22,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 51] = [
+const FIELD_ENV: [(&str, &str); 52] = [
     ("source", "PM_MD_SOURCE"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
     ("gamma_page_limit", "PM_MD_GAMMA_PAGE_LIMIT"),
@@ -71,6 +71,7 @@ const FIELD_ENV: [(&str, &str); 51] = [
     ("resync_rate_period_ms", "PM_MD_RESYNC_RATE_PERIOD_MS"),
     ("redis_channel_capacity", "PM_MD_REDIS_CHANNEL_CAPACITY"),
     ("redis_coalesce_ms", "PM_MD_REDIS_COALESCE_MS"),
+    ("redis_top_ttl_secs", "PM_MD_REDIS_TOP_TTL_SECS"),
     ("redis_snapshot_ttl_secs", "PM_MD_REDIS_SNAPSHOT_TTL_SECS"),
     ("redis_health_ttl_secs", "PM_MD_REDIS_HEALTH_TTL_SECS"),
     ("redis_heartbeat_secs", "PM_MD_REDIS_HEARTBEAT_SECS"),
@@ -190,6 +191,8 @@ pub struct DaemonConfig {
     pub redis_channel_capacity: usize,
     /// Redis intent coalescing window.
     pub redis_coalesce_window: Duration,
+    /// Top-document TTL; zero preserves persistent keys.
+    pub redis_top_ttl: Duration,
     /// Verified snapshot TTL.
     pub redis_snapshot_ttl: Duration,
     /// Runtime health-key TTL.
@@ -271,6 +274,7 @@ impl Default for DaemonConfig {
             resync_rate_period: resync.rate_limit.period,
             redis_channel_capacity: redis.channel_capacity,
             redis_coalesce_window: redis.coalesce_window,
+            redis_top_ttl: redis.top_ttl,
             redis_snapshot_ttl: redis.snapshot_ttl,
             redis_health_ttl: redis.health_ttl,
             redis_heartbeat_interval: redis.heartbeat_interval,
@@ -408,6 +412,7 @@ impl DaemonConfig {
             source: self.source.as_str().to_owned(),
             channel_capacity: self.redis_channel_capacity,
             coalesce_window: self.redis_coalesce_window,
+            top_ttl: self.redis_top_ttl,
             snapshot_ttl: self.redis_snapshot_ttl,
             health_ttl: self.redis_health_ttl,
             heartbeat_interval: self.redis_heartbeat_interval,
@@ -520,6 +525,7 @@ impl DaemonConfig {
         );
         insert!("redis_channel_capacity", self.redis_channel_capacity);
         insert!("redis_coalesce_ms", duration_ms(self.redis_coalesce_window));
+        insert!("redis_top_ttl_secs", self.redis_top_ttl.as_secs());
         insert!("redis_snapshot_ttl_secs", self.redis_snapshot_ttl.as_secs());
         insert!("redis_health_ttl_secs", self.redis_health_ttl.as_secs());
         insert!(
@@ -650,6 +656,9 @@ impl DaemonConfig {
             "redis_coalesce_ms" => {
                 self.redis_coalesce_window = parse_millis(field, value)?;
             }
+            "redis_top_ttl_secs" => {
+                self.redis_top_ttl = parse_seconds(field, value)?;
+            }
             "redis_snapshot_ttl_secs" => {
                 self.redis_snapshot_ttl = parse_seconds(field, value)?;
             }
@@ -765,9 +774,17 @@ impl DaemonConfig {
             "redis_channel_capacity",
             usize_u64(self.redis_channel_capacity),
         )?;
-        if self.redis_snapshot_ttl.as_secs() == 0 || self.redis_health_ttl.as_secs() == 0 {
+        if self.redis_snapshot_ttl.as_secs() == 0
+            || self.redis_health_ttl.as_secs() == 0
+            || (!self.redis_top_ttl.is_zero() && self.redis_top_ttl.as_secs() == 0)
+        {
             return Err(DaemonConfigError::new(
-                "redis snapshot and health TTLs must be at least one second",
+                "non-zero redis top TTL and redis snapshot/health TTLs must be at least one second",
+            ));
+        }
+        if !self.redis_top_ttl.is_zero() && self.redis_top_ttl <= self.redis_republish_interval {
+            return Err(DaemonConfigError::new(
+                "redis_top_ttl_secs must be 0 or strictly greater than redis_republish_secs",
             ));
         }
         require_duration("redis_heartbeat_secs", self.redis_heartbeat_interval)?;
@@ -1232,5 +1249,34 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(configured.redacted_json()["redis_republish_secs"], 0);
+    }
+
+    #[test]
+    fn redis_top_ttl_defaults_configures_disables_and_rejects_unsafe_values() {
+        let defaults = DaemonConfig::from_layers(None, &[]).expect("valid defaults");
+        assert_eq!(defaults.redis_top_ttl, Duration::from_secs(180));
+        assert_eq!(
+            defaults.redis_publisher_config().top_ttl,
+            Duration::from_secs(180)
+        );
+        assert_eq!(defaults.redacted_json()["redis_top_ttl_secs"], 180);
+
+        let configured = DaemonConfig::from_layers(
+            Some("redis_top_ttl_secs = 240"),
+            &[("redis_top_ttl_secs", "0")],
+        )
+        .expect("zero must disable the top TTL");
+        assert_eq!(configured.redis_top_ttl, Duration::ZERO);
+        assert_eq!(configured.redis_publisher_config().top_ttl, Duration::ZERO);
+        assert_eq!(configured.redacted_json()["redis_top_ttl_secs"], 0);
+
+        for top_ttl_secs in [59, 60] {
+            let input = format!("redis_top_ttl_secs = {top_ttl_secs}");
+            let error = DaemonConfig::from_layers(Some(&input), &[])
+                .expect_err("top TTL must exceed the 60-second republish interval");
+            assert!(error
+                .to_string()
+                .contains("strictly greater than redis_republish_secs"));
+        }
     }
 }

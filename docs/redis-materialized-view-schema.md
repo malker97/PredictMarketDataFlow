@@ -20,30 +20,44 @@ Redis 是 `pm-marketdata` 内存权威 order book 的异步物化视图，不参
 任一条件失败都应 fail closed。尤其是 `Pending` / `Dirty` / `Resyncing` 时，即使旧
 snapshot key 仍存在，也不得继续把它解释成当前已验证 book。`Pending` 是 price-change
 batch 已应用但尚未在边界或静默超时结算的正常瞬态，不触发 resync。
+top key 不存在也必须 fail closed；这表示市场已从当前跟踪集合退役，或发布链路已停止
+续期，不能单凭 key 消失区分两者。
 
 默认启用的发布器心跳每 60 秒（`redis_republish_secs` /
 `PM_MD_REDIS_REPUBLISH_SECS`）按 asset 顺序全量重发 top，并为当时仍为 `Synced` 的 book
-同时重发 snapshot。因此 Redis 可用且 publisher 正常运行时，即使市场完全安静，当前
-asset 的 `published_at_ms` 也会持续单调推进；交易所 `timestamp` 在无行情时可以保持
-不变。消费端对发布链路的合理 freshness 上限应至少取
+同时重发 snapshot。每次 top 发布都用 `SET ... EX` 把默认 180 秒 TTL
+（`redis_top_ttl_secs` / `PM_MD_REDIS_TOP_TTL_SECS`）重新计时。因此 Redis 可用且
+publisher 正常运行时，即使市场完全安静，当前 asset 的 `published_at_ms` 也会持续单调
+推进且 top 不会过期；市场退役、停止进入心跳全量集合后，top 会在剩余 TTL 内自然消失。
+交易所 `timestamp` 在无行情时可以保持不变。消费端对发布链路的合理 freshness 上限应至少取
 `redis_republish_secs × 2 + 调度/Redis 延迟余量`，不能要求交易所 `timestamp` 随心跳
-推进。配置为 `0` 会禁用该保证并恢复仅由发布意图、启动及故障恢复触发重发的旧行为；
-此时消费者必须另行约定更宽的 freshness 策略。
+推进。`redis_republish_secs = 0` 会禁用该保证并恢复仅由发布意图、启动及故障恢复触发
+重发的旧行为；此时消费者必须另行约定更宽的 freshness 策略。
+
+非零 top TTL 必须严格大于 `redis_republish_secs`，配置加载和 publisher 启动都会拒绝
+小于或等于心跳周期的值；`redis_top_ttl_secs = 0` 是显式兼容开关，表示 top 继续作为
+无 TTL 的持久 key 写入。
 
 ## Key 总览
 
 | Key | Redis 类型 | TTL | 更新时机 |
 |---|---|---:|---|
-| `pm:v2:{asset:<asset_id>}:top` | STRING（紧凑 JSON） | 无 | 每次合并后的 asset 发布意图，以及启动、Redis 恢复和默认每 60 秒 publisher 心跳的全量重发 |
+| `pm:v2:{asset:<asset_id>}:top` | STRING（紧凑 JSON） | 默认 180 秒；0 可禁用 | 每次合并后的 asset 发布意图，以及启动、Redis 恢复和默认每 60 秒 publisher 心跳的全量重发；每次写入均续期 |
 | `pm:v2:{asset:<asset_id>}:snapshot` | STRING（紧凑 JSON） | 默认 3600 秒 | 仅当内存 book 为 `Synced`；与 top 在同一 `MULTI/EXEC` pipeline 写入 |
 | `pm:v1:runtime:<source>:market_ws` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 | `pm:v1:runtime:<source>:discovery` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 | `pm:v1:runtime:<source>:orderbook_validation` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 
 `{asset:<asset_id>}` 是 Redis Cluster hash tag，使同一 asset 的 top 与 snapshot 落在同一
-slot。top 不设 TTL，是为了让 Dirty 原因和最后更新时间保留给诊断；消费者必须检查
-freshness，不能把 key 存在当成健康。snapshot 使用较长 TTL：短暂 resync 时保留最后一份
-已验证快照供诊断，但持续失步后会自动消失。
+slot。top 默认 TTL 是 publisher 心跳的三倍：增量、心跳和恢复全量发布都原子执行
+`SET key value EX <ttl>`，所以仍在跟踪的市场持续续期，退役市场则不需要 tombstone。
+消费者仍必须检查 freshness，不能把 key 存在当成健康。snapshot 使用较长 TTL：短暂
+resync 时保留最后一份已验证快照供诊断，但持续失步后会自动消失。
+
+部署时 top TTL 应小于或等于 snapshot TTL（默认 `180 <= 3600`）。Synced 发布会在同一
+事务里同时续期两者；保持该关系可避免一个刚写入的 Synced top 尚存在时，其配对
+snapshot 已先因 TTL 到期而消失。若显式禁用 top TTL，则此关系不适用，但消费者更必须
+依赖 freshness 字段 fail closed。
 
 健康 key 保留旧 dashboard 使用的 `pm:v1:runtime:<source>:<component>` 命名和 HASH
 类型。v2 只改变 order-book 视图，不另造一套健康前缀。
@@ -130,6 +144,8 @@ error；保留字段 `state/source/updated_at_ms` 由 publisher 统一覆盖。
   publisher 继续接收并合并意图，内存 book 不受影响。
 - Redis 恢复后，不把单个成功写当成 recovered。publisher 必须先重新读取并发布全部
   当前 asset，再成功写一轮三个健康 key，才增加 recovery counter 并回到增量模式。
+- Redis 故障或 publisher 停止超过 top TTL 后，top 会自然消失；消费端应把它视为链路
+  不可用并 fail closed。该语义与市场正常退役共用同一种“key 不存在”结果。
 - 周期重发复用上述全量恢复机制，但仍由同一个 publisher task 串行执行，不进入 book
   应用热路径。轮内已被新鲜全量写覆盖的旧 intent 会被吸收；更晚的 intent 保留并在轮后
   写入，`published_at_ms` 不会倒退。`heartbeat_republish_rounds` 统计成功完成的周期轮，

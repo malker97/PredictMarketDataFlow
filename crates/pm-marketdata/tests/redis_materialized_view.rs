@@ -9,8 +9,9 @@ use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
     asset_snapshot_key, asset_top_key, BackoffPolicy, BookSet, DiscoveredMarket, HealthComponent,
     MarketSource, MarketWsProtocol, RedisAssetWrite, RedisEnqueueResult, RedisHealthWrite,
-    RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherHandle,
-    RedisRuntimeHealth, RedisViewClient, RedisViewError, RedisViewFuture, SharedBookSet,
+    RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
+    RedisPublisherHandle, RedisRuntimeHealth, RedisViewClient, RedisViewError, RedisViewFuture,
+    SharedBookSet,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
@@ -133,6 +134,7 @@ fn test_config() -> RedisPublisherConfig {
         source: "test-source".to_owned(),
         channel_capacity: 4,
         coalesce_window: Duration::from_millis(30),
+        top_ttl: Duration::from_secs(3),
         snapshot_ttl: Duration::from_secs(3_600),
         health_ttl: Duration::from_secs(3),
         heartbeat_interval: Duration::from_secs(10),
@@ -355,6 +357,104 @@ async fn shutdown(
 
 fn parse_top(write: &RedisAssetWrite) -> Value {
     serde_json::from_str(&write.top_json).expect("top document must be valid JSON")
+}
+
+#[test]
+fn publisher_rejects_top_ttl_not_above_republish_interval() {
+    for top_ttl_secs in [59, 60] {
+        let mut config = test_config();
+        config.top_ttl = Duration::from_secs(top_ttl_secs);
+        config.republish_interval = Duration::from_secs(60);
+        let result = RedisPublisher::spawn(FakeRedisClient::new(true), shared_books(), config);
+        assert!(matches!(
+            result,
+            Err(RedisPublisherConfigError::TopTtlNotAboveRepublishInterval)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn configured_top_ttl_is_written_on_startup_and_incremental_publish() {
+    let books = shared_books();
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.top_ttl = Duration::from_secs(7);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), config).unwrap();
+    let top_key = asset_top_key(YES_ASSET);
+
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .any(|write| write.top_key == top_key)
+    })
+    .await;
+    let startup_writes = fake.asset_writes_for(&top_key);
+    assert_eq!(
+        startup_writes
+            .last()
+            .expect("startup top write must exist")
+            .top_ttl_seconds,
+        Some(7)
+    );
+
+    install_verified_snapshot(&books, YES_ASSET, "100", "0.4");
+    let baseline = startup_writes.len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+    assert_eq!(
+        fake.asset_writes_for(&top_key)
+            .last()
+            .expect("incremental top write must exist")
+            .top_ttl_seconds,
+        Some(7)
+    );
+
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn zero_top_ttl_preserves_persistent_top_writes() {
+    let books = shared_books();
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.top_ttl = Duration::ZERO;
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), config).unwrap();
+    let top_key = asset_top_key(YES_ASSET);
+
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .any(|write| write.top_key == top_key)
+    })
+    .await;
+    install_verified_snapshot(&books, YES_ASSET, "100", "0.4");
+    let baseline = fake.asset_writes_for(&top_key).len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::BookChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+
+    assert!(fake
+        .asset_writes_for(&top_key)
+        .iter()
+        .all(|write| write.top_ttl_seconds.is_none()));
+    shutdown(handle, task).await;
 }
 
 #[tokio::test]
@@ -684,18 +784,24 @@ async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
     wait_for_metric(&handle, |metrics| metrics.recoveries_completed >= 1).await;
 
     assert_eq!(fake.successful_asset_keys(), expected);
+    for key in &expected {
+        let writes = fake.asset_writes_for(key);
+        assert!(!writes.is_empty());
+        assert!(writes.iter().all(|write| write.top_ttl_seconds == Some(3)));
+    }
     assert!(handle.metrics().full_resyncs_completed >= 1);
     assert_eq!(handle.metrics().recoveries_completed, 1);
     shutdown(handle, task).await;
 }
 
 #[tokio::test]
-async fn quiet_book_published_at_advances_after_heartbeat_republish() {
+async fn quiet_book_heartbeat_advances_published_at_and_renews_top_ttl() {
     let books = shared_books();
     install_both_books(&books);
     let fake = FakeRedisClient::new(true);
     let mut config = test_config();
     config.coalesce_window = Duration::from_millis(1);
+    config.top_ttl = Duration::from_secs(1);
     config.republish_interval = Duration::from_millis(100);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
 
@@ -703,11 +809,11 @@ async fn quiet_book_published_at_advances_after_heartbeat_republish() {
     let top_key = asset_top_key(YES_ASSET);
     let baseline_writes = fake.asset_writes_for(&top_key);
     let baseline_count = baseline_writes.len();
-    let baseline_published_at = parse_top(
-        baseline_writes
-            .last()
-            .expect("startup full republish must write the quiet book"),
-    )["published_at_ms"]
+    let baseline_write = baseline_writes
+        .last()
+        .expect("startup full republish must write the quiet book");
+    assert_eq!(baseline_write.top_ttl_seconds, Some(1));
+    let baseline_published_at = parse_top(baseline_write)["published_at_ms"]
         .as_u64()
         .expect("published_at_ms must be an integer");
 
@@ -727,6 +833,7 @@ async fn quiet_book_published_at_advances_after_heartbeat_republish() {
         .last()
         .cloned()
         .expect("heartbeat must republish the quiet book");
+    assert_eq!(latest.top_ttl_seconds, Some(1));
     let latest_top = parse_top(&latest);
     assert_eq!(latest_top["timestamp"], "100");
     assert!(
@@ -927,6 +1034,7 @@ async fn optional_real_redis_pipeline_smoke_test() {
     let write = RedisAssetWrite {
         top_key: "pm:v2:{asset:integration-test}:top".to_owned(),
         top_json: r#"{"schema_version":1,"sync_state":"Dirty"}"#.to_owned(),
+        top_ttl_seconds: Some(180),
         snapshot: None,
     };
     client

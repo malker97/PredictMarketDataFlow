@@ -188,6 +188,8 @@ pub struct RedisAssetWrite {
     pub top_key: String,
     /// Compact serialized [`RedisTopDocument`].
     pub top_json: String,
+    /// Top-document lifetime in whole seconds; `None` preserves a persistent key.
+    pub top_ttl_seconds: Option<u64>,
     /// Present only when the source book is Synced.
     pub snapshot: Option<RedisSnapshotWrite>,
 }
@@ -295,11 +297,11 @@ impl RedisViewClient for RedisMaterializedViewClient {
         Box::pin(async move {
             let mut pipeline = ::redis::pipe();
             pipeline.atomic();
-            pipeline
-                .cmd("SET")
-                .arg(&write.top_key)
-                .arg(&write.top_json)
-                .ignore();
+            let top_command = pipeline.cmd("SET").arg(&write.top_key).arg(&write.top_json);
+            if let Some(ttl_seconds) = write.top_ttl_seconds {
+                top_command.arg("EX").arg(ttl_seconds);
+            }
+            top_command.ignore();
             if let Some(snapshot) = &write.snapshot {
                 pipeline
                     .cmd("SET")
@@ -408,6 +410,8 @@ pub struct RedisPublisherConfig {
     pub channel_capacity: usize,
     /// Short batching window used to coalesce repeated asset intents.
     pub coalesce_window: Duration,
+    /// TTL applied to top documents; zero preserves persistent keys.
+    pub top_ttl: Duration,
     /// TTL applied only to verified full snapshots.
     pub snapshot_ttl: Duration,
     /// TTL applied to legacy runtime health hashes.
@@ -426,14 +430,16 @@ pub struct RedisPublisherConfig {
 
 impl Default for RedisPublisherConfig {
     fn default() -> Self {
+        let republish_interval = Duration::from_secs(60);
         Self {
             source: "pm-marketdata".to_owned(),
             channel_capacity: 1_024,
             coalesce_window: Duration::from_millis(2),
+            top_ttl: republish_interval.saturating_mul(3),
             snapshot_ttl: Duration::from_secs(60 * 60),
             health_ttl: Duration::from_secs(90),
             heartbeat_interval: Duration::from_secs(30),
-            republish_interval: Duration::from_secs(60),
+            republish_interval,
             operation_timeout: Duration::from_secs(2),
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(30),
@@ -451,8 +457,13 @@ pub enum RedisPublisherConfigError {
     #[error("Redis publisher channel_capacity must be greater than zero")]
     ZeroChannelCapacity,
     /// Redis `EX` uses whole seconds, so sub-second TTLs are invalid.
-    #[error("Redis publisher snapshot and health TTLs must be at least one second")]
+    #[error(
+        "Redis publisher non-zero top TTL and snapshot/health TTLs must be at least one second"
+    )]
     TtlBelowOneSecond,
+    /// A live asset must be republished before its top key can expire.
+    #[error("Redis publisher top TTL must be zero or strictly greater than republish interval")]
+    TopTtlNotAboveRepublishInterval,
     /// A zero duration would make the health heartbeat spin or never bound an operation.
     #[error(
         "Redis publisher health heartbeat, timeout, and initial backoff must be greater than zero"
@@ -476,8 +487,14 @@ impl RedisPublisherConfig {
         if self.channel_capacity == 0 {
             return Err(RedisPublisherConfigError::ZeroChannelCapacity);
         }
-        if self.snapshot_ttl.as_secs() == 0 || self.health_ttl.as_secs() == 0 {
+        if self.snapshot_ttl.as_secs() == 0
+            || self.health_ttl.as_secs() == 0
+            || (!self.top_ttl.is_zero() && self.top_ttl.as_secs() == 0)
+        {
             return Err(RedisPublisherConfigError::TtlBelowOneSecond);
+        }
+        if !self.top_ttl.is_zero() && self.top_ttl <= self.republish_interval {
+            return Err(RedisPublisherConfigError::TopTtlNotAboveRepublishInterval);
         }
         if self.heartbeat_interval.is_zero()
             || self.operation_timeout.is_zero()
@@ -1037,6 +1054,7 @@ where
                 &book,
                 revision,
                 self.next_published_at_ms(),
+                self.config.top_ttl,
                 self.config.snapshot_ttl,
             )?;
             self.write_asset(&write).await?;
@@ -1068,6 +1086,7 @@ where
                 &book,
                 intent.revision,
                 self.next_published_at_ms(),
+                self.config.top_ttl,
                 self.config.snapshot_ttl,
             )?;
             self.write_asset(&write).await?;
@@ -1313,6 +1332,7 @@ fn materialize_asset(
     book: &OrderBook,
     view_version: u64,
     published_at_ms: u64,
+    top_ttl: Duration,
     snapshot_ttl: Duration,
 ) -> Result<RedisAssetWrite, RedisViewError> {
     let (sync_state, sync_reason, dirty_for_ms, last_verified_hash) = materialized_sync_state(book);
@@ -1359,6 +1379,7 @@ fn materialize_asset(
     Ok(RedisAssetWrite {
         top_key: asset_top_key(book.asset_id()),
         top_json,
+        top_ttl_seconds: (!top_ttl.is_zero()).then_some(top_ttl.as_secs()),
         snapshot,
     })
 }
