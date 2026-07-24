@@ -1,0 +1,90 @@
+# Polymarket 重做 — 项目状态总账
+
+> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-24（里程碑 1 数据层收尾阶段）。
+
+## 1. 背景与目标
+从零重构 Polymarket 毫秒级套利的市场数据基础设施。旧系统（AWS Ireland `/data/projects/`，Python runtime + Rust executor + Redis）的根本问题：**没有做到真正的 mirror orderbook**——WS 事件写 Redis 再读回算信号，靠 30s/120s 轮询事后发现漂移，Redis 在热路径上，效率低；hash 从不校验；漂移从不自动修复。详见 `docs/legacy-orderbook-audit.md`（12 条缺陷 D01–D12）与 `docs/marketdata-incident.md`（executor 冻结根因）。
+
+## 2. 架构（已确认）
+- **热路径全 Rust**：权威 orderbook 在 daemon 进程内存（快照 + 增量 + hash 校验 + 自动 REST 重对齐 + dirty 状态机）。
+- **Redis = 物化视图/分发层，不在热路径**。发布 top-of-book、预物化快照、健康 key，供 dashboard/分析/远端消费。发布走独立 task + coalesce，绝不阻塞 book 应用。
+- **信号内联、executor 走本地 socket**：里程碑 2/3，本文档不含。
+- **部署**：本地 Proxmox VM 开发/测试/soak；AWS Ireland 实盘（延迟优势）；两地 mirror 同一套栈。
+
+## 3. 仓库结构
+```
+crates/
+  pm-core/        共享类型：WS/REST 事件 serde、定点 Price/Size/LastTradePrice、JSONL 录制格式
+  pm-orderbook/   单标的 book（BTreeMap）、hash 校验、SyncState 状态机、回放框架、examples/analyze_hash_failures.rs
+  pm-marketdata/  daemon：discovery / ws / resync / redis / metrics / main.rs 组装 + config
+  pm-validator/   独立旁路校验器（Redis 视图 vs REST /book 全量 diff + 三方 hash）
+docs/             设计文档、审计、事故、schema、本状态总账
+docs/tasks/       每任务一张卡（目标/输入/交付/验收/结果记录）= 溯源链
+infra/systemd/    pm-marketdata@.service 模板 + env example；infra/deploy.sh
+reference/        旧代码只读参考（gitignored）
+data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hourly.jsonl 是主分析样本
+```
+
+## 4. 里程碑 1 范围与验收
+只做**数据层**：mirror orderbook + Redis 物化视图 + 健康监控。信号/下单是 M2/M3。
+**验收标准**：① 全部单测/回放测试通过；② 24h soak 非 resync 窗口真漂移 = 0（`non_resync_true_drift_count == 0`）；③ MarketData 旧根因有回归测试覆盖；④ Redis 视图与 health key 正常；⑤ AWS 与本地 mirror 部署跑通。
+
+## 5. 任务台账
+
+### 已完成并提交（git 主线，每任务一 commit）
+| 任务 | commit | 内容 |
+|---|---|---|
+| T0.1 | f895af2 | repo 骨架 |
+| T1.1 | 868267f | pm-core 事件模型 + 定点 Price/Size |
+| T1.2 | d8b4824 | pm-orderbook 单标的 book |
+| T0.4 | 3ad4112 | 旧 orderbook 审计（D01–D12）|
+| T0.3 | e63dff6 | MarketData 事故根因取证 |
+| T1.3 | 780e705 | book hash 校验 + dirty 状态机 |
+| T1.4 | 55bc199 | JSONL 录制格式 + 回放框架 |
+| T2.1 | 80ad535 | Gamma 市场发现 |
+| T2.2 | 5870830 | Market WS 客户端（fail-closed 重连）|
+| T2.3 | 66a6e72 | REST resync worker + 统一录制 |
+| T2.4 | 3a6335d | Redis 物化视图发布 |
+| T2.5 | f5fe323 | 统一指标与健康 |
+| T2.6 | bfde85a | daemon 组装 + systemd + 部署脚本 |
+| T3.1 | 11bbda3 | pm-validator 旁路校验器 |
+| T3.3 | 84450bc | 事故回归矩阵 |
+| **冒烟/soak 发现的修复：** | | |
+| T2.1b | d16ee3b | Gamma 分页超限修复（end_date 窗口）|
+| T1.1c | b1ba026 | 生产 /book 空 last_trade_price 兼容 |
+| T2.3b | 6772f36 | resync 耗尽后不放弃 dirty book（长退避重排）|
+| T3.2a | 80a1583 | hash 失败根因分析（分析工具 + 报告）|
+| T2.4b | c80e08b | 60s 心跳重发布（视图新鲜度）|
+| T1.3b | aa63722 | **batch 末态 hash 校验**（回放失败 893→190，-78.7%）|
+| T2.4c | 76b9fcb | top 键 TTL（退役市场墓碑自动过期）|
+
+### 进行中
+- **T1.1d**（bug #3）：应用 `last_trade_price` 到 book 元数据，消除成交后失配。卡：`docs/tasks/T1.1d-last-trade-apply.md`。要求先用录制定位成交时序再实现。**当前正由 SOL 执行中。**
+
+### 待派发（队列，顺序执行避免同仓并发冲突）
+- **T1.3c**（bug #2）：resync 期间 delta buffer + watermark 前移，消除 snapshot 恢复后立即再失配的 resync 循环。卡：`docs/tasks/T1.3c-resync-delta-buffer.md`。
+- **（新，未建卡）观测缺口 bug #4**：JSONL v1 缺 live apply/resync journal，无法把 live 计数映射回物理行。T3.2a 报告。低优先，M1 非必需。
+- **（新，未建卡）校验器 [5s,8s] 分类夹缝**：见 §7。小改。
+
+### 待做（Claude/人工，涉及生产机/延迟）
+- **T3.2**：干净 24h soak 跑满（VM 自监控中，见 §6）。
+- **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
+
+## 6. 环境与 soak 现状
+- **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
+- **干净 soak v3**（2026-07-24 03:51 UTC 起，T2.4c 二进制 + Redis flushed）：systemd `pm-marketdata@crypto-hourly` / `@daily-temperature` / `pm-soak-validator`（120s 循环，分批 400 asset）/ `pm-soak-health.timer`（小时快照）/ `pm-soak-verdict.timer`（每 20min 出裁决）。
+- **自监控产物**：`~/soak/SOAK-VERDICT.txt`（滚动 pass/fail）、`~/soak/validation.jsonl`（每轮每 asset 判定）、`~/soak/health-log.jsonl`。修复前基线归档在 `~/soak/baseline-pre-fixes/`。
+- **v3 早期读数（前 8min）**：`non_resync_true_drift_count = 0` ✅，残余 DRIFT=48 全在 [5,8]s 带（分类夹缝，非 daemon 错误）。
+- **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 **stopped**（保留 EBS）。⚠️ `/etc/polymarket-executor.env` 的钱包私钥仅存于该 EBS，terminate 前需确认另有备份。SSH 恢复方式见记忆库。
+- **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
+
+## 7. 已知未决问题
+1. **校验器 [5s,8s] 分类夹缝**（次要）：视图比 REST 陈旧 5–8 秒且内容有差异时被判 DRIFT（超 race 窗口 5s、未到 freshness 8s）。这是"陈旧但诚实"落进分类缝，非 daemon 报错。真漂移计数（`non_resync_true_drift_count`）已正确排除，值为 0。清理方案二选一：把 validator freshness 设 = race-window（消除该带），或细化 T3.1 判定逻辑（[race,freshness] 带的内容差异归 VIEW_STALE 而非 DRIFT）。
+2. **bug #4 观测缺口**：JSONL v1 无 live apply/resync journal。M1 非必需。
+3. **T1.3c / bug #2**：resync 循环，待修（队列中）。
+4. **残余 hash 失配**：T1.3b 后回放剩 190（原 893）。last_trade（T1.1d）与 resync-buffer（T1.3c）应进一步压低。
+
+## 8. 后续里程碑（不在 M1）
+- M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。
+- M3：新 executor（Rust，本地 socket）+ 确认 MarketData 根因修复后解冻实盘。
+- 待定：长期存储定型；2026-06-11/12 Polymarket 报告异常邮件跟进。

@@ -1,0 +1,52 @@
+# 调度交接 — 交给 GPT-5.6 SOL 继续推进
+
+本文件让 GPT-5.6 SOL（Codex CLI）作为**调度者+执行者**接手，把里程碑 1 剩余任务跑完。先读 `docs/PROJECT-STATUS.md` 掌握全局，再按本文件的协议执行。
+
+## 你的角色
+你既写代码也自我调度。按任务卡逐个推进，每个任务：读卡 → 实现 → 本机验收 → 单任务一 commit → 更新卡的「结果记录」。**溯源链就是 `docs/tasks/T*.md` + 每任务一条 commit。**
+
+## 工作协议（务必遵守）
+1. **一次一个任务，做完再下一个**。不要并发编辑同一仓库。
+2. 每个任务有一张卡 `docs/tasks/T<编号>-<slug>.md`，含目标/输入/交付/验收/约束。严格照卡做，不超范围。
+3. **验收铁律**（每个改代码的任务都要过，全绿才提交）：
+   ```
+   cargo build --offline
+   cargo test --offline
+   cargo clippy --all-targets --offline -- -D warnings   # 零警告
+   cargo fmt --all -- --check
+   ```
+4. **提交**：一任务一 commit，message 用英文祈使句概述 + 关键设计点，结尾：
+   `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`（或你的模型署名）。
+5. 完成后在卡的「结果记录」追加：做了什么、设计取舍、验收结果、遗留问题。
+6. 发现真 bug 但超出当前任务范围 → **只报告，另开卡**，不要顺手扩大改动。
+7. 敏感/不可逆操作（SSH 生产机、密钥、terminate 实例、Redis FLUSHALL）→ 先问用户。
+
+## 关键环境约束
+- **离线 cargo**：sandbox 通常连不上 `crates.io`。所有依赖已预取进本机 cargo 缓存，一律用 `--offline`。若某任务需要新依赖，先在有网环境 `cargo add` + `cargo fetch` 预热，再离线用。
+- **禁用 f64 表示价格/数量**：用 `pm-core` 的定点 `Price`/`Size`/`LastTradePrice`，保留原始小数拼写（hash 依赖）。
+- **hash 语义**：`price_change[].hash` 是 `(market,timestamp)` batch 末态的完整 summary hash（py-clob-client `generate_orderbook_summary_hash`），不是每事件中间态。见 T1.3b。
+- **Redis 只做物化视图，永不进热路径**：发布走独立 task + coalesce + try_send。消费者必须按 `docs/redis-materialized-view-schema.md` 的 fail-closed 规则读（先看 sync_state=Synced、验 version/hash、验 freshness）。
+
+## 高价值工作循环（已被反复验证）
+**冒烟 → 发现真实协议问题 → 最小修复 → 回归**。本机对实盘跑几分钟 daemon（`PM_MD_SOURCE=crypto-hourly ./target/release/pm-marketdata`，SIGTERM 停），或用 `crates/pm-orderbook/examples/analyze_hash_failures.rs` 回放 `data/recordings/*.jsonl`，能抓到单测永远造不出的生产事实（分页超限、空 last_trade、batch hash 语义、墓碑键都是这么抓到的）。每次修复都用 analyze 工具做**前后数字对比**写进卡。
+
+## 剩余任务队列（按序）
+1. **T1.1d**（进行中，bug #3）— 应用 last_trade_price。卡：`docs/tasks/T1.1d-last-trade-apply.md`。
+2. **T1.3c**（bug #2）— resync 期间 delta buffer + watermark。卡：`docs/tasks/T1.3c-resync-delta-buffer.md`。
+3. **校验器 [5s,8s] 分类夹缝**（小改，未建卡）— 见 PROJECT-STATUS §7.1。把 validator freshness 设 = race-window，或让 `[race,freshness]` 带的内容差异归 VIEW_STALE 而非 DRIFT。目标：干净 soak 的原始 DRIFT 也归 0。
+4. **bug #4 观测缺口**（低优先，未建卡）— JSONL v1 加 live apply/resync journal。M1 非必需，可延后。
+5. **T3.2 干净 soak 跑满 24h** — VM 自监控中（`~/soak/SOAK-VERDICT.txt`）。验收：`non_resync_true_drift_count == 0`（早期已达 0）。需 SSH VM，属人工/编排。
+6. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+
+## 部署到 VM（soak 用）
+本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制。流程：
+```
+rsync -az --delete --exclude target --exclude reference --exclude .git --exclude data \
+  <repo>/ zhengmao@192.168.50.110:~/polymarket/
+ssh zhengmao@192.168.50.110 'cd ~/polymarket && ~/.cargo/bin/cargo build --release'
+# 装二进制 → systemctl restart pm-marketdata@<source> pm-soak-validator
+```
+systemd unit 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；开机自启需操作员显式 `systemctl add-wants`。
+
+## 验收总标准（M1 完成的定义）
+见 `docs/PROJECT-STATUS.md` §4。核心：24h soak `non_resync_true_drift_count == 0` + 全部测试通过 + 根因回归覆盖 + 两地 mirror 部署跑通。
