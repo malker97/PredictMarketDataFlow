@@ -79,19 +79,18 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.5b | 8bad2f8 | dashboard 临近到期快刷、结束时间排序、per-asset REST single-flight |
 | T3.5c | 95ff283 | VM dashboard-only 发布、真实浏览器与 10-round continuity 验收 |
 | T3.5d | 4937a51 | dashboard 近到期 10ms 前端轮询试验（服务端 cache 仍为 500ms）|
-| T1.3h | 本提交 | 5 秒 intra-batch prefix proof、schema v2 fail-closed consumer |
+| T1.3h | 023b2cd | 5 秒 intra-batch prefix proof、schema v2 fail-closed consumer |
+| T3.5e | 本提交 | T1.3h/T3.5d VM 协调发布、10ms canary 与 strict soak 重开 |
 
 ### 进行中 / 下一步
-- **T3.2c 旧窗口已失效**：从 `2026-07-24T17:36:56Z` 开始的 T1.3g strict 窗口后来累计
-  `DRIFT=2`、`CONTENT_MISMATCH=2`、`non_resync_true_drift_count=2`，不能在原起点继续计为
-  24h PASS。19:15 UTC 事件是旧 WS session 的真实 stale mirror，T2.3c 两次确认、重连和 full
-  dump 修复正确；21:58 UTC 事件是 REST 命中同一 WS batch 未单独广告的短时 prefix，属于证明
-  缺口。两起事件的 byte-level RCA 与第二起修复记录在 T1.3h 卡。
-- **待确认发布**：T1.3h 本地完整门禁和回放已通过，但 schema 从 v1 升到 v2，禁止只滚动一个
-  组件。获得用户明确确认后，按“先停旧 validator/dashboard → 切换 v2 marketdata → 确认 v2
-  catalog/top/snapshot → 启动 v2 validator/dashboard”的完整流程发布，同时把 T3.5d 10ms
-  dashboard 作为 canary；随后建立全新的 strict 24h soak 起点。当前 VM 服务未因本次 RCA/
-  本地修复重启。
+- **T1.3h/T3.5d 已发布**：从精确 commit `023b2cd` 在 VM 原生构建并协调切换 v2 marketdata/
+  validator/dashboard；24/24 Redis schema-v2 gate、全 catalog API、真实浏览器 10ms canary、
+  warmup 与首 10 个正式 rounds 均通过。release、rollback 与证据见 T3.5e 卡。
+- **T3.2c 新 strict 窗口运行中**：START `2026-07-24T23:45:17Z`，RUN
+  `1784936717340-86324`，最早满 24h 为 `2026-07-25T23:45:17Z`。早期 240 checks 为 raw
+  DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`；continuity proof
+  与 process/release/manifest 匹配，breach absent。仍须跑满 86,400 秒并完成 strict 终验，当前
+  REVIEW 不等于最终 PASS。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -106,31 +105,28 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
-- **T3.2**：T1.3h 完整发布后重开干净 BTC/ETH 窗口，跑满 24h 并执行独立终验（见 §6）。
+- **T3.2**：当前干净 BTC/ETH 窗口跑满 24h 后执行独立 duration/cadence/raw/summary/process/
+  journal/Redis/strict coverage 终验（见 §6）。
 - **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **soak v4（已失效，服务仍运行供观测）**：T1.3g commit `c6a6dac` 的 VM-native release 为
-  `/home/zhengmao/releases/polymarket-20260724T170151Z-t13g`，manifest SHA256
-  `3b734e8d6adc8eb3d732555c01e41d0a2d8d14aaefdc05582575050545cb32b9`。旧失败窗口完整归档到
-  `~/soak/pre-t13g-20260724T170806Z/`；未清 Redis，daily-temperature 全程 inactive。动态
-  catalog 在切换时为 12 markets / 24 assets，crypto/validator/dashboard 与 health/verdict
-  timers 均 active，dashboard 为 `http://192.168.50.110:8080`。该窗口后来累计两次非 resync
-  DRIFT，不能继续作为 24h 验收窗口；RCA 期间没有重启 marketdata/validator/dashboard/Redis。
-- **T3.5b/T3.5c dashboard-only release**：T3.5b commit `8bad2f8` 在 VM fresh source/target
-  原生构建，独立 release 为
-  `/home/zhengmao/releases/polymarket-20260724T183600Z-t35b-dashboard`，manifest SHA256
-  `add7f3d26d05f937854dbad5de7120cef159d63a887f36c7177ab2090fcae15d`。18:41:13Z 只切换
-  `pm-dashboard`，当前 PID 64287 / InvocationID `20900ea8009b425ab875c36443a56ca5`，live/proc
-  binary SHA256 均为 `947bebe83920a727b82ed2919d194954ad3a5ca6cf261ec16386b298fcf55545`，comparison
-  cache=500ms。marketdata/validator/timers/Redis 未重启，proof checksum 不变、breach absent；
-  浏览器近档实测约 600ms、普通档约 2.1s，排序/trust/depth/outcome 切换全绿。详见
-  `docs/tasks/T3.5c-dashboard-priority-refresh-deploy.md`。
-- **T3.5d 10ms trial（仅本地）**：commit `4937a51` 只把近到期前端 recursive timer 改为
-  settle 后 10ms；服务端 comparison cache 仍为 500ms，因此这不是 10ms REST freshness。由于
-  发布前基线发现上述两次 DRIFT，为避免高频请求污染 RCA，尚未部署；VM 仍运行 T3.5b 500ms
-  dashboard。
+- **当前 T1.3h/T3.5d release 与 strict soak**：release 为
+  `/home/zhengmao/releases/polymarket-20260724T232838Z-t13h-t35d`，manifest SHA256
+  `163630c891ee57ec30550a1e1194badf03c6ffc664eb66c5b9770b86d98be6f1`，64/64 校验通过。
+  marketdata/dashboard/validator PID 分别为 83826/84751/86324，NRestarts=0，live/proc/release
+  hash 三方一致。catalog schema v2、12 markets / 24 assets，24/24 Synced；crypto/dashboard/
+  validator/Redis/timers active，daily-temperature inactive，dashboard 为
+  `http://192.168.50.110:8080`。
+- **当前正式窗口**：START `2026-07-24T23:45:17Z`，RUN `1784936717340-86324`；marketdata
+  PID 83826 / InvocationID `38a9ab9cae0840a1809ee0aec0425769` / NRestarts=0。proof SHA256
+  `f693d9665c85da269156877f122e671b53a285ecf69c7890339ceda473e1118d`，continuity 三项 true、
+  breach absent，最早满 24h 为 `2026-07-25T23:45:17Z`。首 10 rounds / 240 validations 的
+  DRIFT/CONTENT_MISMATCH/UNAVAILABLE/source error 全为 0。
+- **10ms canary 现场口径**：近到期单 tab 实测 35 HTTP req/s、start-to-start p50=23.21ms，
+  `checked_at_ms` p50=604ms、cache hit=95%；普通档约 2.1s。服务端 cache 仍为 500ms，因此不是
+  10ms REST freshness。高频阶段 port 8080 TIME_WAIT 峰值约 1,568，浏览器关闭后回落；release
+  已包含 schema-v2 + 500ms fallback。完整证据见 T3.5e。
 - **T1.3g warmup**：归档于 `~/soak/warmup-t13g-20260724T173432Z/`，43 个完整 round / 1,032
   validations，raw `DRIFT=0`、`CONTENT_MISMATCH=0`、non-resync drift=0，所有 assets 都至少
   content-resolved 一次。高更新频率下没有单轮 24/24 resolved（最高 22/24），因此它只作为
