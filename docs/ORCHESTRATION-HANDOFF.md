@@ -34,17 +34,19 @@
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
-T3.5a `ecc561f`、T3.2d（本提交）。T3.2d 后 workspace 227 Rust tests、continuity fixtures 与
+T3.5a `ecc561f`、T3.2d `eadfd9e`。T3.2d 后 workspace 227 Rust tests、continuity fixtures 与
 离线门禁全绿；T3.5a 的 Node 6 tests 保持全绿，同一录制回放 `39912/34/3822` 不变。
 T2.3c/T3.5a 已部署到 VM，28/28 API 与真实浏览器验收通过；T3.2d 已在不重启业务服务、不重置
 窗口的前提下绑定 marketdata process/release continuity。
 
-1. **T3.2c 干净 soak 跑满 24h** — 当前 strict 窗口从
-   `2026-07-24T13:52:41Z` 起并绑定 `1784901161061-33098` / MainPID 33098。截至 15:06 UTC
-   的 4,144 validations 为 raw DRIFT=0、CONTENT_MISMATCH=0、non-resync true drift=0；
-   T3.2d health continuity 全绿且无 breach。必须跑满后再判终验，任意早期
-   PASS-SO-FAR 都不等于 24h。
-2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+1. **T1.3g resync cutoff lineage** — RCA 已完成：equal-cutoff recovery 正确 replay，但
+   snapshot origin 丢失 cutoff hash proof，导致 validator 把短暂 same-timestamp REST prefix
+   误归 raw DRIFT。按卡保留 proof-carrying `[cutoff,current]` lineage，完成全量离线门禁和录制
+   前后对比后再部署。卡：`docs/tasks/T1.3g-resync-cutoff-lineage.md`。
+2. **T3.2c 重新启动干净 24h soak** — 现窗口 continuity 虽仍有效，但 round 204 已累计
+   raw DRIFT=2 / CONTENT_MISMATCH=2 / `non_resync_true_drift_count=2`，strict 标准下永久不合格。
+   T1.3g 部署后归档当前窗口，从空 validation 输出重新绑定 run/process proof 并起算 24h。
+3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 
