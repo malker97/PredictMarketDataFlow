@@ -25,8 +25,8 @@ Python runtime 与 executor 仅是事故证据，不是 workspace 产品代码�
 | `pm-core` | `src/lib.rs`：0 | `event_model.rs`：13；`recording_format.rs`：2 | 15 |
 | `pm-orderbook` | `src/lib.rs`：44 | `replay.rs`：4 | 48 |
 | `pm-marketdata` | `src/lib.rs`：15；`src/main.rs`：2 | `market_discovery.rs`：7；`metrics_health.rs`：7；`redis_materialized_view.rs`：13；`resync_worker.rs`：11；`ws_client.rs`：15 | 70 |
-| `pm-validator` | `src/lib.rs`：0；`src/main.rs`：0 | `validator.rs`：11 | 11 |
-| **合计** |  |  | **144** |
+| `pm-validator` | `src/lib.rs`：0；`src/main.rs`：0 | `validator.rs`：16 | 16 |
+| **合计** |  |  | **149** |
 
 `pm-marketdata/tests/redis_materialized_view.rs` 另有一个
 `redis-integration` feature gated 且 `#[ignore]` 的真实 Redis smoke test；它不属于默认
@@ -51,4 +51,5 @@ T1.3c 为 MD-RECOVERY-03 新增/强化了 recovery 自动化测试，覆盖 in-f
 Pending handoff、retry floor、重复旧 snapshot、事务 rollback、LTP arrival order、queue
 cutoff 与逆序 timestamp。其余 7 项判定未变：MD-SLO-01 已由既有测试直接闭环；另 6 项
 缺少事故成立所必需的产品入口，继续按任务卡记录为架构性消除，不为不存在的
-probe/signal/executor API 制造 mock 覆盖。
+probe/signal/executor API 制造 mock 覆盖。T3.1b 另为 validator 分类边界新增 5 个测试，
+只更新上述 inventory，不改变 8 项 incident case 的闭环判定。

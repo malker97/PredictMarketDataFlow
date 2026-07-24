@@ -352,6 +352,124 @@ async fn injected_race_inconclusive_requires_nonzero_timestamp_delta_inside_wind
 }
 
 #[tokio::test]
+async fn injected_view_lag_between_race_and_freshness_is_view_stale() {
+    let view_book = signed_book(10_000, "7");
+    let rest_book = signed_book(16_000, "9");
+    let outcome = validator(
+        Ok(synced_view(&view_book, 16_500)),
+        Ok(rest_book),
+        8_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 17_000)
+    .await;
+
+    assert_eq!(outcome.verdict, Verdict::ViewStale);
+    assert_eq!(outcome.timestamp_delta_ms, Some(6_000));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_lags_rest_between_race_and_freshness"));
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "full_depth_mismatch"));
+}
+
+#[tokio::test]
+async fn injected_future_rest_cannot_prove_view_lag() {
+    let view_book = signed_book(11_000, "7");
+    let rest_book = signed_book(18_000, "9");
+    let outcome = validator(
+        Ok(synced_view(&view_book, 16_500)),
+        Ok(rest_book),
+        8_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 17_000)
+    .await;
+
+    assert_eq!(outcome.verdict, Verdict::Unavailable);
+    assert!(outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_timestamp_in_future"));
+    assert!(!outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_lags_rest_between_race_and_freshness"));
+}
+
+#[tokio::test]
+async fn injected_newer_view_outside_race_window_remains_drift() {
+    let view_book = signed_book(16_000, "7");
+    let rest_book = signed_book(10_000, "9");
+    let outcome = validator(
+        Ok(synced_view(&view_book, 16_500)),
+        Ok(rest_book),
+        8_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 17_000)
+    .await;
+
+    assert_eq!(outcome.verdict, Verdict::Drift);
+    assert_eq!(outcome.timestamp_delta_ms, Some(6_000));
+    assert!(!outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "view_lags_rest_between_race_and_freshness"));
+}
+
+#[tokio::test]
+async fn race_and_freshness_boundaries_are_both_inclusive() {
+    let view_book = signed_book(10_000, "7");
+    let at_race = validator(
+        Ok(synced_view(&view_book, 17_500)),
+        Ok(signed_book(15_000, "9")),
+        8_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 18_000)
+    .await;
+    let at_freshness = validator(
+        Ok(synced_view(&view_book, 17_500)),
+        Ok(signed_book(18_000, "9")),
+        8_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 18_000)
+    .await;
+
+    assert_eq!(at_race.timestamp_delta_ms, Some(5_000));
+    assert_eq!(at_race.verdict, Verdict::RaceInconclusive);
+    assert_eq!(at_freshness.timestamp_delta_ms, Some(8_000));
+    assert_eq!(at_freshness.verdict, Verdict::ViewStale);
+}
+
+#[tokio::test]
+async fn exchange_age_inside_the_gap_does_not_override_exact_or_same_timestamp_drift() {
+    let book = signed_book(10_000, "9");
+    let exact = validator(
+        Ok(synced_view(&book, 16_500)),
+        Ok(book.clone()),
+        8_000,
+        5_000,
+    )
+    .validate_asset_at(ASSET, 17_000)
+    .await;
+    let mut different_view = synced_view(&book, 16_500);
+    change_view_bid_size(&mut different_view, "7");
+    let drift = validator(Ok(different_view), Ok(book), 8_000, 5_000)
+        .validate_asset_at(ASSET, 17_000)
+        .await;
+
+    assert_eq!(exact.verdict, Verdict::Exact);
+    assert_eq!(drift.timestamp_delta_ms, Some(0));
+    assert_eq!(drift.verdict, Verdict::Drift);
+}
+
+#[tokio::test]
 async fn synced_top_with_missing_snapshot_is_drift_not_self_reported_dirty() {
     let book = signed_book(10_000, "9");
     let mut view = synced_view(&book, 10_050);

@@ -349,6 +349,17 @@ where
                 return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
             }
         };
+        if rest_timestamp_ms > checked_at_ms {
+            push_reason(&mut outcome.reason_codes, "rest_timestamp_in_future");
+            outcome.source_errors.push(SourceError {
+                source: SourceKind::Rest,
+                stage: "response_timestamp".to_owned(),
+                message: format!(
+                    "REST timestamp {rest_timestamp_ms} is later than validation time {checked_at_ms}"
+                ),
+            });
+            return finish(outcome, Verdict::Unavailable, monotonic_start.elapsed());
+        }
         let rest_hash_valid = outcome
             .hashes
             .rest_reported_calculated_match
@@ -429,6 +440,17 @@ where
                 Verdict::RaceInconclusive,
                 monotonic_start.elapsed(),
             );
+        }
+        let view_lags_within_freshness_gap = !identity_mismatch
+            && view_timestamp_ms < rest_timestamp_ms
+            && timestamp_delta_ms > self.race_tolerance_ms
+            && timestamp_delta_ms <= self.freshness_limit_ms;
+        if view_lags_within_freshness_gap {
+            push_reason(
+                &mut outcome.reason_codes,
+                "view_lags_rest_between_race_and_freshness",
+            );
+            return finish(outcome, Verdict::ViewStale, monotonic_start.elapsed());
         }
         finish(outcome, Verdict::Drift, monotonic_start.elapsed())
     }
