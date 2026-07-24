@@ -368,6 +368,144 @@ async fn hash_failure_retries_and_never_fakes_a_clean_transition() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn failed_higher_snapshot_raises_the_retry_floor() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    {
+        let mut books_guard = books.write();
+        let book = books_guard
+            .get_mut(asset_id)
+            .expect("book must remain mapped");
+        book.begin_resync("").unwrap();
+        assert!(matches!(
+            book.complete_resync(&signed_snapshot(market, asset_id, "100", "0.3")),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        book.mark_dirty(DirtyReason::ExternalMark);
+    }
+
+    let mut invalid_high = signed_snapshot(market, asset_id, "200", "0.4");
+    invalid_high.hash = "not-the-summary-hash".to_owned();
+    let stale_middle = signed_snapshot(market, asset_id, "150", "0.45");
+    let recovered = signed_snapshot(market, asset_id, "200", "0.5");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(invalid_high),
+            RestBookPayload::from_snapshot(stale_middle),
+            RestBookPayload::from_snapshot(recovered.clone()),
+        ]),
+    );
+    let worker = ResyncWorker::new(
+        MockRestClient::new(responses),
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 3),
+    )
+    .expect("worker config must be valid");
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(report.verification_failures, 2);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 3, .. }]
+    ));
+    let books_guard = books.read();
+    let book = books_guard.get(asset_id).expect("book must remain mapped");
+    assert_eq!(book.timestamp(), Some("200"));
+    assert_eq!(book.best_bid(), Some(level("0.5", "100")));
+    assert_eq!(book.calculate_hash().unwrap(), recovered.hash);
+}
+
+#[tokio::test(start_paused = true)]
+async fn equal_timestamp_old_snapshot_retries_until_hash_matches() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let initial = signed_snapshot(market, asset_id, "100", "0.3");
+    let mut old_same_timestamp = initial.clone();
+    old_same_timestamp.timestamp = "110".to_owned();
+    old_same_timestamp.hash = generate_orderbook_summary_hash(&old_same_timestamp).unwrap();
+    let mut caught_up = old_same_timestamp.clone();
+    caught_up.bids = vec![level("0.4", "111"), level("0.3", "100")];
+    caught_up.hash = generate_orderbook_summary_hash(&caught_up).unwrap();
+    {
+        let mut books_guard = books.write();
+        let book = books_guard.get_mut(asset_id).unwrap();
+        book.begin_resync("").unwrap();
+        assert!(matches!(
+            book.complete_resync(&initial),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        book.mark_dirty(DirtyReason::Disconnected);
+        let outcome = book.apply_price_change_checked(&PriceChangeEvent {
+            market: market.clone(),
+            price_changes: vec![PriceChange {
+                asset_id: asset_id.clone(),
+                price: price("0.4"),
+                size: size("111"),
+                side: Side::Buy,
+                hash: Some(caught_up.hash.clone()),
+                best_bid: Some(price("0.4")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: "110".to_owned(),
+        });
+        assert!(matches!(
+            outcome,
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Dirty
+                }
+            }
+        ));
+    }
+
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(old_same_timestamp.clone()),
+            RestBookPayload::from_snapshot(old_same_timestamp),
+            RestBookPayload::from_snapshot(caught_up.clone()),
+        ]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 3),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(report.verification_failures, 2);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 3, .. }]
+    ));
+    let calls = observer.call_times();
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .windows(2)
+        .all(|pair| pair[1].duration_since(pair[0]) >= Duration::from_millis(500)));
+    let books_guard = books.read();
+    let book = books_guard.get(asset_id).unwrap();
+    assert!(book.sync_state().is_synced());
+    assert_eq!(book.calculate_hash().unwrap(), caught_up.hash);
+}
+
+#[tokio::test(start_paused = true)]
 async fn persistent_stale_snapshot_requeues_then_recovers_when_rest_catches_up() {
     let (books, mappings) = shared_books(1);
     {
@@ -585,7 +723,7 @@ async fn global_rate_limiter_evenly_paces_request_starts() {
 }
 
 #[tokio::test]
-async fn ws_increment_during_inflight_resync_is_rejected_until_verified_snapshot_completes() {
+async fn ws_increment_during_inflight_resync_is_buffered_and_replayed() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
     let initial = signed_snapshot(market, asset_id, "100", "0.3");
@@ -603,6 +741,11 @@ async fn ws_increment_during_inflight_resync_is_rejected_until_verified_snapshot
     }
     let mut states = vec![SyncStateKind::Dirty];
     let recovery = signed_snapshot(market, asset_id, "200", "0.4");
+    let mut recovered_after_delta = recovery.clone();
+    recovered_after_delta.timestamp = "250".to_owned();
+    recovered_after_delta.bids = vec![level("0.45", "999"), level("0.4", "100")];
+    recovered_after_delta.hash = generate_orderbook_summary_hash(&recovered_after_delta)
+        .expect("post-delta snapshot must hash");
     let mut responses = BTreeMap::new();
     responses.insert(
         asset_id.clone(),
@@ -647,11 +790,11 @@ async fn ws_increment_during_inflight_resync_is_rejected_until_verified_snapshot
             price: price("0.45"),
             size: size("999"),
             side: Side::Buy,
-            hash: Some("would-not-be-checked".to_owned()),
+            hash: Some(recovered_after_delta.hash.clone()),
             best_bid: Some(price("0.45")),
             best_ask: Some(price("0.7")),
         }],
-        timestamp: "150".to_owned(),
+        timestamp: "250".to_owned(),
     });
     let disposition =
         protocol.handle_json_value(serde_json::to_value(increment).expect("event must serialize"));
@@ -671,9 +814,8 @@ async fn ws_increment_during_inflight_resync_is_rejected_until_verified_snapshot
             .read()
             .get(asset_id)
             .expect("book must remain mapped")
-            .sync_state()
-            .kind(),
-        SyncStateKind::Resyncing
+            .resync_buffered_delta_count(),
+        1
     );
 
     gate.add_permits(1);
@@ -693,8 +835,110 @@ async fn ws_increment_during_inflight_resync_is_rejected_until_verified_snapshot
             SyncStateKind::Synced
         ]
     );
-    assert_eq!(book.best_bid(), Some(level("0.4", "100")));
-    assert_ne!(book.best_bid(), Some(level("0.45", "999")));
+    assert_eq!(book.best_bid(), Some(level("0.45", "999")));
+    assert_eq!(book.calculate_hash().unwrap(), recovered_after_delta.hash);
+    assert_eq!(book.resync_buffered_delta_count(), 0);
+}
+
+#[tokio::test]
+async fn incomplete_replay_batch_hands_off_pending_without_false_mismatch() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let initial = signed_snapshot(market, asset_id, "100", "0.3");
+    {
+        let mut books_guard = books.write();
+        let book = books_guard
+            .get_mut(asset_id)
+            .expect("book must remain mapped");
+        book.begin_resync("").unwrap();
+        assert!(matches!(
+            book.complete_resync(&initial),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        book.mark_dirty(DirtyReason::Disconnected);
+    }
+
+    let recovery = signed_snapshot(market, asset_id, "200", "0.4");
+    let mut final_state = recovery.clone();
+    final_state.timestamp = "250".to_owned();
+    final_state.bids = vec![
+        level("0.45", "999"),
+        level("0.44", "888"),
+        level("0.4", "100"),
+    ];
+    final_state.hash = generate_orderbook_summary_hash(&final_state).unwrap();
+    let frame = |price_value: &str, size_value: &str| {
+        MarketEvent::PriceChange(PriceChangeEvent {
+            market: market.clone(),
+            price_changes: vec![PriceChange {
+                asset_id: asset_id.clone(),
+                price: price(price_value),
+                size: size(size_value),
+                side: Side::Buy,
+                hash: Some(final_state.hash.clone()),
+                best_bid: Some(price("0.45")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: "250".to_owned(),
+        })
+    };
+
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(recovery)]),
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    while observer.active.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    let _ = protocol.handle_json_value(serde_json::to_value(frame("0.45", "999")).unwrap());
+    gate.add_permits(1);
+    let report = run.await.unwrap();
+
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::PendingHandoff { attempts: 1, .. }]
+    ));
+    assert_eq!(
+        books.read().get(asset_id).unwrap().sync_state().kind(),
+        SyncStateKind::Pending
+    );
+    assert_eq!(
+        books
+            .read()
+            .get(asset_id)
+            .unwrap()
+            .counters()
+            .hash_verifications_failed,
+        0
+    );
+
+    let _ = protocol.handle_json_value(serde_json::to_value(frame("0.44", "888")).unwrap());
+    assert_eq!(protocol.finalize_quiet_batches(Duration::ZERO), 1);
+    let books_guard = books.read();
+    let book = books_guard.get(asset_id).unwrap();
+    assert!(book.sync_state().is_synced());
+    assert_eq!(book.calculate_hash().unwrap(), final_state.hash);
 }
 
 #[tokio::test]

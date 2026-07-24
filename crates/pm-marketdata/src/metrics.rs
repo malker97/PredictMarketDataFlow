@@ -471,7 +471,9 @@ impl MetricsHandle {
 
     pub(crate) fn record_resync_outcome(&self, outcome: &ResyncAssetOutcome) {
         let counter = match outcome {
-            ResyncAssetOutcome::Synced { .. } => Counter::ResyncOutcomeSynced,
+            ResyncAssetOutcome::Synced { .. } | ResyncAssetOutcome::PendingHandoff { .. } => {
+                Counter::ResyncOutcomeSynced
+            }
             ResyncAssetOutcome::AlreadySynced { .. } => Counter::ResyncOutcomeAlreadySynced,
             ResyncAssetOutcome::MissingAsset { .. } => Counter::ResyncOutcomeMissingAsset,
             ResyncAssetOutcome::StaleRequest { .. } => Counter::ResyncOutcomeStaleRequest,
@@ -599,7 +601,7 @@ pub struct ResyncMetrics {
     pub recording_failures: u64,
     /// Exhausted bounded rounds placed back into the delayed queue.
     pub resync_requeued_after_exhaustion: u64,
-    /// Successfully synchronized terminal outcomes.
+    /// Successful verified recovery handoffs, including fail-closed Pending batch tails.
     pub outcome_synced: u64,
     /// Obsolete requests for already-synced assets.
     pub outcome_already_synced: u64,

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -18,6 +18,12 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 
 pub mod replay;
+
+/// Maximum recovery events retained per asset during one REST resync attempt.
+///
+/// The queue allocates on demand. Overflow fails closed and advances the next snapshot floor
+/// rather than dropping one delta and pretending continuity.
+pub const RESYNC_DELTA_BUFFER_CAPACITY: usize = 1_024;
 
 /// Common read-only view over a complete WebSocket or REST book snapshot.
 ///
@@ -295,6 +301,20 @@ pub enum DirtyReason {
         /// Different non-empty hash observed later in the event.
         second: String,
     },
+    /// The bounded resync delta queue filled before the REST snapshot arrived.
+    ResyncBufferOverflow {
+        /// Fixed per-asset event capacity.
+        capacity: usize,
+        /// Highest observed exchange timestamp that the next snapshot must cover.
+        observed_timestamp: String,
+    },
+    /// Snapshot and buffered deltas shared a timestamp but no hash proved their relative order.
+    AmbiguousResyncCutoff {
+        /// Depth timestamp shared by the snapshot and one or more buffered deltas.
+        snapshot_timestamp: String,
+        /// Verified full-summary hash carried by the snapshot.
+        snapshot_hash: String,
+    },
 }
 
 /// Synchronization state attached to every order-book read.
@@ -411,6 +431,11 @@ pub enum ApplyRejection {
     SnapshotRollback,
     /// One event contained incompatible hashes for the same asset.
     ConflictingHashes,
+    /// A resync delta could not be retained without exceeding the fixed safety bound.
+    ResyncBufferOverflow {
+        /// Fixed per-asset event capacity.
+        capacity: usize,
+    },
 }
 
 /// Result of applying or rejecting one snapshot or incremental event.
@@ -544,6 +569,12 @@ impl VerifiedBookView<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BufferedResyncEvent {
+    PriceChange(PriceChangeEvent),
+    LastTradePrice(LastTradePriceEvent),
+}
+
 /// Aggregated bid and ask state for one outcome asset.
 ///
 /// Ordinary read methods remain available while Pending, Dirty, or Resyncing for observability.
@@ -561,6 +592,10 @@ pub struct OrderBook {
     announced_last_trade_candidates: Vec<LastTradePrice>,
     pending_last_trade_candidates: Vec<LastTradePrice>,
     last_trade_event_timestamp: Option<String>,
+    resync_events: VecDeque<BufferedResyncEvent>,
+    resync_observed_watermark: Option<String>,
+    resync_observed_hash: Option<String>,
+    resync_floor_requires_proof: bool,
     last_event_hash: Option<String>,
     bids: BTreeMap<Price, Size>,
     asks: BTreeMap<Price, Size>,
@@ -583,6 +618,10 @@ impl Default for OrderBook {
             announced_last_trade_candidates: Vec::new(),
             pending_last_trade_candidates: Vec::new(),
             last_trade_event_timestamp: None,
+            resync_events: VecDeque::new(),
+            resync_observed_watermark: None,
+            resync_observed_hash: None,
+            resync_floor_requires_proof: false,
             last_event_hash: None,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -674,7 +713,8 @@ impl OrderBook {
     ///
     /// A one-event batch that already matches its final hash verifies immediately for T1.3
     /// compatibility. Otherwise the batch remains Pending until a timestamp boundary or explicit
-    /// flush settles its final hash.
+    /// flush settles its final hash. During Resyncing, the complete frame is retained for atomic
+    /// replay after the REST snapshot while the public outcome remains fail-closed NotSynced.
     #[must_use]
     pub fn apply_price_change_checked(&mut self, event: &PriceChangeEvent) -> ApplyOutcome {
         if event.market != self.market {
@@ -689,11 +729,12 @@ impl OrderBook {
         if matching_count == 0 {
             return ApplyOutcome::Ignored;
         }
-        if matches!(
-            self.sync_state,
-            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
-        ) {
-            return self.reject_not_synced();
+        match self.sync_state.kind() {
+            SyncStateKind::Dirty => {
+                return self.buffer_resync_delta(event);
+            }
+            SyncStateKind::Resyncing => return self.buffer_resync_delta(event),
+            SyncStateKind::Synced | SyncStateKind::Pending => {}
         }
 
         if self.snapshot_is_older(&event.timestamp, self.timestamp.as_deref()) {
@@ -726,6 +767,7 @@ impl OrderBook {
                             self.counters.rejected_events += 1;
                             self.counters.unverified_events += 1;
                             self.mark_dirty(reason);
+                            self.observe_resync_depth_event(event);
                             return ApplyOutcome::Rejected {
                                 reason: ApplyRejection::ConflictingHashes,
                             };
@@ -756,7 +798,7 @@ impl OrderBook {
         if crosses_pending_boundary {
             let _ = self.settle_pending_batch();
             if !self.sync_state.is_synced() {
-                return self.reject_not_synced();
+                return self.buffer_resync_delta(event);
             }
         }
 
@@ -786,6 +828,7 @@ impl OrderBook {
             }
             self.counters.unverified_events += 1;
             self.mark_dirty(DirtyReason::MissingHash);
+            self.observe_resync_depth_event(event);
             return ApplyOutcome::Applied {
                 levels: matching_count,
                 verified: false,
@@ -841,6 +884,7 @@ impl OrderBook {
                 self.mark_dirty(DirtyReason::HashUnavailable {
                     detail: error.to_string(),
                 });
+                self.observe_resync_depth_event(event);
                 ApplyOutcome::Applied {
                     levels: matching_count,
                     verified: false,
@@ -896,7 +940,9 @@ impl OrderBook {
     /// its binary complement, and the notification carries no summary hash. The book therefore
     /// stages both losslessly normalized candidates. A later price-change or snapshot hash may
     /// select and commit exactly one of them; an already matching value is treated as a late
-    /// confirmation and leaves the verified state unchanged.
+    /// confirmation and leaves the verified state unchanged. Recovery retains notifications in
+    /// the same arrival-ordered queue as depth changes because trade timestamps are not depth
+    /// snapshot watermarks.
     pub fn observe_last_trade_price(&mut self, event: &LastTradePriceEvent) -> bool {
         if event.market != self.market {
             return false;
@@ -910,6 +956,13 @@ impl OrderBook {
             })
         {
             return false;
+        }
+
+        match &self.sync_state {
+            SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+                return self.buffer_resync_last_trade(event)
+            }
+            SyncState::Synced { .. } | SyncState::Pending { .. } => {}
         }
 
         self.last_trade_event_timestamp = Some(event.timestamp.clone());
@@ -954,6 +1007,24 @@ impl OrderBook {
         }
     }
 
+    /// Number of complete price-change events retained for the active REST resync attempt.
+    #[must_use]
+    pub fn resync_buffered_delta_count(&self) -> usize {
+        self.resync_events
+            .iter()
+            .filter(|event| matches!(event, BufferedResyncEvent::PriceChange(_)))
+            .count()
+    }
+
+    /// Highest comparable depth timestamp observed since the book entered its current dirty cycle.
+    ///
+    /// Resync orchestration uses this as the next REST snapshot floor after queued or buffered
+    /// deltas could not be replayed safely.
+    #[must_use]
+    pub fn resync_observed_watermark(&self) -> Option<&str> {
+        self.resync_observed_watermark.as_deref()
+    }
+
     /// Marks a Synced, Pending, or Resyncing book Dirty.
     ///
     /// Re-marking an already Dirty book preserves the original reason and start time, so metrics
@@ -961,6 +1032,22 @@ impl OrderBook {
     pub fn mark_dirty(&mut self, reason: DirtyReason) {
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
             return;
+        }
+        let pending_fence = match &self.sync_state {
+            SyncState::Pending {
+                timestamp,
+                expected_hash,
+                ..
+            } => Some((timestamp.clone(), expected_hash.clone())),
+            SyncState::Synced { .. } | SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+                None
+            }
+        };
+        if let Some(timestamp) = self.timestamp.clone() {
+            self.advance_resync_watermark(&timestamp);
+        }
+        if let Some((timestamp, expected_hash)) = pending_fence {
+            self.observe_resync_depth_fence(&timestamp, Some(&expected_hash));
         }
         self.pending_last_trade_candidates.clear();
         self.announced_last_trade_candidates.clear();
@@ -980,16 +1067,28 @@ impl OrderBook {
                 current: self.sync_state.kind(),
             });
         }
-        self.sync_state = SyncState::Resyncing {
-            epoch: epoch.into(),
-        };
+        let requested_epoch = epoch.into();
+        if let Some(timestamp) = self.timestamp.clone() {
+            self.advance_resync_watermark(&timestamp);
+        }
+        if !requested_epoch.is_empty() {
+            self.advance_resync_watermark(&requested_epoch);
+        }
+        let epoch = self
+            .resync_observed_watermark
+            .clone()
+            .unwrap_or(requested_epoch);
+        self.sync_state = SyncState::Resyncing { epoch };
         Ok(())
     }
 
     /// Completes a controlled rebase by installing and verifying one full snapshot.
     ///
-    /// A numeric or canonical ISO-8601 epoch acts as a lower timestamp bound. Hash mismatch,
-    /// missing hash, or incomplete hash metadata transitions to Dirty instead of returning Synced.
+    /// A numeric or canonical ISO-8601 epoch acts as a lower timestamp bound. After snapshot hash
+    /// verification, buffered deltas at the same or a later timestamp replay in arrival order;
+    /// equal timestamps cannot be treated as already covered because they may contain distinct
+    /// hashes. An incomplete replay tail remains fail-closed Pending for the normal batch finalizer.
+    /// Hash mismatch, missing hash, or incomplete metadata transitions to Dirty.
     pub fn complete_resync(
         &mut self,
         snapshot: &(impl BookSnapshot + ?Sized),
@@ -999,7 +1098,17 @@ impl OrderBook {
                 current: self.sync_state.kind(),
             });
         }
-        Ok(self.install_resync_snapshot(snapshot))
+        let mut candidate = self.clone();
+        let outcome = candidate.install_resync_snapshot(snapshot);
+        if matches!(
+            candidate.sync_state,
+            SyncState::Synced { .. } | SyncState::Pending { .. }
+        ) {
+            *self = candidate;
+        } else {
+            self.absorb_failed_resync_attempt(&candidate);
+        }
+        Ok(outcome)
     }
 
     /// Computes the official summary hash from the current local book.
@@ -1214,7 +1323,9 @@ impl OrderBook {
                 unreachable!("install_resync_snapshot requires Resyncing")
             }
         };
-        if !epoch.is_empty() && self.snapshot_is_older(snapshot.timestamp(), Some(&epoch)) {
+        let epoch_relation =
+            (!epoch.is_empty()).then(|| compare_timestamps(snapshot.timestamp(), &epoch));
+        if epoch_relation == Some(Some(Ordering::Less)) {
             let reason = DirtyReason::SnapshotRollback {
                 current_timestamp: epoch,
                 snapshot_timestamp: snapshot.timestamp().to_owned(),
@@ -1225,8 +1336,195 @@ impl OrderBook {
                 reason: ApplyRejection::SnapshotRollback,
             };
         }
+        let snapshot_timestamp = snapshot.timestamp().to_owned();
+        self.advance_resync_watermark(&snapshot_timestamp);
         self.install_snapshot(snapshot);
-        self.verify_after_mutation(snapshot.hash(), self.level_count())
+        let snapshot_levels = self.level_count();
+        let snapshot_outcome = self.verify_after_mutation(snapshot.hash(), snapshot_levels);
+        if !matches!(
+            snapshot_outcome,
+            ApplyOutcome::Applied { verified: true, .. }
+        ) || !self.sync_state.is_synced()
+        {
+            return snapshot_outcome;
+        }
+
+        let snapshot_hash = non_empty_hash(snapshot.hash())
+            .expect("a verified resync snapshot always has a non-empty hash");
+        let observed_relation = self
+            .resync_observed_watermark
+            .as_deref()
+            .map(|watermark| compare_timestamps(&snapshot_timestamp, watermark));
+        let has_unknown_order = self.resync_events.iter().any(|event| {
+            let BufferedResyncEvent::PriceChange(event) = event else {
+                return false;
+            };
+            compare_timestamps(&event.timestamp, &snapshot_timestamp).is_none()
+        });
+        let mut previous_depth_timestamp: Option<&str> = None;
+        let has_non_monotonic_depth_order = self.resync_events.iter().any(|event| {
+            let BufferedResyncEvent::PriceChange(event) = event else {
+                return false;
+            };
+            let non_monotonic = previous_depth_timestamp.is_some_and(|previous| {
+                !matches!(
+                    compare_timestamps(&event.timestamp, previous),
+                    Some(Ordering::Equal | Ordering::Greater)
+                )
+            });
+            previous_depth_timestamp = Some(&event.timestamp);
+            non_monotonic
+        });
+        let snapshot_strictly_covers_all_depth_events = self.resync_events.iter().all(|event| {
+            let BufferedResyncEvent::PriceChange(event) = event else {
+                return true;
+            };
+            compare_timestamps(&event.timestamp, &snapshot_timestamp) == Some(Ordering::Less)
+        });
+        let has_equal_delta = self.resync_events.iter().any(|event| {
+            matches!(
+                event,
+                BufferedResyncEvent::PriceChange(event)
+                    if compare_timestamps(&event.timestamp, &snapshot_timestamp)
+                        == Some(Ordering::Equal)
+            )
+        });
+        let equal_cutoff = self
+            .resync_events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                let BufferedResyncEvent::PriceChange(event) = event else {
+                    return None;
+                };
+                (compare_timestamps(&event.timestamp, &snapshot_timestamp) == Some(Ordering::Equal)
+                    && price_change_hash_for_asset(event, &self.asset_id) == Some(snapshot_hash))
+                .then_some(index)
+            })
+            .next_back();
+        let snapshot_at_observed_floor = observed_relation == Some(Some(Ordering::Equal));
+        let snapshot_matches_observed_hash = snapshot_at_observed_floor
+            && self.resync_observed_hash.as_deref() == Some(snapshot_hash);
+        let observed_floor_is_proved = snapshot_matches_observed_hash || equal_cutoff.is_some();
+        let epoch_is_incomparable = epoch_relation == Some(None);
+        if epoch_is_incomparable
+            || has_unknown_order
+            || (has_non_monotonic_depth_order && !snapshot_strictly_covers_all_depth_events)
+            || (self.resync_floor_requires_proof
+                && snapshot_at_observed_floor
+                && !observed_floor_is_proved)
+            || (has_equal_delta && equal_cutoff.is_none() && !snapshot_matches_observed_hash)
+        {
+            self.counters.unverified_events += 1;
+            self.mark_dirty(DirtyReason::AmbiguousResyncCutoff {
+                snapshot_timestamp,
+                snapshot_hash: snapshot_hash.to_owned(),
+            });
+            return ApplyOutcome::Applied {
+                levels: snapshot_levels,
+                verified: false,
+            };
+        }
+
+        let buffered = std::mem::take(&mut self.resync_events);
+        for (index, event) in buffered.iter().enumerate() {
+            let replay_outcome = match event {
+                BufferedResyncEvent::LastTradePrice(event) => {
+                    let _ = self.observe_last_trade_price(event);
+                    continue;
+                }
+                BufferedResyncEvent::PriceChange(event) => {
+                    if let Some(cutoff) = equal_cutoff {
+                        if index <= cutoff {
+                            continue;
+                        }
+                        self.apply_price_change_checked(event)
+                    } else {
+                        match compare_timestamps(&event.timestamp, &snapshot_timestamp) {
+                            Some(Ordering::Less) => continue,
+                            Some(Ordering::Equal) if snapshot_matches_observed_hash => continue,
+                            Some(Ordering::Equal | Ordering::Greater) => {
+                                self.apply_price_change_checked(event)
+                            }
+                            None => unreachable!("unknown timestamp order was rejected above"),
+                        }
+                    }
+                }
+            };
+            if matches!(
+                replay_outcome,
+                ApplyOutcome::Ignored | ApplyOutcome::Rejected { .. }
+            ) {
+                if !matches!(self.sync_state, SyncState::Dirty { .. }) {
+                    self.mark_dirty(DirtyReason::ExternalMark);
+                }
+                break;
+            }
+            if matches!(self.sync_state, SyncState::Dirty { .. }) {
+                break;
+            }
+        }
+
+        if matches!(self.sync_state, SyncState::Dirty { .. }) {
+            self.resync_events = buffered;
+            return ApplyOutcome::Applied {
+                levels: snapshot_levels,
+                verified: false,
+            };
+        }
+
+        self.resync_observed_watermark = None;
+        self.resync_observed_hash = None;
+        self.resync_floor_requires_proof = false;
+        ApplyOutcome::Applied {
+            levels: snapshot_levels,
+            verified: self.sync_state.is_synced(),
+        }
+    }
+
+    fn absorb_failed_resync_attempt(&mut self, candidate: &Self) {
+        self.counters = candidate.counters.clone();
+        let reason = match &candidate.sync_state {
+            SyncState::Dirty { reason, .. } => reason.clone(),
+            SyncState::Synced { .. } | SyncState::Pending { .. } | SyncState::Resyncing { .. } => {
+                DirtyReason::ExternalMark
+            }
+        };
+        self.mark_dirty(reason);
+        self.merge_resync_fence(candidate);
+    }
+
+    fn merge_resync_fence(&mut self, candidate: &Self) {
+        let Some(candidate_watermark) = candidate.resync_observed_watermark.as_deref() else {
+            return;
+        };
+        let replace = match self.resync_observed_watermark.as_deref() {
+            None => true,
+            Some(current) => {
+                compare_timestamps(candidate_watermark, current) == Some(Ordering::Greater)
+            }
+        };
+        if replace {
+            self.resync_observed_watermark = Some(candidate_watermark.to_owned());
+            self.resync_observed_hash = candidate.resync_observed_hash.clone();
+            self.resync_floor_requires_proof = candidate.resync_floor_requires_proof;
+            return;
+        }
+
+        let Some(current) = self.resync_observed_watermark.as_deref() else {
+            return;
+        };
+        match compare_timestamps(candidate_watermark, current) {
+            Some(Ordering::Equal) if !self.resync_floor_requires_proof => {
+                self.resync_observed_hash = candidate.resync_observed_hash.clone();
+                self.resync_floor_requires_proof = candidate.resync_floor_requires_proof;
+            }
+            None => {
+                self.resync_observed_hash = None;
+                self.resync_floor_requires_proof = true;
+            }
+            Some(Ordering::Equal | Ordering::Less | Ordering::Greater) => {}
+        }
     }
 
     fn install_snapshot(&mut self, snapshot: &(impl BookSnapshot + ?Sized)) {
@@ -1328,8 +1626,12 @@ impl OrderBook {
     }
 
     fn settle_pending_batch(&mut self) -> BatchFinalizeOutcome {
-        let expected_hash = match &self.sync_state {
-            SyncState::Pending { expected_hash, .. } => expected_hash.clone(),
+        let (timestamp, expected_hash) = match &self.sync_state {
+            SyncState::Pending {
+                timestamp,
+                expected_hash,
+                ..
+            } => (timestamp.clone(), expected_hash.clone()),
             SyncState::Synced { .. } | SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
                 return BatchFinalizeOutcome::NoPending
             }
@@ -1351,10 +1653,11 @@ impl OrderBook {
             HashResolution::Mismatched { actual } => {
                 self.counters.hash_verifications_failed += 1;
                 let reason = DirtyReason::HashMismatch {
-                    expected: expected_hash,
+                    expected: expected_hash.clone(),
                     actual,
                 };
                 self.mark_dirty(reason.clone());
+                self.observe_resync_depth_fence(&timestamp, Some(&expected_hash));
                 BatchFinalizeOutcome::Failed { reason }
             }
             HashResolution::Unavailable(error) => {
@@ -1363,6 +1666,7 @@ impl OrderBook {
                     detail: error.to_string(),
                 };
                 self.mark_dirty(reason.clone());
+                self.observe_resync_depth_fence(&timestamp, Some(&expected_hash));
                 BatchFinalizeOutcome::Failed { reason }
             }
         }
@@ -1380,6 +1684,119 @@ impl OrderBook {
         current
             .and_then(|current| compare_timestamps(incoming, current))
             .is_some_and(|ordering| ordering == Ordering::Less)
+    }
+
+    fn buffer_resync_delta(&mut self, event: &PriceChangeEvent) -> ApplyOutcome {
+        let epoch = match &self.sync_state {
+            SyncState::Resyncing { epoch } => Some(epoch.clone()),
+            SyncState::Dirty { .. } => None,
+            SyncState::Synced { .. } | SyncState::Pending { .. } => {
+                unreachable!("buffer_resync_delta requires Dirty or Resyncing")
+            }
+        };
+        self.observe_resync_depth_event(event);
+        if epoch.as_deref().is_some_and(|epoch| {
+            !epoch.is_empty()
+                && compare_timestamps(&event.timestamp, epoch)
+                    .is_some_and(|ordering| ordering == Ordering::Less)
+        }) {
+            return self.reject_not_synced();
+        }
+
+        if self.resync_events.len() >= RESYNC_DELTA_BUFFER_CAPACITY {
+            let observed_timestamp = self
+                .resync_observed_watermark
+                .clone()
+                .unwrap_or_else(|| event.timestamp.clone());
+            self.counters.rejected_events += 1;
+            let retained_last_trade = latest_buffered_last_trade(&self.resync_events);
+            self.resync_events.clear();
+            if let Some(event) = retained_last_trade {
+                self.resync_events
+                    .push_back(BufferedResyncEvent::LastTradePrice(event));
+            }
+            self.mark_dirty(DirtyReason::ResyncBufferOverflow {
+                capacity: RESYNC_DELTA_BUFFER_CAPACITY,
+                observed_timestamp,
+            });
+            return ApplyOutcome::Rejected {
+                reason: ApplyRejection::ResyncBufferOverflow {
+                    capacity: RESYNC_DELTA_BUFFER_CAPACITY,
+                },
+            };
+        }
+
+        self.resync_events
+            .push_back(BufferedResyncEvent::PriceChange(event.clone()));
+        self.reject_not_synced()
+    }
+
+    fn buffer_resync_last_trade(&mut self, event: &LastTradePriceEvent) -> bool {
+        if self.resync_events.len() >= RESYNC_DELTA_BUFFER_CAPACITY {
+            let observed_timestamp = self
+                .resync_observed_watermark
+                .clone()
+                .unwrap_or_else(|| self.timestamp.clone().unwrap_or_default());
+            self.resync_events.clear();
+            self.resync_events
+                .push_back(BufferedResyncEvent::LastTradePrice(event.clone()));
+            self.mark_dirty(DirtyReason::ResyncBufferOverflow {
+                capacity: RESYNC_DELTA_BUFFER_CAPACITY,
+                observed_timestamp,
+            });
+            return false;
+        }
+        self.resync_events
+            .push_back(BufferedResyncEvent::LastTradePrice(event.clone()));
+        true
+    }
+
+    fn observe_resync_depth_event(&mut self, event: &PriceChangeEvent) {
+        let expected_hash = price_change_hash_for_asset(event, &self.asset_id);
+        self.observe_resync_depth_fence(&event.timestamp, expected_hash);
+    }
+
+    fn observe_resync_depth_fence(&mut self, timestamp: &str, expected_hash: Option<&str>) {
+        let incomparable = self
+            .resync_observed_watermark
+            .as_deref()
+            .is_some_and(|current| {
+                current != timestamp && compare_timestamps(timestamp, current).is_none()
+            });
+        self.advance_resync_watermark(timestamp);
+        if self.resync_observed_watermark.as_deref() != Some(timestamp) {
+            let matches_current =
+                self.resync_observed_watermark
+                    .as_deref()
+                    .is_some_and(|current| {
+                        compare_timestamps(timestamp, current) == Some(Ordering::Equal)
+                    });
+            if incomparable {
+                self.resync_observed_hash = None;
+                self.resync_floor_requires_proof = true;
+            }
+            if !matches_current {
+                return;
+            }
+        }
+        self.resync_observed_hash = expected_hash.map(str::to_owned);
+        self.resync_floor_requires_proof = true;
+    }
+
+    fn advance_resync_watermark(&mut self, timestamp: &str) {
+        let replace = match self.resync_observed_watermark.as_deref() {
+            None => true,
+            Some(current) => match compare_timestamps(timestamp, current) {
+                Some(Ordering::Greater) => true,
+                Some(Ordering::Equal | Ordering::Less) => false,
+                None => false,
+            },
+        };
+        if replace {
+            self.resync_observed_watermark = Some(timestamp.to_owned());
+            self.resync_observed_hash = None;
+            self.resync_floor_requires_proof = false;
+        }
     }
 
     fn resolve_expected_hash(&self, expected_hash: &str) -> HashResolution {
@@ -1468,6 +1885,31 @@ fn compare_timestamps(left: &str, right: &str) -> Option<Ordering> {
         }
         _ => None,
     }
+}
+
+fn price_change_hash_for_asset<'a>(event: &'a PriceChangeEvent, asset_id: &str) -> Option<&'a str> {
+    let mut expected = None;
+    for change in event
+        .price_changes
+        .iter()
+        .filter(|change| change.asset_id == asset_id)
+    {
+        let candidate = non_empty_hash(change.hash.as_deref())?;
+        if expected.is_some_and(|current| current != candidate) {
+            return None;
+        }
+        expected = Some(candidate);
+    }
+    expected
+}
+
+fn latest_buffered_last_trade(
+    events: &VecDeque<BufferedResyncEvent>,
+) -> Option<LastTradePriceEvent> {
+    events.iter().rev().find_map(|event| match event {
+        BufferedResyncEvent::LastTradePrice(event) => Some(event.clone()),
+        BufferedResyncEvent::PriceChange(_) => None,
+    })
 }
 
 fn looks_like_canonical_iso8601(value: &str) -> bool {
@@ -1878,6 +2320,7 @@ mod tests {
         ));
         assert_eq!(mirror.counters().hash_verifications_failed, 1);
         assert_ne!(mirror.best_bid(), Some(level("0.5", "12")));
+        assert_eq!(mirror.resync_observed_watermark(), Some("120"));
     }
 
     #[test]
@@ -2099,6 +2542,745 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn incomparable_resync_epoch_never_accepts_a_verified_snapshot() {
+        let initial = signed_snapshot(
+            "opaque-a",
+            vec![level("0.3", "10")],
+            vec![level("0.7", "30")],
+        );
+        let recovered = signed_snapshot(
+            "opaque-b",
+            vec![level("0.4", "40")],
+            vec![level("0.6", "60")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("opaque-a").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&recovered),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.timestamp(), Some("opaque-a"));
+        assert_eq!(book.best_bid(), Some(level("0.3", "10")));
+    }
+
+    #[test]
+    fn resync_replays_full_frames_and_sibling_last_trade_candidates() {
+        let mut snapshot =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        snapshot.last_trade_price = Some(price("0.160").into());
+        snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+
+        let mut first = PriceChangeEvent {
+            market: "market-a".to_owned(),
+            price_changes: vec![
+                PriceChange {
+                    asset_id: "asset-a".to_owned(),
+                    price: price("0.4"),
+                    size: size("11"),
+                    side: Side::Buy,
+                    hash: None,
+                    best_bid: None,
+                    best_ask: None,
+                },
+                PriceChange {
+                    asset_id: "asset-b".to_owned(),
+                    price: price("0.83"),
+                    size: size("11"),
+                    side: Side::Sell,
+                    hash: Some("sibling-hash".to_owned()),
+                    best_bid: None,
+                    best_ask: None,
+                },
+            ],
+            timestamp: "110".to_owned(),
+        };
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        authority.last_trade_price = Some(price("0.830").into());
+        let expected_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(expected_hash.clone());
+        second.price_changes[0].hash = Some(expected_hash.clone());
+
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        for event in [&first, &second] {
+            assert_eq!(
+                book.apply_price_change_checked(event),
+                ApplyOutcome::Rejected {
+                    reason: ApplyRejection::NotSynced {
+                        current: SyncStateKind::Resyncing
+                    }
+                }
+            );
+        }
+        assert_eq!(book.resync_buffered_delta_count(), 2);
+
+        assert_eq!(
+            book.complete_resync(&snapshot).unwrap(),
+            ApplyOutcome::Applied {
+                levels: 2,
+                verified: false
+            }
+        );
+        assert!(matches!(book.sync_state(), SyncState::Pending { .. }));
+        assert!(matches!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified { .. }
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.calculate_hash().unwrap(), expected_hash);
+        assert!(book
+            .last_trade_price_wire()
+            .unwrap()
+            .wire_eq(price("0.830").into()));
+        assert_eq!(book.resync_buffered_delta_count(), 0);
+        assert_eq!(book.resync_observed_watermark(), None);
+    }
+
+    #[test]
+    fn dirty_watermark_advances_snapshot_floor_before_resync_starts() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let old = signed_snapshot("149", vec![level("0.4", "40")], vec![level("0.6", "60")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+
+        assert!(matches!(
+            book.apply_price_change_checked(&change(
+                "150",
+                "0.4",
+                "11",
+                Side::Buy,
+                Some("not-applied")
+            )),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Dirty
+                }
+            }
+        ));
+        assert_eq!(book.resync_observed_watermark(), Some("150"));
+
+        let floor = book.resync_observed_watermark().unwrap().to_owned();
+        book.begin_resync(floor).unwrap();
+        assert_eq!(
+            book.complete_resync(&old).unwrap(),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            }
+        );
+    }
+
+    #[test]
+    fn dirty_equal_timestamp_snapshot_requires_matching_hash() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut event = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &event);
+        let observed_hash = authority.calculate_hash().unwrap();
+        event.price_changes[0].hash = Some(observed_hash.clone());
+        let mut old_same_timestamp = initial.clone();
+        old_same_timestamp.timestamp = "110".to_owned();
+        old_same_timestamp.hash = generate_orderbook_summary_hash(&old_same_timestamp).unwrap();
+        let mut caught_up = old_same_timestamp.clone();
+        caught_up.bids = vec![level("0.4", "11"), level("0.3", "10")];
+        caught_up.hash = observed_hash;
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        let _ = book.apply_price_change_checked(&event);
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&old_same_timestamp),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&old_same_timestamp),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&caught_up),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.best_bid(), Some(level("0.4", "11")));
+    }
+
+    #[test]
+    fn resync_equal_timestamp_without_hash_cutoff_requires_matching_snapshot_hash() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let recovery = signed_snapshot("110", vec![level("0.4", "40")], vec![level("0.6", "60")]);
+        let mut authority = OrderBook::from_book_snapshot(&recovery);
+        let mut equal_timestamp = change("110", "0.9", "999", Side::Buy, None);
+        apply_unchecked(&mut authority, &equal_timestamp);
+        equal_timestamp.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        let mut caught_up = recovery.clone();
+        caught_up.bids = vec![level("0.9", "999"), level("0.4", "40")];
+        caught_up.hash = generate_orderbook_summary_hash(&caught_up).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+
+        let _ = book.apply_price_change_checked(&change(
+            "99",
+            "0.9",
+            "999",
+            Side::Buy,
+            Some("pre-epoch"),
+        ));
+        assert_eq!(book.resync_buffered_delta_count(), 0);
+
+        let _ = book.apply_price_change_checked(&equal_timestamp);
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        assert_eq!(
+            book.complete_resync(&recovery).unwrap(),
+            ApplyOutcome::Applied {
+                levels: 2,
+                verified: false
+            }
+        );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&caught_up),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.best_bid(), Some(level("0.9", "999")));
+        assert_eq!(book.resync_buffered_delta_count(), 0);
+    }
+
+    #[test]
+    fn resync_equal_timestamp_hash_cutoff_replays_only_later_batches() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        let first_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(first_hash.clone());
+        let mut second = change("110", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &second);
+        let second_hash = authority.calculate_hash().unwrap();
+        second.price_changes[0].hash = Some(second_hash.clone());
+
+        let mut after_first = initial.clone();
+        after_first.timestamp = "110".to_owned();
+        after_first.bids = vec![level("0.4", "11"), level("0.3", "10")];
+        after_first.hash = first_hash;
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+
+        assert_eq!(
+            book.complete_resync(&after_first).unwrap(),
+            ApplyOutcome::Applied {
+                levels: 3,
+                verified: true
+            }
+        );
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.calculate_hash().unwrap(), second_hash);
+        assert_eq!(book.best_bid(), Some(level("0.5", "12")));
+    }
+
+    #[test]
+    fn resync_cutoff_never_hides_out_of_order_depth_arrivals() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut cutoff_event = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &cutoff_event);
+        let cutoff_hash = authority.calculate_hash().unwrap();
+        cutoff_event.price_changes[0].hash = Some(cutoff_hash.clone());
+        let mut cutoff_snapshot = initial.clone();
+        cutoff_snapshot.timestamp = "110".to_owned();
+        cutoff_snapshot.bids = vec![level("0.4", "11"), level("0.3", "10")];
+        cutoff_snapshot.hash = cutoff_hash;
+        let stale_after_cutoff = change("100", "0.5", "12", Side::Buy, Some("stale"));
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&cutoff_event);
+        let _ = book.apply_price_change_checked(&stale_after_cutoff);
+        assert!(matches!(
+            book.complete_resync(&cutoff_snapshot),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.resync_buffered_delta_count(), 2);
+
+        let recovered = signed_snapshot("130", vec![level("0.6", "60")], vec![level("0.8", "80")]);
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&recovered),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), recovered.hash);
+    }
+
+    #[test]
+    fn resync_rejects_a_cutoff_that_arrived_after_a_newer_delta() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let newer = change("120", "0.5", "12", Side::Buy, Some("newer"));
+        let mut cutoff_snapshot = initial.clone();
+        cutoff_snapshot.timestamp = "110".to_owned();
+        cutoff_snapshot.bids = vec![level("0.4", "11"), level("0.3", "10")];
+        cutoff_snapshot.hash = generate_orderbook_summary_hash(&cutoff_snapshot).unwrap();
+        let cutoff_event = change("110", "0.4", "11", Side::Buy, Some(&cutoff_snapshot.hash));
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&newer);
+        let _ = book.apply_price_change_checked(&cutoff_event);
+
+        assert!(matches!(
+            book.complete_resync(&cutoff_snapshot),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.timestamp(), Some("100"));
+        assert_eq!(book.resync_buffered_delta_count(), 2);
+    }
+
+    #[test]
+    fn resync_tail_batch_stays_pending_until_normal_finalization() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&snapshot);
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&first);
+
+        assert_eq!(
+            book.complete_resync(&snapshot).unwrap(),
+            ApplyOutcome::Applied {
+                levels: 2,
+                verified: false
+            }
+        );
+        assert!(matches!(book.sync_state(), SyncState::Pending { .. }));
+        assert_eq!(book.counters().hash_verifications_failed, 0);
+        assert_eq!(book.resync_observed_watermark(), None);
+
+        let _ = book.apply_price_change_checked(&second);
+        assert_eq!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified { hash: final_hash }
+        );
+        assert!(book.sync_state().is_synced());
+    }
+
+    #[test]
+    fn pending_handoff_preserves_hash_proof_when_marked_dirty() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&snapshot);
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut stale_same_timestamp = snapshot.clone();
+        stale_same_timestamp.timestamp = "110".to_owned();
+        stale_same_timestamp.hash = generate_orderbook_summary_hash(&stale_same_timestamp).unwrap();
+        let mut caught_up = stale_same_timestamp.clone();
+        caught_up.bids = vec![level("0.5", "12"), level("0.4", "11"), level("0.3", "10")];
+        caught_up.hash = final_hash.clone();
+
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&first);
+        assert!(matches!(
+            book.complete_resync(&snapshot),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+
+        book.mark_dirty(DirtyReason::Disconnected);
+        assert_eq!(book.resync_observed_watermark(), Some("110"));
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&stale_same_timestamp),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&caught_up),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), caught_up.hash);
+    }
+
+    #[test]
+    fn resync_buffer_overflow_fails_closed_and_keeps_latest_watermark() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+
+        for offset in 0..RESYNC_DELTA_BUFFER_CAPACITY {
+            let timestamp = (101 + offset).to_string();
+            assert!(matches!(
+                book.apply_price_change_checked(&change(
+                    &timestamp,
+                    "0.4",
+                    "11",
+                    Side::Buy,
+                    Some("buffered")
+                )),
+                ApplyOutcome::Rejected {
+                    reason: ApplyRejection::NotSynced {
+                        current: SyncStateKind::Resyncing
+                    }
+                }
+            ));
+        }
+
+        let overflow_timestamp = (101 + RESYNC_DELTA_BUFFER_CAPACITY).to_string();
+        assert_eq!(
+            book.apply_price_change_checked(&change(
+                &overflow_timestamp,
+                "0.4",
+                "11",
+                Side::Buy,
+                Some("overflow")
+            )),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::ResyncBufferOverflow {
+                    capacity: RESYNC_DELTA_BUFFER_CAPACITY
+                }
+            }
+        );
+        assert_eq!(book.resync_buffered_delta_count(), 0);
+        assert_eq!(
+            book.resync_observed_watermark(),
+            Some(overflow_timestamp.as_str())
+        );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::ResyncBufferOverflow {
+                    capacity: RESYNC_DELTA_BUFFER_CAPACITY,
+                    observed_timestamp,
+                },
+                ..
+            } if observed_timestamp == &overflow_timestamp
+        ));
+    }
+
+    #[test]
+    fn buffered_replay_hash_failure_never_exposes_synced() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        let bad = change("110", "0.4", "11", Side::Buy, Some("wrong-final-hash"));
+        let _ = book.apply_price_change_checked(&bad);
+
+        assert_eq!(
+            book.complete_resync(&snapshot).unwrap(),
+            ApplyOutcome::Applied {
+                levels: 2,
+                verified: false
+            }
+        );
+        assert!(matches!(book.sync_state(), SyncState::Pending { .. }));
+        assert!(matches!(
+            book.finalize_pending_batch(),
+            BatchFinalizeOutcome::Failed {
+                reason: DirtyReason::HashMismatch { .. }
+            }
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::HashMismatch { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.resync_observed_watermark(), Some("110"));
+    }
+
+    #[test]
+    fn failed_replay_is_transactional_and_preserves_the_full_recovery_queue() {
+        let mut initial =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        initial.last_trade_price = Some(price("0.160").into());
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut incomplete = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &incomplete);
+        authority.last_trade_price = Some(price("0.820").into());
+        let mut missing = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &missing);
+        let intermediate_hash = authority.calculate_hash().unwrap();
+        incomplete.price_changes[0].hash = Some(intermediate_hash);
+        missing.price_changes[0].hash = incomplete.price_changes[0].hash.clone();
+        let mut final_event = change("120", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &final_event);
+        authority.last_trade_price = Some(price("0.770").into());
+        let final_hash = authority.calculate_hash().unwrap();
+        final_event.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut wrong_base = initial.clone();
+        wrong_base.bids = vec![level("0.2", "99")];
+        wrong_base.min_order_size = size("200");
+        wrong_base.tick_size = price("0.001");
+        wrong_base.last_trade_price = Some(price("0.440").into());
+        wrong_base.hash = generate_orderbook_summary_hash(&wrong_base).unwrap();
+
+        let mut caught_up = wrong_base.clone();
+        caught_up.timestamp = "120".to_owned();
+        caught_up.bids = vec![level("0.5", "12"), level("0.4", "11"), level("0.3", "10")];
+        caught_up.asks = vec![level("0.6", "31"), level("0.7", "30")];
+        caught_up.min_order_size = initial.min_order_size;
+        caught_up.tick_size = initial.tick_size;
+        caught_up.last_trade_price = Some(price("0.770").into());
+        caught_up.hash = final_hash.clone();
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        assert!(book.observe_last_trade_price(&last_trade_event("0.82", "105")));
+        let _ = book.apply_price_change_checked(&incomplete);
+        assert!(book.observe_last_trade_price(&last_trade_event("0.77", "115")));
+        let _ = book.apply_price_change_checked(&final_event);
+        let baseline = book.clone();
+
+        assert!(matches!(
+            book.complete_resync(&wrong_base),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert_eq!(book.bids, baseline.bids);
+        assert_eq!(book.asks, baseline.asks);
+        assert_eq!(book.min_order_size, baseline.min_order_size);
+        assert_eq!(book.tick_size, baseline.tick_size);
+        assert_eq!(book.last_trade_price, baseline.last_trade_price);
+        assert_eq!(
+            book.last_trade_event_timestamp,
+            baseline.last_trade_event_timestamp
+        );
+        assert_eq!(book.resync_events, baseline.resync_events);
+        assert_eq!(
+            book.resync_observed_hash.as_deref(),
+            Some(final_hash.as_str())
+        );
+        assert!(matches!(book.sync_state(), SyncState::Dirty { .. }));
+
+        book.begin_resync("120").unwrap();
+        assert!(matches!(
+            book.complete_resync(&caught_up),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), caught_up.hash);
+    }
+
+    #[test]
+    fn dirty_last_trade_is_staged_before_resync_delta_without_raising_depth_floor() {
+        let mut snapshot =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        snapshot.last_trade_price = Some(price("0.160").into());
+        snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = book.clone();
+        let mut event = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &event);
+        authority.last_trade_price = Some(price("0.820").into());
+        event.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+
+        book.mark_dirty(DirtyReason::Disconnected);
+        assert!(book.observe_last_trade_price(&last_trade_event("0.82", "120")));
+        assert_eq!(book.resync_observed_watermark(), Some("100"));
+        book.begin_resync("100").unwrap();
+        let _ = book.apply_price_change_checked(&event);
+        assert!(matches!(
+            book.complete_resync(&snapshot),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book
+            .last_trade_price_wire()
+            .unwrap()
+            .wire_eq(price("0.820").into()));
+        assert_eq!(book.resync_observed_watermark(), None);
+    }
+
+    #[test]
+    fn resync_replays_multiple_last_trade_notifications_in_arrival_order() {
+        let mut snapshot =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        snapshot.last_trade_price = Some(price("0.160").into());
+        snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+        let mut authority = OrderBook::from_book_snapshot(&snapshot);
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        authority.last_trade_price = Some(price("0.820").into());
+        first.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        let mut second = change("120", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &second);
+        authority.last_trade_price = Some(price("0.770").into());
+        let final_hash = authority.calculate_hash().unwrap();
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("100").unwrap();
+        assert!(book.observe_last_trade_price(&last_trade_event("0.82", "105")));
+        let _ = book.apply_price_change_checked(&first);
+        assert!(book.observe_last_trade_price(&last_trade_event("0.77", "115")));
+        let _ = book.apply_price_change_checked(&second);
+
+        assert!(matches!(
+            book.complete_resync(&snapshot),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), final_hash);
+        assert!(book
+            .last_trade_price_wire()
+            .unwrap()
+            .wire_eq(price("0.770").into()));
+    }
+
+    #[test]
+    fn dirty_recovery_replays_all_last_trade_notifications_in_arrival_order() {
+        let mut initial =
+            signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        initial.last_trade_price = Some(price("0.160").into());
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+
+        let mut cutoff = change("110", "0.35", "10", Side::Buy, None);
+        apply_unchecked(&mut authority, &cutoff);
+        let cutoff_hash = authority.calculate_hash().unwrap();
+        cutoff.price_changes[0].hash = Some(cutoff_hash.clone());
+        let mut after_cutoff = initial.clone();
+        after_cutoff.timestamp = "110".to_owned();
+        after_cutoff.bids = vec![level("0.35", "10"), level("0.3", "10")];
+        after_cutoff.hash = cutoff_hash;
+
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        authority.last_trade_price = Some(price("0.820").into());
+        first.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        let mut second = change("110", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &second);
+        authority.last_trade_price = Some(price("0.770").into());
+        let final_hash = authority.calculate_hash().unwrap();
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::Disconnected);
+        let _ = book.apply_price_change_checked(&cutoff);
+        assert!(book.observe_last_trade_price(&last_trade_event("0.82", "105")));
+        let _ = book.apply_price_change_checked(&first);
+        assert!(book.observe_last_trade_price(&last_trade_event("0.77", "106")));
+        let _ = book.apply_price_change_checked(&second);
+        book.begin_resync("110").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&after_cutoff),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), final_hash);
+        assert!(book
+            .last_trade_price_wire()
+            .unwrap()
+            .wire_eq(price("0.770").into()));
     }
 
     #[test]
@@ -2462,6 +3644,7 @@ mod tests {
         );
         assert_eq!(book.best_bid(), Some(level("0.3", "10")));
         assert_eq!(book.best_ask(), Some(level("0.7", "30")));
+        assert_eq!(book.resync_observed_watermark(), Some("110"));
     }
 
     #[test]
