@@ -15,6 +15,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{sleep, sleep_until, Instant};
 
+use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
 use crate::ws::{NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet};
 
@@ -364,6 +365,7 @@ struct WorkerContext<C, R> {
     config: ResyncWorkerConfig,
     pacer: Arc<GlobalPacer>,
     redis_publisher: Option<RedisPublisherHandle>,
+    metrics: MetricsHandle,
 }
 
 impl<C, R> Clone for WorkerContext<C, R>
@@ -378,6 +380,7 @@ where
             config: self.config.clone(),
             pacer: Arc::clone(&self.pacer),
             redis_publisher: self.redis_publisher.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -408,8 +411,16 @@ where
                 config,
                 pacer: Arc::new(GlobalPacer::new(spacing)),
                 redis_publisher: None,
+                metrics: MetricsRegistry::default().handle(),
             },
         })
+    }
+
+    /// Wires the existing run-report events into a shared unified registry.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
+        self.context.metrics = metrics;
+        self
     }
 
     /// Installs the non-blocking T2.4 publication hook for resync state transitions.
@@ -454,11 +465,17 @@ where
                         Some(request) => {
                             report.requests_received =
                                 report.requests_received.saturating_add(1);
+                            self.context
+                                .metrics
+                                .increment(Counter::ResyncRequestsReceived);
                             if tracked_assets.insert(request.asset_id.clone()) {
                                 pending.push_back(request);
                             } else {
                                 report.requests_deduplicated =
                                     report.requests_deduplicated.saturating_add(1);
+                                self.context
+                                    .metrics
+                                    .increment(Counter::ResyncRequestsDeduplicated);
                             }
                         }
                         None => channel_open = false,
@@ -466,6 +483,7 @@ where
                 }
                 Some(result) = jobs.next(), if !jobs.is_empty() => {
                     tracked_assets.remove(result.outcome.asset_id());
+                    self.context.metrics.record_resync_outcome(&result.outcome);
                     report.record(result);
                 }
             }
@@ -519,11 +537,13 @@ where
 
             self.pacer.acquire().await;
             result.rest_attempts = result.rest_attempts.saturating_add(1);
+            self.metrics.increment(Counter::ResyncRestAttempts);
             let response = self.client.get_book(&request.asset_id).await;
             let payload = match response {
                 Ok(payload) => payload,
                 Err(error) => {
                     result.rest_failures = result.rest_failures.saturating_add(1);
+                    self.metrics.increment(Counter::ResyncRestFailures);
                     last_error = error.to_string();
                     self.ensure_dirty(&request);
                     self.log_retry(&request, attempt, &last_error);
@@ -539,7 +559,12 @@ where
             let line = RecordingLine::new(receive_timestamp_us(), RecordingKind::RestBook, raw);
             if let Err(error) = recording.try_record(line) {
                 result.recording_failures = result.recording_failures.saturating_add(1);
+                self.metrics.increment(Counter::ResyncRecordingFailures);
+                self.metrics.record_recording_error(error);
                 tracing::warn!(
+                    component = "recorder",
+                    source = "clob_rest",
+                    event_type = "recording_hook_failure",
                     asset_id = %request.asset_id,
                     market = %request.market,
                     attempt,
@@ -550,6 +575,7 @@ where
 
             if snapshot.asset_id != request.asset_id || snapshot.market != request.market {
                 result.rest_failures = result.rest_failures.saturating_add(1);
+                self.metrics.increment(Counter::ResyncRestFailures);
                 last_error = format!(
                     "REST snapshot mapping mismatch: requested asset={} market={}, received asset={} market={}",
                     request.asset_id, request.market, snapshot.asset_id, snapshot.market
@@ -584,6 +610,7 @@ where
                 }
                 CompleteAttempt::Failed(error) => {
                     result.verification_failures = result.verification_failures.saturating_add(1);
+                    self.metrics.increment(Counter::ResyncVerificationFailures);
                     last_error = error;
                     self.ensure_dirty(&request);
                     self.log_retry(&request, attempt, &last_error);
@@ -596,6 +623,9 @@ where
 
         self.ensure_dirty(&request);
         tracing::error!(
+            component = "resync",
+            source = "clob_rest",
+            event_type = "resync_exhausted",
             asset_id = %request.asset_id,
             market = %request.market,
             attempts = self.config.max_attempts,
@@ -631,6 +661,9 @@ where
         if let Err(error) = book.begin_resync(epoch) {
             book.mark_dirty(DirtyReason::ExternalMark);
             tracing::warn!(
+                component = "resync",
+                source = "clob_rest",
+                event_type = "begin_resync_failed",
                 asset_id = %request.asset_id,
                 market = %request.market,
                 error = %error,
@@ -657,6 +690,7 @@ where
         if book.market() != request.market {
             return CompleteAttempt::StaleRequest;
         }
+        let counters_before = book.counters().clone();
         let result = match book.complete_resync(snapshot) {
             Ok(ApplyOutcome::Applied { verified: true, .. })
                 if matches!(book.sync_state(), SyncState::Synced { .. }) =>
@@ -672,6 +706,8 @@ where
                 CompleteAttempt::Failed(format!("complete_resync transition failed: {error}"))
             }
         };
+        self.metrics
+            .record_orderbook_delta(&counters_before, book.counters());
         drop(books);
         self.notify_asset(&request.asset_id, RedisPublishChange::BookChanged);
         result
@@ -710,6 +746,9 @@ where
             Duration::default()
         };
         tracing::warn!(
+            component = "resync",
+            source = "clob_rest",
+            event_type = "resync_attempt_failed",
             asset_id = %request.asset_id,
             market = %request.market,
             attempt,

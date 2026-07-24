@@ -4,6 +4,8 @@
 
 pub mod discovery;
 pub mod gamma;
+pub mod metrics;
+pub mod observability;
 pub mod redis;
 pub mod resync;
 pub mod runner;
@@ -15,6 +17,15 @@ pub use discovery::{
     SubscriptionDiff, SubscriptionSet,
 };
 pub use gamma::{GammaClient, GammaClientConfig, GammaError};
+pub use metrics::{
+    run_periodic_metrics_summary, ComponentHealthState, DiscoveryMetrics, HealthPolicy,
+    LatencyHistogramSnapshot, LatencyMetricsSnapshot, LatencyStage, MetricsConfig,
+    MetricsConfigError, MetricsHandle, MetricsRegistry, MetricsSnapshot, OrderBookMetrics,
+    RecorderMetrics, ResyncMetrics, RuntimeHealthSnapshot, SloThresholds,
+};
+pub use observability::{
+    init_tracing, init_tracing_from_env, LogFormat, LOG_FORMAT_ENV, TRACING_FIELD_CONVENTIONS,
+};
 pub use redis::{
     asset_snapshot_key, asset_top_key, runtime_health_key, HealthComponent, RedisAssetWrite,
     RedisEnqueueResult, RedisHealthWrite, RedisMaterializedViewClient, RedisPublishChange,

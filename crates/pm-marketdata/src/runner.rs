@@ -8,6 +8,7 @@ use tokio::time::sleep;
 
 use crate::discovery::{BackoffPolicy, DiscoveryHealth, SubscriptionDiff, SubscriptionSet};
 use crate::gamma::{GammaClient, GammaError};
+use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 
 /// Update emitted after each discovery attempt.
 #[derive(Clone, Debug)]
@@ -42,6 +43,7 @@ pub struct DiscoveryRunner {
     health: DiscoveryHealth,
     refresh_interval: Duration,
     backoff: BackoffPolicy,
+    metrics: MetricsHandle,
 }
 
 impl DiscoveryRunner {
@@ -55,7 +57,15 @@ impl DiscoveryRunner {
             health: DiscoveryHealth::default(),
             refresh_interval,
             backoff,
+            metrics: MetricsRegistry::default().handle(),
         }
+    }
+
+    /// Wires refresh attempt/success/failure totals into a shared unified registry.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Last successfully installed subscription set.
@@ -74,14 +84,17 @@ impl DiscoveryRunner {
     ///
     /// Failures update health but deliberately leave subscriptions unchanged.
     pub async fn refresh_once(&mut self) -> Result<SubscriptionDiff, GammaError> {
+        self.metrics.increment(Counter::DiscoveryRefreshAttempts);
         match self.client.discover_all().await {
             Ok(markets) => {
                 let diff = self.subscriptions.replace(markets);
                 self.health.record_success(SystemTime::now());
+                self.metrics.increment(Counter::DiscoveryRefreshSucceeded);
                 Ok(diff)
             }
             Err(error) => {
                 self.health.record_failure(error.to_string(), self.backoff);
+                self.metrics.increment(Counter::DiscoveryRefreshFailed);
                 Err(error)
             }
         }
@@ -94,6 +107,9 @@ impl DiscoveryRunner {
             let (update, delay) = match self.refresh_once().await {
                 Ok(diff) => {
                     tracing::debug!(
+                        component = "discovery",
+                        source = "gamma",
+                        event_type = "refresh_succeeded",
                         added = diff.added.len(),
                         removed = diff.removed.len(),
                         changed = diff.changed.len(),
@@ -110,6 +126,9 @@ impl DiscoveryRunner {
                 Err(error) => {
                     let delay = self.health.next_retry().unwrap_or_default();
                     tracing::warn!(
+                        component = "discovery",
+                        source = "gamma",
+                        event_type = "refresh_failed",
                         consecutive_failures = self.health.consecutive_failures(),
                         retry_after_ms = delay.as_millis(),
                         error = %error,

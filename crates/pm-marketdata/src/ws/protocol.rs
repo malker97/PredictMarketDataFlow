@@ -1,5 +1,5 @@
-use std::collections::{BTreeSet, VecDeque};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use pm_core::types::events::{MarketEvent, PriceChangeEvent};
 use pm_orderbook::{ApplyOutcome, DirtyReason, SyncState, SyncStateKind};
@@ -8,6 +8,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
+use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
 
 use super::book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
@@ -392,10 +393,12 @@ pub enum EventDisposition {
 pub struct FrameReport {
     /// Per-event dispositions in wire order.
     pub dispositions: Vec<EventDisposition>,
+    /// Time spent enqueueing coalesced publication intents after all frame mutations completed.
+    pub apply_to_publish_intent_us: u64,
 }
 
 /// Monotonic protocol counters ready for a later T2.5 exporter.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ProtocolCounters {
     /// JSON market-data frames processed.
     pub json_frames: u64,
@@ -459,6 +462,8 @@ pub struct MarketWsProtocol {
     pending_resync_assets: BTreeSet<String>,
     diagnostic_sample_every: u64,
     redis_publisher: Option<RedisPublisherHandle>,
+    metrics: MetricsHandle,
+    pending_frame_publications: Option<BTreeMap<String, RedisPublishChange>>,
 }
 
 impl MarketWsProtocol {
@@ -475,6 +480,7 @@ impl MarketWsProtocol {
         backoff: BackoffPolicy,
         stable_connection_period: Duration,
     ) -> Self {
+        let metrics = MetricsRegistry::default().handle();
         Self {
             books,
             connection: ConnectionBackoff::new(backoff, stable_connection_period),
@@ -483,7 +489,21 @@ impl MarketWsProtocol {
             pending_resync_assets: BTreeSet::new(),
             diagnostic_sample_every: 100,
             redis_publisher: None,
+            metrics,
+            pending_frame_publications: None,
         }
+    }
+
+    /// Wires protocol counters and order-book deltas into a shared unified registry.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Replaces the metrics sink. Install it before processing events to retain complete totals.
+    pub fn set_metrics(&mut self, metrics: MetricsHandle) {
+        self.metrics = metrics;
     }
 
     /// Installs the non-blocking T2.4 materialized-view publication hook.
@@ -548,14 +568,13 @@ impl MarketWsProtocol {
 
     /// Records a successful initial subscription send without resetting backoff.
     pub fn on_subscribe_success(&mut self, now: Duration) {
-        self.counters.subscription_successes =
-            self.counters.subscription_successes.saturating_add(1);
+        self.increment_counter(Counter::WsSubscriptionSuccesses);
         self.connection.on_subscribe_success(now);
     }
 
     /// Records a successful dynamic subscription message.
     pub fn on_subscription_update_success(&mut self) {
-        self.counters.subscription_updates = self.counters.subscription_updates.saturating_add(1);
+        self.increment_counter(Counter::WsSubscriptionUpdates);
     }
 
     /// Gives the backoff state machine an explicit stable-alive observation.
@@ -565,7 +584,7 @@ impl MarketWsProtocol {
 
     /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
-        self.counters.disconnects = self.counters.disconnects.saturating_add(1);
+        self.increment_counter(Counter::WsDisconnects);
         let affected = self.books.write().mark_all_dirty(DirtyReason::Disconnected);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
@@ -579,57 +598,63 @@ impl MarketWsProtocol {
 
     /// Records one latency sample. It deliberately returns no control action.
     pub fn observe_latency(&mut self, _observation: &super::io::LatencyObservation) {
-        self.counters.latency_observations = self.counters.latency_observations.saturating_add(1);
+        self.increment_counter(Counter::WsLatencyObservations);
     }
 
     /// Accounts for a recording hook failure without changing connection state.
     pub fn record_recording_failure(&mut self) {
-        self.counters.recording_failures = self.counters.recording_failures.saturating_add(1);
+        self.increment_counter(Counter::WsRecordingFailures);
     }
 
     /// Accounts for a closed T2.3 resync hook without changing book or connection state.
     pub fn record_resync_delivery_failure(&mut self) {
-        self.counters.resync_delivery_failures =
-            self.counters.resync_delivery_failures.saturating_add(1);
+        self.increment_counter(Counter::WsResyncDeliveryFailures);
     }
 
     /// Accounts for a binary transport frame.
     pub fn record_binary_frame(&mut self) {
-        self.counters.binary_frames = self.counters.binary_frames.saturating_add(1);
+        self.increment_counter(Counter::WsBinaryFrames);
     }
 
     /// Explicitly handles a heartbeat or empty batch.
     pub fn handle_control(&mut self, control: ControlMessage) -> FrameReport {
-        self.counters.control_messages = self.counters.control_messages.saturating_add(1);
+        self.increment_counter(Counter::WsControlMessages);
         FrameReport {
             dispositions: vec![EventDisposition::Control(control)],
+            ..FrameReport::default()
         }
     }
 
     /// Handles invalid JSON conservatively and without disconnecting.
     pub fn handle_json_parse_failure(&mut self, raw: &str) -> FrameReport {
-        self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
+        self.begin_frame_publications();
+        let parse_failures = self.increment_counter(Counter::WsParseFailures);
         let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
-        if self.should_sample(self.counters.parse_failures) {
+        if self.should_sample(parse_failures) {
             tracing::warn!(
+                component = "market_ws",
+                source = "clob_market",
+                event_type = "json_parse_failure",
                 sample = %sample_text(raw),
                 affected_books = affected.len(),
                 "failed to parse market WebSocket JSON; books marked dirty"
             );
         }
+        let apply_to_publish_intent_us = self.finish_frame_publications();
         FrameReport {
             dispositions: vec![EventDisposition::ParseFailed {
                 event_type: None,
                 affected_assets: affected,
             }],
+            apply_to_publish_intent_us,
         }
     }
 
     /// Routes one parsed JSON event object or array and accounts for every element.
     pub fn handle_json_value(&mut self, payload: Value) -> FrameReport {
-        self.counters.json_frames = self.counters.json_frames.saturating_add(1);
+        self.increment_counter(Counter::WsJsonFrames);
         let events = match payload {
             Value::Array(events) if events.is_empty() => {
                 return self.handle_control(ControlMessage::EmptyBatch);
@@ -638,38 +663,43 @@ impl MarketWsProtocol {
             event => vec![event],
         };
 
+        self.begin_frame_publications();
         let mut report = FrameReport::default();
         for event in events {
-            self.counters.events_seen = self.counters.events_seen.saturating_add(1);
+            self.increment_counter(Counter::WsEventsSeen);
             self.handle_event_value(event, &mut report.dispositions);
         }
+        report.apply_to_publish_intent_us = self.finish_frame_publications();
         report
     }
 
     /// Marks all books dirty for a non-decodable binary or unsupported transport message.
     pub fn handle_unsupported_transport_message(&mut self, label: &str) -> FrameReport {
-        self.counters.unsupported_transport_messages = self
-            .counters
-            .unsupported_transport_messages
-            .saturating_add(1);
+        self.begin_frame_publications();
+        let unsupported = self.increment_counter(Counter::WsUnsupportedTransportMessages);
         let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(
             affected.clone(),
             ResyncTrigger::UnknownEvent(label.to_owned()),
         );
-        if self.should_sample(self.counters.unsupported_transport_messages) {
+        if self.should_sample(unsupported) {
             tracing::warn!(
+                component = "market_ws",
+                source = "clob_market",
+                event_type = "unsupported_transport_message",
                 message_kind = label,
                 affected_books = affected.len(),
                 "unsupported WebSocket message; books marked dirty"
             );
         }
+        let apply_to_publish_intent_us = self.finish_frame_publications();
         FrameReport {
             dispositions: vec![EventDisposition::Unknown {
                 event_type: label.to_owned(),
                 affected_assets: affected,
             }],
+            apply_to_publish_intent_us,
         }
     }
 
@@ -710,7 +740,7 @@ impl MarketWsProtocol {
         let event = match parsed {
             Ok(event) => event,
             Err(error) => {
-                self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
+                let parse_failures = self.increment_counter(Counter::WsParseFailures);
                 let targets = target_assets(&value);
                 self.count_unmapped_targets(event_type_name, &targets);
                 let affected = self.mark_targets_dirty(&value, DirtyReason::ExternalMark);
@@ -718,8 +748,10 @@ impl MarketWsProtocol {
                     affected.clone(),
                     ResyncTrigger::MalformedEvent(Some(event_type_name.to_owned())),
                 );
-                if self.should_sample(self.counters.parse_failures) {
+                if self.should_sample(parse_failures) {
                     tracing::warn!(
+                        component = "market_ws",
+                        source = "clob_market",
                         event_type = event_type_name,
                         error = %error,
                         affected_books = affected.len(),
@@ -738,8 +770,7 @@ impl MarketWsProtocol {
             MarketEvent::Book(snapshot) => self.handle_book(snapshot, dispositions),
             MarketEvent::PriceChange(event) => self.handle_price_change(event, dispositions),
             MarketEvent::TickSizeChange(event) => {
-                self.counters.tick_size_change_events =
-                    self.counters.tick_size_change_events.saturating_add(1);
+                self.increment_counter(Counter::WsTickSizeChangeEvents);
                 let asset_id = event.asset_id.clone();
                 if !self.mapping_matches("tick_size_change", &asset_id, &event.market, dispositions)
                 {
@@ -751,19 +782,19 @@ impl MarketWsProtocol {
                     let book = books
                         .get_mut(&asset_id)
                         .expect("mapping was checked immediately above");
+                    let counters_before = book.counters().clone();
                     let before = book.sync_state().kind();
                     let applied = book.apply_tick_size_change(&event);
                     let dirty_reason = newly_dirty_reason(book, before);
+                    self.metrics
+                        .record_orderbook_delta(&counters_before, book.counters());
                     (applied, dirty_reason)
                 };
                 if applied {
-                    self.counters.applied_book_updates =
-                        self.counters.applied_book_updates.saturating_add(1);
-                    self.counters.unverified_book_updates =
-                        self.counters.unverified_book_updates.saturating_add(1);
+                    self.increment_counter(Counter::WsAppliedBookUpdates);
+                    self.increment_counter(Counter::WsUnverifiedBookUpdates);
                 } else {
-                    self.counters.rejected_book_updates =
-                        self.counters.rejected_book_updates.saturating_add(1);
+                    self.increment_counter(Counter::WsRejectedBookUpdates);
                 }
                 if let Some(reason) = dirty_reason {
                     self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
@@ -772,8 +803,7 @@ impl MarketWsProtocol {
                 dispositions.push(EventDisposition::TickSizeChange { asset_id, applied });
             }
             MarketEvent::BestBidAsk(event) => {
-                self.counters.best_bid_ask_ignored =
-                    self.counters.best_bid_ask_ignored.saturating_add(1);
+                self.increment_counter(Counter::WsBestBidAskIgnored);
                 self.record_ignored_asset(
                     "best_bid_ask",
                     event.asset_id,
@@ -782,8 +812,7 @@ impl MarketWsProtocol {
                 );
             }
             MarketEvent::LastTradePrice(event) => {
-                self.counters.last_trade_price_ignored =
-                    self.counters.last_trade_price_ignored.saturating_add(1);
+                self.increment_counter(Counter::WsLastTradePriceIgnored);
                 self.record_ignored_asset(
                     "last_trade_price",
                     event.asset_id,
@@ -792,16 +821,14 @@ impl MarketWsProtocol {
                 );
             }
             MarketEvent::NewMarket(_) => {
-                self.counters.new_market_ignored =
-                    self.counters.new_market_ignored.saturating_add(1);
+                self.increment_counter(Counter::WsNewMarketIgnored);
                 dispositions.push(EventDisposition::IgnoredKnown {
                     event_type: "new_market",
                     asset_id: None,
                 });
             }
             MarketEvent::MarketResolved(event) => {
-                self.counters.market_resolved_events =
-                    self.counters.market_resolved_events.saturating_add(1);
+                self.increment_counter(Counter::WsMarketResolvedEvents);
                 let mut targets = event.assets_ids;
                 if targets.is_empty() {
                     targets = self.books.read().assets_for_market(&event.market);
@@ -833,7 +860,7 @@ impl MarketWsProtocol {
         snapshot: pm_core::types::events::BookEvent,
         dispositions: &mut Vec<EventDisposition>,
     ) {
-        self.counters.book_events = self.counters.book_events.saturating_add(1);
+        self.increment_counter(Counter::WsBookEvents);
         let asset_id = snapshot.asset_id.clone();
         if !self.mapping_matches("book", &asset_id, &snapshot.market, dispositions) {
             return;
@@ -844,6 +871,7 @@ impl MarketWsProtocol {
             let book = books
                 .get_mut(&asset_id)
                 .expect("mapping was checked immediately above");
+            let counters_before = book.counters().clone();
             let before = book.sync_state().kind();
             let result = if before == SyncStateKind::Resyncing {
                 book.complete_resync(&snapshot)
@@ -851,13 +879,16 @@ impl MarketWsProtocol {
             } else {
                 Ok(book.apply_book_snapshot_checked(&snapshot))
             };
-            match result {
+            let result = match result {
                 Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
                 Err(error) => {
                     book.mark_dirty(DirtyReason::ExternalMark);
                     (None, dirty_reason(book), Some(error))
                 }
-            }
+            };
+            self.metrics
+                .record_orderbook_delta(&counters_before, book.counters());
+            result
         };
 
         if let Some(reason) = dirty_reason {
@@ -865,8 +896,7 @@ impl MarketWsProtocol {
         }
         self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
         if let Some(detail) = transition_error {
-            self.counters.rejected_book_updates =
-                self.counters.rejected_book_updates.saturating_add(1);
+            self.increment_counter(Counter::WsRejectedBookUpdates);
             dispositions.push(EventDisposition::StateTransitionFailed { asset_id, detail });
             return;
         }
@@ -881,7 +911,7 @@ impl MarketWsProtocol {
         event: PriceChangeEvent,
         dispositions: &mut Vec<EventDisposition>,
     ) {
-        self.counters.price_change_events = self.counters.price_change_events.saturating_add(1);
+        self.increment_counter(Counter::WsPriceChangeEvents);
         let target_assets = event
             .price_changes
             .iter()
@@ -889,7 +919,7 @@ impl MarketWsProtocol {
             .collect::<BTreeSet<_>>();
 
         if target_assets.is_empty() {
-            self.counters.parse_failures = self.counters.parse_failures.saturating_add(1);
+            self.increment_counter(Counter::WsParseFailures);
             let affected = {
                 let mut books = self.books.write();
                 let assets = books.assets_for_market(&event.market);
@@ -916,9 +946,12 @@ impl MarketWsProtocol {
                 let book = books
                     .get_mut(&asset_id)
                     .expect("mapping was checked immediately above");
+                let counters_before = book.counters().clone();
                 let before = book.sync_state().kind();
                 let outcome = book.apply_price_change_checked(&event);
                 let dirty_reason = newly_dirty_reason(book, before);
+                self.metrics
+                    .record_orderbook_delta(&counters_before, book.counters());
                 (outcome, dirty_reason)
             };
             if let Some(reason) = dirty_reason {
@@ -933,20 +966,16 @@ impl MarketWsProtocol {
     fn record_apply_outcome(&mut self, outcome: &ApplyOutcome) {
         match outcome {
             ApplyOutcome::Applied { verified, .. } => {
-                self.counters.applied_book_updates =
-                    self.counters.applied_book_updates.saturating_add(1);
+                self.increment_counter(Counter::WsAppliedBookUpdates);
                 if !verified {
-                    self.counters.unverified_book_updates =
-                        self.counters.unverified_book_updates.saturating_add(1);
+                    self.increment_counter(Counter::WsUnverifiedBookUpdates);
                 }
             }
             ApplyOutcome::Rejected { .. } => {
-                self.counters.rejected_book_updates =
-                    self.counters.rejected_book_updates.saturating_add(1);
+                self.increment_counter(Counter::WsRejectedBookUpdates);
             }
             ApplyOutcome::Ignored => {
-                self.counters.mapping_mismatches =
-                    self.counters.mapping_mismatches.saturating_add(1);
+                self.increment_counter(Counter::WsMappingMismatches);
             }
         }
     }
@@ -971,7 +1000,7 @@ impl MarketWsProtocol {
             return true;
         }
 
-        self.counters.mapping_mismatches = self.counters.mapping_mismatches.saturating_add(1);
+        let mapping_mismatches = self.increment_counter(Counter::WsMappingMismatches);
         self.books
             .write()
             .mark_assets_dirty([asset_id], DirtyReason::ExternalMark);
@@ -980,8 +1009,10 @@ impl MarketWsProtocol {
             asset_id,
             ResyncTrigger::MalformedEvent(Some(event_type.to_owned())),
         );
-        if self.should_sample(self.counters.mapping_mismatches) {
+        if self.should_sample(mapping_mismatches) {
             tracing::warn!(
+                component = "market_ws",
+                source = "clob_market",
                 event_type,
                 asset_id,
                 expected_market,
@@ -1019,9 +1050,11 @@ impl MarketWsProtocol {
         asset_id: Option<String>,
         dispositions: &mut Vec<EventDisposition>,
     ) {
-        self.counters.mapping_misses = self.counters.mapping_misses.saturating_add(1);
-        if self.should_sample(self.counters.mapping_misses) {
+        let mapping_misses = self.increment_counter(Counter::WsMappingMisses);
+        if self.should_sample(mapping_misses) {
             tracing::warn!(
+                component = "market_ws",
+                source = "clob_market",
                 event_type,
                 asset_id = asset_id.as_deref().unwrap_or(""),
                 "market WebSocket event had no subscription mapping"
@@ -1039,7 +1072,7 @@ impl MarketWsProtocol {
         event_type: Option<String>,
         dispositions: &mut Vec<EventDisposition>,
     ) {
-        self.counters.unknown_events = self.counters.unknown_events.saturating_add(1);
+        let unknown_events = self.increment_counter(Counter::WsUnknownEvents);
         let label = event_type
             .clone()
             .unwrap_or_else(|| "<missing-event-type>".to_owned());
@@ -1047,9 +1080,11 @@ impl MarketWsProtocol {
         self.count_unmapped_targets(&label, &targets);
         let affected = self.mark_targets_dirty(&value, DirtyReason::ExternalMark);
         self.enqueue_resync_assets(affected.clone(), ResyncTrigger::UnknownEvent(label.clone()));
-        if self.should_sample(self.counters.unknown_events) {
+        if self.should_sample(unknown_events) {
             tracing::warn!(
-                event_type = label,
+                component = "market_ws",
+                source = "clob_market",
+                event_type = %label,
                 affected_books = affected.len(),
                 sample = %sample_text(&value.to_string()),
                 "unknown market WebSocket event"
@@ -1086,9 +1121,11 @@ impl MarketWsProtocol {
             if known_targets.contains(asset_id) {
                 continue;
             }
-            self.counters.mapping_misses = self.counters.mapping_misses.saturating_add(1);
-            if self.should_sample(self.counters.mapping_misses) {
+            let mapping_misses = self.increment_counter(Counter::WsMappingMisses);
+            if self.should_sample(mapping_misses) {
                 tracing::warn!(
+                    component = "market_ws",
+                    source = "clob_market",
                     event_type,
                     asset_id,
                     "market WebSocket event target had no subscription mapping"
@@ -1126,13 +1163,15 @@ impl MarketWsProtocol {
         });
     }
 
-    fn notify_asset(&self, asset_id: &str, change: RedisPublishChange) {
-        if let Some(publisher) = &self.redis_publisher {
+    fn notify_asset(&mut self, asset_id: &str, change: RedisPublishChange) {
+        if let Some(pending) = &mut self.pending_frame_publications {
+            pending.insert(asset_id.to_owned(), change);
+        } else if let Some(publisher) = &self.redis_publisher {
             let _ = publisher.notify_asset(asset_id, change);
         }
     }
 
-    fn notify_assets<I, S>(&self, asset_ids: I, change: RedisPublishChange)
+    fn notify_assets<I, S>(&mut self, asset_ids: I, change: RedisPublishChange)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -1140,6 +1179,58 @@ impl MarketWsProtocol {
         for asset_id in asset_ids {
             self.notify_asset(asset_id.as_ref(), change);
         }
+    }
+
+    fn begin_frame_publications(&mut self) {
+        debug_assert!(self.pending_frame_publications.is_none());
+        self.pending_frame_publications = Some(BTreeMap::new());
+    }
+
+    fn finish_frame_publications(&mut self) -> u64 {
+        let pending = self.pending_frame_publications.take().unwrap_or_default();
+        let started = Instant::now();
+        if let Some(publisher) = &self.redis_publisher {
+            for (asset_id, change) in pending {
+                let _ = publisher.notify_asset(asset_id, change);
+            }
+        }
+        started.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
+    }
+
+    fn increment_counter(&mut self, counter: Counter) -> u64 {
+        let value = match counter {
+            Counter::WsJsonFrames => &mut self.counters.json_frames,
+            Counter::WsEventsSeen => &mut self.counters.events_seen,
+            Counter::WsBookEvents => &mut self.counters.book_events,
+            Counter::WsPriceChangeEvents => &mut self.counters.price_change_events,
+            Counter::WsTickSizeChangeEvents => &mut self.counters.tick_size_change_events,
+            Counter::WsBestBidAskIgnored => &mut self.counters.best_bid_ask_ignored,
+            Counter::WsLastTradePriceIgnored => &mut self.counters.last_trade_price_ignored,
+            Counter::WsNewMarketIgnored => &mut self.counters.new_market_ignored,
+            Counter::WsMarketResolvedEvents => &mut self.counters.market_resolved_events,
+            Counter::WsUnknownEvents => &mut self.counters.unknown_events,
+            Counter::WsParseFailures => &mut self.counters.parse_failures,
+            Counter::WsMappingMisses => &mut self.counters.mapping_misses,
+            Counter::WsMappingMismatches => &mut self.counters.mapping_mismatches,
+            Counter::WsAppliedBookUpdates => &mut self.counters.applied_book_updates,
+            Counter::WsRejectedBookUpdates => &mut self.counters.rejected_book_updates,
+            Counter::WsUnverifiedBookUpdates => &mut self.counters.unverified_book_updates,
+            Counter::WsDisconnects => &mut self.counters.disconnects,
+            Counter::WsSubscriptionSuccesses => &mut self.counters.subscription_successes,
+            Counter::WsSubscriptionUpdates => &mut self.counters.subscription_updates,
+            Counter::WsControlMessages => &mut self.counters.control_messages,
+            Counter::WsLatencyObservations => &mut self.counters.latency_observations,
+            Counter::WsRecordingFailures => &mut self.counters.recording_failures,
+            Counter::WsBinaryFrames => &mut self.counters.binary_frames,
+            Counter::WsUnsupportedTransportMessages => {
+                &mut self.counters.unsupported_transport_messages
+            }
+            Counter::WsResyncDeliveryFailures => &mut self.counters.resync_delivery_failures,
+            _ => unreachable!("MarketWsProtocol only increments WebSocket counters"),
+        };
+        *value = value.saturating_add(1);
+        self.metrics.increment(counter);
+        *value
     }
 
     fn should_sample(&self, count: u64) -> bool {

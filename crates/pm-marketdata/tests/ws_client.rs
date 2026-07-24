@@ -465,6 +465,7 @@ fn extreme_latency_is_observed_but_cannot_disconnect() {
         socket_receive_mono_us: 1,
         decode_complete_mono_us: 9_000_000,
         apply_complete_mono_us: 10_000_000,
+        publish_intent_complete_mono_us: 11_000_000,
         dispositions: 1,
     });
 
@@ -683,6 +684,10 @@ async fn in_memory_transport_records_v1_jsonl_payload_and_segmented_latency() {
     assert!(
         latency.observations[0].apply_complete_mono_us
             >= latency.observations[0].decode_complete_mono_us
+    );
+    assert!(
+        latency.observations[0].publish_intent_complete_mono_us
+            >= latency.observations[0].apply_complete_mono_us
     );
 }
 

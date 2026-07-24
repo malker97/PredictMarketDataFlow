@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
 
+use crate::metrics::MetricsHandle;
 use crate::ws::SharedBookSet;
 
 /// Schema version embedded in every v2 JSON materialized view.
@@ -491,7 +492,7 @@ pub enum RedisEnqueueResult {
 }
 
 /// Point-in-time publisher counters.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RedisPublisherMetrics {
     /// Intents submitted by all handles.
     pub intents_received: u64,
@@ -518,7 +519,7 @@ pub struct RedisPublisherMetrics {
 }
 
 #[derive(Debug, Default)]
-struct PublisherCounters {
+pub(crate) struct PublisherCounters {
     intents_received: AtomicU64,
     channel_full: AtomicU64,
     intents_coalesced: AtomicU64,
@@ -533,7 +534,7 @@ struct PublisherCounters {
 }
 
 impl PublisherCounters {
-    fn snapshot(&self) -> RedisPublisherMetrics {
+    pub(crate) fn snapshot(&self) -> RedisPublisherMetrics {
         RedisPublisherMetrics {
             intents_received: self.intents_received.load(Ordering::Relaxed),
             channel_full: self.channel_full.load(Ordering::Relaxed),
@@ -711,12 +712,26 @@ impl RedisPublisher {
     where
         C: RedisViewClient + 'static,
     {
+        let metrics = crate::metrics::MetricsRegistry::default().handle();
+        Self::spawn_with_metrics(client, books, config, metrics)
+    }
+
+    /// Spawns a publisher whose existing atomic counters are owned by a unified registry.
+    pub fn spawn_with_metrics<C>(
+        client: C,
+        books: SharedBookSet,
+        config: RedisPublisherConfig,
+        metrics: MetricsHandle,
+    ) -> Result<(RedisPublisherHandle, JoinHandle<RedisPublisherReport>), RedisPublisherConfigError>
+    where
+        C: RedisViewClient + 'static,
+    {
         config.validate()?;
         let (sender, receiver) = mpsc::channel(config.channel_capacity);
         let overflow = Arc::new(Mutex::new(OverflowIntents::default()));
         let force_full_resync = Arc::new(AtomicBool::new(true));
         let next_revision = Arc::new(AtomicU64::new(0));
-        let counters = Arc::new(PublisherCounters::default());
+        let counters = metrics.redis_counters();
         let handle = RedisPublisherHandle {
             sender,
             overflow: Arc::clone(&overflow),
@@ -1103,6 +1118,9 @@ where
         );
         state.retry_at = Some(Instant::now() + delay);
         tracing::warn!(
+            component = "redis_publisher",
+            source = %self.config.source,
+            event_type = "publish_failed",
             error = %error,
             consecutive_failures = state.consecutive_failures,
             retry_after_ms = delay.as_millis(),

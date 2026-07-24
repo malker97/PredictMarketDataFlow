@@ -18,6 +18,7 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
+use crate::metrics::MetricsHandle;
 
 use super::book_set::{BookSet, BookSetError, BookSetUpdate};
 use super::protocol::{
@@ -190,6 +191,8 @@ pub struct LatencyObservation {
     pub decode_complete_mono_us: u64,
     /// Process-monotonic timestamp after order-book routing/application.
     pub apply_complete_mono_us: u64,
+    /// Process-monotonic timestamp after non-blocking publication intents were enqueued.
+    pub publish_intent_complete_mono_us: u64,
     /// Number of explicit event/control dispositions produced.
     pub dispositions: usize,
 }
@@ -214,6 +217,13 @@ impl LatencyObservation {
     pub fn decode_to_apply_us(&self) -> u64 {
         self.apply_complete_mono_us
             .saturating_sub(self.decode_complete_mono_us)
+    }
+
+    /// Order-book application completion to publication-intent enqueue completion.
+    #[must_use]
+    pub fn apply_to_publish_intent_us(&self) -> u64 {
+        self.publish_intent_complete_mono_us
+            .saturating_sub(self.apply_complete_mono_us)
     }
 }
 
@@ -524,6 +534,7 @@ where
     transport: T,
     recording: R,
     latency: L,
+    metrics: Option<MetricsHandle>,
     resync_sender: Option<mpsc::UnboundedSender<ResyncRequest>>,
     clock: ReceiveClock,
 }
@@ -542,6 +553,7 @@ where
             .field("transport", &self.transport)
             .field("recording", &self.recording)
             .field("latency", &self.latency)
+            .field("metrics_enabled", &self.metrics.is_some())
             .field("resync_hook_enabled", &self.resync_sender.is_some())
             .finish_non_exhaustive()
     }
@@ -570,6 +582,7 @@ where
             transport,
             recording,
             latency,
+            metrics: None,
             resync_sender: None,
             clock: ReceiveClock::new(),
         })
@@ -579,6 +592,14 @@ where
     #[must_use]
     pub fn with_resync_sender(mut self, sender: mpsc::UnboundedSender<ResyncRequest>) -> Self {
         self.resync_sender = Some(sender);
+        self
+    }
+
+    /// Wires protocol counters, order-book deltas, and latency windows into one registry.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsHandle) -> Self {
+        self.protocol.set_metrics(metrics.clone());
+        self.metrics = Some(metrics);
         self
     }
 
@@ -624,6 +645,9 @@ where
                     .on_disconnected(self.clock.monotonic_duration());
                 self.flush_resync_requests();
                 tracing::warn!(
+                    component = "market_ws",
+                    source = "clob_market",
+                    event_type = "connect_failed",
                     error = %error,
                     retry_after_ms = delay.as_millis(),
                     "market WebSocket connect failed"
@@ -649,6 +673,9 @@ where
                     .on_disconnected(self.clock.monotonic_duration());
                 self.flush_resync_requests();
                 tracing::warn!(
+                    component = "market_ws",
+                    source = "clob_market",
+                    event_type = "initial_subscription_failed",
                     error = %error,
                     retry_after_ms = delay.as_millis(),
                     "market WebSocket initial subscription send failed"
@@ -730,7 +757,13 @@ where
                         }
                         Ok(None) => return Ok(ConnectedExit::Disconnected),
                         Err(error) => {
-                            tracing::warn!(error = %error, "market WebSocket receive failed");
+                            tracing::warn!(
+                                component = "market_ws",
+                                source = "clob_market",
+                                event_type = "receive_failed",
+                                error = %error,
+                                "market WebSocket receive failed"
+                            );
                             return Ok(ConnectedExit::Disconnected);
                         }
                     }
@@ -741,7 +774,13 @@ where
                         .send(OutboundMessage::Text("PING".to_owned()))
                         .await
                     {
-                        tracing::warn!(error = %error, "market WebSocket heartbeat send failed");
+                        tracing::warn!(
+                            component = "market_ws",
+                            source = "clob_market",
+                            event_type = "heartbeat_send_failed",
+                            error = %error,
+                            "market WebSocket heartbeat send failed"
+                        );
                         return Ok(ConnectedExit::Disconnected);
                     }
                 }
@@ -846,23 +885,39 @@ where
                 let line = RecordingLine::new(recv_ts_us, RecordingKind::WsEvent, payload.clone());
                 if let Err(error) = self.recording.try_record(line) {
                     self.protocol.record_recording_failure();
-                    tracing::warn!(error = %error, "market WebSocket recording hook failed");
+                    if let Some(metrics) = &self.metrics {
+                        metrics.record_recording_error(error);
+                    }
+                    tracing::warn!(
+                        component = "recorder",
+                        source = "clob_market",
+                        event_type = "recording_hook_failure",
+                        error = %error,
+                        "market WebSocket recording hook failed"
+                    );
                 }
                 (self.protocol.handle_json_value(payload), exchange_ts_us)
             }
             Err(_) => (self.protocol.handle_json_parse_failure(raw), None),
         };
 
+        let publish_intent_complete_mono_us = self.clock.monotonic_us();
+        let apply_complete_mono_us =
+            publish_intent_complete_mono_us.saturating_sub(report.apply_to_publish_intent_us);
         let observation = LatencyObservation {
             recv_ts_us,
             exchange_ts_us,
             socket_receive_mono_us,
             decode_complete_mono_us,
-            apply_complete_mono_us: self.clock.monotonic_us(),
+            apply_complete_mono_us,
+            publish_intent_complete_mono_us,
             dispositions: report.dispositions.len(),
         };
         self.flush_resync_requests();
         self.protocol.observe_latency(&observation);
+        if let Some(metrics) = &self.metrics {
+            metrics.observe_latency(&observation);
+        }
         self.latency.observe(observation);
     }
 
@@ -874,6 +929,9 @@ where
             if let Err(error) = sender.send(request) {
                 self.protocol.record_resync_delivery_failure();
                 tracing::warn!(
+                    component = "resync",
+                    source = "clob_market",
+                    event_type = "resync_delivery_failed",
                     asset_id = %error.0.asset_id,
                     market = %error.0.market,
                     "T2.3 resync request receiver is closed"
