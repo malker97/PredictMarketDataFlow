@@ -75,17 +75,14 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3c | 4b0dfbe | periodic REST audit；WS hash lineage；generation-gated 主动恢复 |
 | T3.5a | ecc561f | dashboard 双侧 trust gate；canonical depth；catalog/selection 竞态修复 |
 | T3.2d | eadfd9e | soak 绑定 marketdata process/release continuity；daily journal 永久 breach latch |
+| T1.3g | （本提交） | resync equal-cutoff 保留 proof-carrying WS lineage；REST prefix 不再误判 DRIFT |
 
 ### 进行中
-- **T1.3g**：strict soak round 204 在同一 BTC market 的两个 outcome 记录 raw `DRIFT=2`。
-  RCA 已证明 mirror 的 equal-cutoff + buffered replay 正确，REST 当时返回同 timestamp 的历史
-  WS 前缀；缺陷是 resync snapshot 清空 cutoff hash lineage，validator 因无法证明
-  `REFERENCE_STALE` 而误记 `DRIFT`。修复 pending，且阻塞新的 strict 24h 窗口。卡：
-  `docs/tasks/T1.3g-resync-cutoff-lineage.md`。
 - **T3.2c**：当前窗口从 `2026-07-24T13:52:41Z` 开始并绑定 run
   `1784901161061-33098` / MainPID 33098，continuity 仍有效，但累计
-  `non_resync_true_drift_count=2`，已按 strict 标准永久不合格。服务可继续用于观察；必须先完成
-  T1.3g、统一部署并归档当前产物，再重新起算 24h。卡：
+  `non_resync_true_drift_count=2`，已按 strict 标准永久不合格。T1.3g 本地修复、232 个 Rust
+  tests、贯通测试、录制回放与离线门禁均全绿；待批准后统一部署，归档当前产物并重新起算
+  24h。卡：
   `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
@@ -137,19 +134,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T1.3g resync cutoff lineage**：equal-cutoff recovery 正确 replay 到最新 WS 状态，但
-   snapshot origin 清空已由 buffered WS hash 证明的 cutoff anchor，validator/REST audit 无法把
-   同 timestamp 旧 REST hash 识别为严格 prior state。当前 soak 已因此误记 raw DRIFT=2；修复
-   必须保留 proof-carrying lineage，不能宽泛放松 same-timestamp mismatch 分类。
-2. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+1. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-3. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+2. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-4. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+3. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-5. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+4. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）

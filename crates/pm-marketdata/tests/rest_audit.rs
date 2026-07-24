@@ -13,7 +13,9 @@ use pm_marketdata::{
     RestAuditWorker, RestBookClient, RestBookPayload, RestClientError, RestRateLimit,
     RestRequestPacer, ResyncTrigger, SharedBookSet, SharedConnectionState, WsCommand,
 };
-use pm_orderbook::{generate_orderbook_summary_hash, ApplyOutcome, SyncState, SyncStateKind};
+use pm_orderbook::{
+    generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
+};
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch, Semaphore};
 
@@ -301,7 +303,7 @@ async fn prior_same_timestamp_ws_hash_is_reference_stale_not_a_rollback() {
 }
 
 #[tokio::test]
-async fn captured_10ba_to_e042_sequence_keeps_the_later_ws_state() {
+async fn captured_equal_cutoff_resync_is_reference_stale_without_repair() {
     let fixture: SameTimestampPrefixFixture =
         serde_json::from_str(include_str!("fixtures/same-timestamp-rest-prefix.json"))
             .expect("captured prefix fixture must decode");
@@ -324,7 +326,7 @@ async fn captured_10ba_to_e042_sequence_keeps_the_later_ws_state() {
     );
 
     let mut base = fixture.rest.clone();
-    base.timestamp = fixture.pre_timestamp;
+    base.timestamp = fixture.pre_timestamp.clone();
     base.asks
         .iter_mut()
         .find(|level| level.price == price("0.99"))
@@ -361,14 +363,16 @@ async fn captured_10ba_to_e042_sequence_keeps_the_later_ws_state() {
             }],
             timestamp: fixture.rest.timestamp.clone(),
         };
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync(&fixture.pre_timestamp)
+            .expect("same-session recovery must begin");
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
         assert!(matches!(
-            book.apply_price_change_checked(&first),
-            ApplyOutcome::Applied { verified: true, .. }
+            book.complete_resync(&fixture.rest),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
         ));
-        assert!(matches!(
-            book.apply_price_change_checked(&second),
-            ApplyOutcome::Applied { verified: true, .. }
-        ));
+        assert_eq!(book.calculate_hash().unwrap(), fixture.mirror_hash);
         assert_eq!(
             book.verified_ws_hash_chain()
                 .iter()
@@ -393,6 +397,8 @@ async fn captured_10ba_to_e042_sequence_keeps_the_later_ws_state() {
     let report = task.await.unwrap();
 
     assert!(report.reference_stale >= 1);
+    assert_eq!(report.persistent_mismatch, 0);
+    assert_eq!(report.repair_requested, 0);
     assert!(resync.try_recv().is_err());
     assert!(commands.try_recv().is_err());
     let guard = books.read();

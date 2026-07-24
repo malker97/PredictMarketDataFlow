@@ -1633,23 +1633,29 @@ impl OrderBook {
                         == Some(Ordering::Equal)
             )
         });
-        let equal_cutoff = self
-            .resync_events
-            .iter()
-            .enumerate()
-            .filter_map(|(index, event)| {
-                let BufferedResyncEvent::PriceChange(event) = event else {
-                    return None;
-                };
-                (compare_timestamps(&event.timestamp, &snapshot_timestamp) == Some(Ordering::Equal)
-                    && price_change_hash_for_asset(event, &self.asset_id) == Some(snapshot_hash))
-                .then_some(index)
+        let verified_equal_cutoff = (!self.resync_replay_proof_invalidated)
+            .then(|| {
+                self.resync_events
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| {
+                        let BufferedResyncEvent::PriceChange(event) = event else {
+                            return None;
+                        };
+                        (compare_timestamps(&event.timestamp, &snapshot_timestamp)
+                            == Some(Ordering::Equal)
+                            && price_change_hash_for_asset(event, &self.asset_id)
+                                == Some(snapshot_hash))
+                        .then_some(index)
+                    })
+                    .next_back()
             })
-            .next_back();
+            .flatten();
         let snapshot_at_observed_floor = observed_relation == Some(Some(Ordering::Equal));
         let snapshot_matches_observed_hash = snapshot_at_observed_floor
             && self.resync_observed_hash.as_deref() == Some(snapshot_hash);
-        let observed_floor_is_proved = snapshot_matches_observed_hash || equal_cutoff.is_some();
+        let observed_floor_is_proved =
+            snapshot_matches_observed_hash || verified_equal_cutoff.is_some();
         let epoch_is_incomparable = epoch_relation == Some(None);
         if epoch_is_incomparable
             || has_unknown_order
@@ -1658,7 +1664,7 @@ impl OrderBook {
                 && snapshot_at_observed_floor
                 && !observed_floor_is_proved)
             || (has_equal_delta
-                && equal_cutoff.is_none()
+                && verified_equal_cutoff.is_none()
                 && !snapshot_matches_observed_hash
                 && rollback_replay_target.is_none())
         {
@@ -1673,6 +1679,16 @@ impl OrderBook {
             };
         }
 
+        // Snapshot self-verification turns the matching buffered current-session WS hash into a
+        // lineage anchor. Snapshot origin alone never enters the WS chain.
+        if verified_equal_cutoff.is_some() {
+            debug_assert!(self.verified_ws_hash_chain.is_empty());
+            self.verified_ws_hash_chain.push_back(VerifiedWsHashEntry {
+                timestamp: snapshot_timestamp.clone(),
+                hash: snapshot_hash.to_owned(),
+            });
+        }
+
         let buffered = std::mem::take(&mut self.resync_events);
         for (index, event) in buffered.iter().enumerate() {
             let replay_outcome = match event {
@@ -1681,7 +1697,7 @@ impl OrderBook {
                     continue;
                 }
                 BufferedResyncEvent::PriceChange(event) => {
-                    if let Some(cutoff) = equal_cutoff {
+                    if let Some(cutoff) = verified_equal_cutoff {
                         if index <= cutoff {
                             continue;
                         }
@@ -2384,6 +2400,32 @@ mod tests {
         book.timestamp = Some(event.timestamp.clone());
     }
 
+    fn equal_cutoff_fixture() -> (
+        OrderBookResponse,
+        PriceChangeEvent,
+        PriceChangeEvent,
+        OrderBookResponse,
+        String,
+    ) {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&initial);
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &first);
+        let first_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(first_hash.clone());
+        let mut second = change("110", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &second);
+        let second_hash = authority.calculate_hash().unwrap();
+        second.price_changes[0].hash = Some(second_hash.clone());
+
+        let mut after_first = initial.clone();
+        after_first.timestamp = "110".to_owned();
+        after_first.bids = vec![level("0.4", "11"), level("0.3", "10")];
+        after_first.hash = first_hash;
+
+        (initial, first, second, after_first, second_hash)
+    }
+
     fn complete_pending_batch() -> OrderBook {
         let snapshot = signed_snapshot(
             "100",
@@ -2507,6 +2549,7 @@ mod tests {
         assert_eq!(view.last_verified_hash(), snapshot.hash);
         assert_eq!(view.best_bid(), Some(level("0.4", "20")));
         assert_eq!(view.best_ask(), Some(level("0.6", "30")));
+        assert!(book.verified_ws_hash_chain().is_empty());
         assert_eq!(book.counters().hash_verifications_succeeded, 1);
     }
 
@@ -3663,7 +3706,7 @@ mod tests {
         caught_up.bids = vec![level("0.9", "999"), level("0.4", "40")];
         caught_up.hash = generate_orderbook_summary_hash(&caught_up).unwrap();
         let mut book = OrderBook::from_book_snapshot(&initial);
-        book.mark_dirty(DirtyReason::Disconnected);
+        book.mark_dirty(DirtyReason::ExternalMark);
         book.begin_resync("100").unwrap();
 
         let _ = book.apply_price_change_checked(&change(
@@ -3691,6 +3734,7 @@ mod tests {
                 ..
             }
         ));
+        assert!(book.verified_ws_hash_chain().is_empty());
         book.begin_resync("110").unwrap();
         assert!(matches!(
             book.complete_resync(&caught_up),
@@ -3698,28 +3742,23 @@ mod tests {
         ));
         assert_eq!(book.best_bid(), Some(level("0.9", "999")));
         assert_eq!(book.resync_buffered_delta_count(), 0);
+        assert_eq!(
+            book.verified_ws_hash_chain(),
+            &VecDeque::from([VerifiedWsHashEntry {
+                timestamp: "110".to_owned(),
+                hash: caught_up.hash.clone(),
+            }])
+        );
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &recovery.hash, &caught_up.hash));
     }
 
     #[test]
     fn resync_equal_timestamp_hash_cutoff_replays_only_later_batches() {
-        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
-        let mut authority = OrderBook::from_book_snapshot(&initial);
-        let mut first = change("110", "0.4", "11", Side::Buy, None);
-        apply_unchecked(&mut authority, &first);
-        let first_hash = authority.calculate_hash().unwrap();
-        first.price_changes[0].hash = Some(first_hash.clone());
-        let mut second = change("110", "0.5", "12", Side::Buy, None);
-        apply_unchecked(&mut authority, &second);
-        let second_hash = authority.calculate_hash().unwrap();
-        second.price_changes[0].hash = Some(second_hash.clone());
-
-        let mut after_first = initial.clone();
-        after_first.timestamp = "110".to_owned();
-        after_first.bids = vec![level("0.4", "11"), level("0.3", "10")];
-        after_first.hash = first_hash;
+        let (initial, first, second, after_first, second_hash) = equal_cutoff_fixture();
+        let first_hash = after_first.hash.clone();
 
         let mut book = OrderBook::from_book_snapshot(&initial);
-        book.mark_dirty(DirtyReason::Disconnected);
+        book.mark_dirty(DirtyReason::ExternalMark);
         book.begin_resync("100").unwrap();
         let _ = book.apply_price_change_checked(&first);
         let _ = book.apply_price_change_checked(&second);
@@ -3734,6 +3773,163 @@ mod tests {
         assert!(book.sync_state().is_synced());
         assert_eq!(book.calculate_hash().unwrap(), second_hash);
         assert_eq!(book.best_bid(), Some(level("0.5", "12")));
+        assert_eq!(
+            book.verified_ws_hash_chain(),
+            &VecDeque::from([
+                VerifiedWsHashEntry {
+                    timestamp: "110".to_owned(),
+                    hash: after_first.hash,
+                },
+                VerifiedWsHashEntry {
+                    timestamp: "110".to_owned(),
+                    hash: second_hash.clone(),
+                },
+            ])
+        );
+        assert!(book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+    }
+
+    #[test]
+    fn invalidated_equal_cutoff_proof_cannot_seed_ws_lineage() {
+        let (initial, first, second, after_first, second_hash) = equal_cutoff_fixture();
+        let first_hash = after_first.hash.clone();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        book.invalidate_resync_replay_proof();
+        book.begin_resync("110").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&after_first),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert!(book.verified_ws_hash_chain().is_empty());
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+    }
+
+    #[test]
+    fn disconnected_session_ws_lineage_cannot_authorize_rest_cutoff() {
+        let (initial, first, second, after_first, second_hash) = equal_cutoff_fixture();
+        let first_hash = after_first.hash.clone();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        assert!(matches!(
+            book.apply_price_change_checked(&first),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(matches!(
+            book.apply_price_change_checked(&second),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+
+        book.mark_dirty_preserving_verified_floor(DirtyReason::Disconnected);
+        book.begin_resync("110").unwrap();
+        assert!(matches!(
+            book.complete_resync(&after_first),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert!(book.verified_ws_hash_chain().is_empty());
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+    }
+
+    #[test]
+    fn post_overflow_equal_cutoff_cannot_seed_ws_lineage() {
+        let (initial, first, second, after_first, second_hash) = equal_cutoff_fixture();
+        let first_hash = after_first.hash.clone();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("100").unwrap();
+        for _ in 0..RESYNC_DELTA_BUFFER_CAPACITY {
+            let _ = book.apply_price_change_checked(&change(
+                "105",
+                "0.35",
+                "10",
+                Side::Buy,
+                Some("buffered"),
+            ));
+        }
+        assert!(matches!(
+            book.apply_price_change_checked(&change(
+                "105",
+                "0.35",
+                "10",
+                Side::Buy,
+                Some("overflow"),
+            )),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::ResyncBufferOverflow { .. }
+            }
+        ));
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        book.begin_resync("110").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&after_first),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                ..
+            }
+        ));
+        assert!(book.verified_ws_hash_chain().is_empty());
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
+    }
+
+    #[test]
+    fn bad_snapshot_hash_cannot_seed_equal_cutoff_lineage() {
+        let (initial, first, second, mut after_first, second_hash) = equal_cutoff_fixture();
+        let first_hash = after_first.hash.clone();
+        after_first.hash = "bad-snapshot-hash".to_owned();
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        book.begin_resync("110").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&after_first),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::HashMismatch { .. },
+                ..
+            }
+        ));
+        assert!(book.verified_ws_hash_chain().is_empty());
+        assert!(!book.rest_hash_is_prior_verified_ws_state("110", &first_hash, &second_hash));
     }
 
     #[test]
@@ -4219,7 +4415,7 @@ mod tests {
         second.price_changes[0].hash = Some(final_hash.clone());
 
         let mut book = OrderBook::from_book_snapshot(&initial);
-        book.mark_dirty(DirtyReason::Disconnected);
+        book.mark_dirty(DirtyReason::ExternalMark);
         let _ = book.apply_price_change_checked(&cutoff);
         assert!(book.observe_last_trade_price(&last_trade_event("0.82", "105")));
         let _ = book.apply_price_change_checked(&first);

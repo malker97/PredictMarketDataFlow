@@ -159,7 +159,10 @@ publisher 只从 `SyncState::Synced` 构造 snapshot；Pending/Dirty/Resyncing p
 非空时每项 timestamp 必须等于 snapshot timestamp、hash 必须是小写 SHA-1、相邻项不得
 重复，且链尾必须等于 `last_verified_hash`；任一不变量失败都必须 fail closed。REST 在同一
 timestamp 命中链尾之前的 hash，只能证明 REST 是已验证 WS 历史前缀，不得据此回滚 mirror。
-完整 snapshot 或连接连续性断裂会清空该链。
+普通 REST/WS snapshot 或连接连续性断裂会清空该链。唯一例外是 current-session recovery
+buffer 未失效、且 buffered WS hash 与自验通过的 REST snapshot 在同一 timestamp 精确命中
+equal-cutoff：此时该 cutoff 可作为已验证 WS lineage anchor，之后成功 replay 的 delta 再按
+到达顺序追加。任意 snapshot 本身、失效/溢出的 buffer 或跨 session 事件都不能生成该证明。
 
 ## 健康 HASH
 

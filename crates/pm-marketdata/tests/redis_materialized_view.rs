@@ -17,7 +17,11 @@ use pm_marketdata::{
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
 };
-use serde_json::Value;
+use pm_validator::{
+    ContentComparison, MirrorValidator, RedisViewPayload, RedisViewReadFuture, RedisViewReader,
+    RestBookReadFuture, RestBookReader, ValidatorConfig, Verdict,
+};
+use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -301,6 +305,26 @@ impl RedisViewClient for FakeRedisClient {
     }
 }
 
+#[derive(Clone)]
+struct StaticValidatorRedis(RedisViewPayload);
+
+impl RedisViewReader for StaticValidatorRedis {
+    fn read_view<'a>(&'a self, _asset_id: &'a str) -> RedisViewReadFuture<'a> {
+        let payload = self.0.clone();
+        Box::pin(async move { Ok(payload) })
+    }
+}
+
+#[derive(Clone)]
+struct StaticValidatorRest(OrderBookResponse);
+
+impl RestBookReader for StaticValidatorRest {
+    fn get_book<'a>(&'a self, _asset_id: &'a str) -> RestBookReadFuture<'a> {
+        let book = self.0.clone();
+        Box::pin(async move { Ok(book) })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BlockingRedisClient {
     inner: FakeRedisClient,
@@ -522,6 +546,138 @@ async fn zero_top_ttl_preserves_persistent_top_writes() {
         .catalog_writes()
         .iter()
         .all(|write| write.ttl_seconds.is_none()));
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn equal_cutoff_lineage_materializes_and_validates_reference_stale() {
+    let exchange_timestamp = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let initial_timestamp = exchange_timestamp.saturating_sub(1).to_string();
+    let current_timestamp = exchange_timestamp.to_string();
+    let initial = signed_snapshot(YES_ASSET, &initial_timestamp, "0.4");
+    let mut after_first = initial.clone();
+    after_first.timestamp = current_timestamp.clone();
+    after_first.bids[0].size = size("13");
+    after_first.hash = generate_orderbook_summary_hash(&after_first).unwrap();
+    let mut final_state = after_first.clone();
+    final_state.asks[0].size = size("10.5");
+    final_state.hash = generate_orderbook_summary_hash(&final_state).unwrap();
+
+    let first = PriceChangeEvent {
+        market: CONDITION.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: YES_ASSET.to_owned(),
+            price: price("0.4"),
+            size: size("13"),
+            side: Side::Buy,
+            hash: Some(after_first.hash.clone()),
+            best_bid: Some(price("0.4")),
+            best_ask: Some(price("0.7")),
+        }],
+        timestamp: current_timestamp.clone(),
+    };
+    let second = PriceChangeEvent {
+        market: CONDITION.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: YES_ASSET.to_owned(),
+            price: price("0.7"),
+            size: size("10.5"),
+            side: Side::Sell,
+            hash: Some(final_state.hash.clone()),
+            best_bid: Some(price("0.4")),
+            best_ask: Some(price("0.7")),
+        }],
+        timestamp: current_timestamp.clone(),
+    };
+
+    let books = shared_books();
+    {
+        let mut guard = books.write();
+        let book = guard.get_mut(YES_ASSET).unwrap();
+        assert!(matches!(
+            book.complete_resync(&initial),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync(&initial_timestamp).unwrap();
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        assert!(matches!(
+            book.complete_resync(&after_first),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), final_state.hash);
+    }
+
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, test_config()).unwrap();
+    let snapshot_key = asset_snapshot_key(YES_ASSET);
+    fake.wait_until(|state| state.snapshots.contains_key(&snapshot_key))
+        .await;
+    let write = fake
+        .asset_writes_for(&asset_top_key(YES_ASSET))
+        .last()
+        .cloned()
+        .expect("synced asset write must be materialized");
+    let snapshot_json = write
+        .snapshot
+        .expect("synced write must contain a snapshot")
+        .json;
+    let snapshot: Value = serde_json::from_str(&snapshot_json).unwrap();
+    assert_eq!(snapshot["last_verified_hash"], final_state.hash);
+    assert_eq!(
+        snapshot["verified_ws_hash_chain"],
+        json!([
+            {"timestamp": current_timestamp, "hash": after_first.hash},
+            {"timestamp": current_timestamp, "hash": final_state.hash},
+        ])
+    );
+
+    let published_at_ms = serde_json::from_str::<Value>(&write.top_json).unwrap()
+        ["published_at_ms"]
+        .as_u64()
+        .unwrap();
+    let validator = MirrorValidator::new(
+        StaticValidatorRedis(RedisViewPayload {
+            top_json: Some(write.top_json),
+            snapshot_json: Some(snapshot_json),
+        }),
+        StaticValidatorRest(after_first.clone()),
+        ValidatorConfig {
+            exchange_freshness_limit: Duration::from_secs(60),
+            publication_freshness_limit: Duration::from_secs(60),
+            race_tolerance: Duration::from_millis(200),
+        },
+    )
+    .unwrap();
+    let inspection = validator.inspect_asset_at(YES_ASSET, published_at_ms).await;
+    assert_eq!(inspection.outcome.verdict, Verdict::ReferenceStale);
+    assert_eq!(
+        inspection.outcome.content_comparison,
+        ContentComparison::ReferenceStale
+    );
+    assert!(inspection
+        .outcome
+        .reason_codes
+        .iter()
+        .any(|reason| reason == "rest_hash_matches_prior_verified_ws_state"));
+    assert_eq!(
+        inspection
+            .view_snapshot
+            .expect("validator must decode the materialized snapshot")
+            .verified_ws_hash_chain
+            .iter()
+            .map(|entry| entry.hash.as_str())
+            .collect::<Vec<_>>(),
+        vec![after_first.hash.as_str(), final_state.hash.as_str()]
+    );
+
     shutdown(handle, task).await;
 }
 

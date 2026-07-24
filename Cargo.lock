@@ -683,6 +683,7 @@ dependencies = [
  "futures-util",
  "pm-core",
  "pm-orderbook",
+ "pm-validator",
  "redis",
  "reqwest",
  "serde",
