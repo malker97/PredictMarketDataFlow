@@ -614,6 +614,7 @@ pub struct OrderBook {
     resync_observed_watermark: Option<String>,
     resync_observed_hash: Option<String>,
     resync_floor_requires_proof: bool,
+    resync_replay_proof_invalidated: bool,
     resync_tick_size_fence: Option<ResyncTickSizeFence>,
     last_event_hash: Option<String>,
     bids: BTreeMap<Price, Size>,
@@ -641,6 +642,7 @@ impl Default for OrderBook {
             resync_observed_watermark: None,
             resync_observed_hash: None,
             resync_floor_requires_proof: false,
+            resync_replay_proof_invalidated: false,
             resync_tick_size_fence: None,
             last_event_hash: None,
             bids: BTreeMap::new(),
@@ -1054,6 +1056,9 @@ impl OrderBook {
     /// Re-marking an already Dirty book preserves the original reason and start time, so metrics
     /// measure one continuous unsafe interval and root-cause evidence is not overwritten.
     pub fn mark_dirty(&mut self, reason: DirtyReason) {
+        if matches!(&reason, DirtyReason::Disconnected) {
+            self.invalidate_resync_replay_proof();
+        }
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
             return;
         }
@@ -1079,6 +1084,15 @@ impl OrderBook {
             reason,
             since: Instant::now(),
         };
+    }
+
+    /// Invalidates proof that the current recovery queue continuously covers an older snapshot.
+    ///
+    /// Transport/session gaps and unparseable targeted frames must call this even if the book is
+    /// already Dirty. Later deltas cannot repair an unknown gap; only a normally covering verified
+    /// snapshot can clear the invalidation fence.
+    pub fn invalidate_resync_replay_proof(&mut self) {
+        self.resync_replay_proof_invalidated = true;
     }
 
     /// Starts a controlled resync from Dirty.
@@ -1108,11 +1122,13 @@ impl OrderBook {
 
     /// Completes a controlled rebase by installing and verifying one full snapshot.
     ///
-    /// A numeric or canonical ISO-8601 epoch acts as a lower timestamp bound. After snapshot hash
-    /// verification, buffered deltas at the same or a later timestamp replay in arrival order;
-    /// equal timestamps cannot be treated as already covered because they may contain distinct
-    /// hashes. An incomplete replay tail remains fail-closed Pending for the normal batch finalizer.
-    /// Hash mismatch, missing hash, or incomplete metadata transitions to Dirty.
+    /// A numeric or canonical ISO-8601 epoch normally acts as a lower timestamp bound. A verified
+    /// older snapshot may be used only when the complete recovery buffer cryptographically proves
+    /// the exact observed `(timestamp, hash)` after replay. Buffered deltas at the same or a later
+    /// timestamp replay in arrival order; equal timestamps cannot be treated as already covered
+    /// because they may contain distinct hashes. Ordinary replay tails remain fail-closed Pending,
+    /// while the older-snapshot exception must settle directly to Synced. Hash mismatch, missing
+    /// hash, incomplete metadata, or incomplete proof transitions to Dirty.
     pub fn complete_resync(
         &mut self,
         snapshot: &(impl BookSnapshot + ?Sized),
@@ -1349,7 +1365,30 @@ impl OrderBook {
         };
         let epoch_relation =
             (!epoch.is_empty()).then(|| compare_timestamps(snapshot.timestamp(), &epoch));
-        if epoch_relation == Some(Some(Ordering::Less)) {
+        let snapshot_precedes_epoch = epoch_relation == Some(Some(Ordering::Less));
+        let rollback_replay_target = snapshot_precedes_epoch
+            .then(|| {
+                let watermark = self.resync_observed_watermark.as_deref()?;
+                let expected_hash = self.resync_observed_hash.as_deref()?;
+                if !self.resync_floor_requires_proof
+                    || self.resync_replay_proof_invalidated
+                    || compare_timestamps(watermark, &epoch) != Some(Ordering::Equal)
+                    || !self.resync_events.iter().any(|event| {
+                        matches!(
+                            event,
+                            BufferedResyncEvent::PriceChange(event)
+                                if event.timestamp == watermark
+                                    && price_change_hash_for_asset(event, &self.asset_id)
+                                        == Some(expected_hash)
+                        )
+                    })
+                {
+                    return None;
+                }
+                Some((watermark.to_owned(), expected_hash.to_owned()))
+            })
+            .flatten();
+        if snapshot_precedes_epoch && rollback_replay_target.is_none() {
             let reason = DirtyReason::SnapshotRollback {
                 current_timestamp: epoch,
                 snapshot_timestamp: snapshot.timestamp().to_owned(),
@@ -1456,7 +1495,10 @@ impl OrderBook {
             || (self.resync_floor_requires_proof
                 && snapshot_at_observed_floor
                 && !observed_floor_is_proved)
-            || (has_equal_delta && equal_cutoff.is_none() && !snapshot_matches_observed_hash)
+            || (has_equal_delta
+                && equal_cutoff.is_none()
+                && !snapshot_matches_observed_hash
+                && rollback_replay_target.is_none())
         {
             self.counters.unverified_events += 1;
             self.mark_dirty(DirtyReason::AmbiguousResyncCutoff {
@@ -1508,6 +1550,11 @@ impl OrderBook {
             }
         }
 
+        if rollback_replay_target.is_some() && matches!(self.sync_state, SyncState::Pending { .. })
+        {
+            let _ = self.settle_pending_batch();
+        }
+
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
             self.resync_events = buffered;
             return ApplyOutcome::Applied {
@@ -1516,9 +1563,31 @@ impl OrderBook {
             };
         }
 
+        if let Some((target_timestamp, target_hash)) = &rollback_replay_target {
+            let proof_matches = self.timestamp.as_deref() == Some(target_timestamp.as_str())
+                && matches!(
+                    &self.sync_state,
+                    SyncState::Synced { last_verified_hash }
+                        if last_verified_hash == target_hash
+                );
+            if !proof_matches {
+                self.counters.unverified_events += 1;
+                self.mark_dirty(DirtyReason::AmbiguousResyncCutoff {
+                    snapshot_timestamp,
+                    snapshot_hash: snapshot_hash.to_owned(),
+                });
+                self.resync_events = buffered;
+                return ApplyOutcome::Applied {
+                    levels: snapshot_levels,
+                    verified: false,
+                };
+            }
+        }
+
         self.resync_observed_watermark = None;
         self.resync_observed_hash = None;
         self.resync_floor_requires_proof = false;
+        self.resync_replay_proof_invalidated = false;
         self.resync_tick_size_fence = None;
         ApplyOutcome::Applied {
             levels: snapshot_levels,
@@ -1539,6 +1608,7 @@ impl OrderBook {
     }
 
     fn merge_resync_fence(&mut self, candidate: &Self) {
+        self.resync_replay_proof_invalidated |= candidate.resync_replay_proof_invalidated;
         let Some(candidate_watermark) = candidate.resync_observed_watermark.as_deref() else {
             return;
         };
@@ -1755,6 +1825,7 @@ impl OrderBook {
             self.counters.rejected_events += 1;
             let retained_last_trade = latest_buffered_last_trade(&self.resync_events);
             self.resync_events.clear();
+            self.resync_replay_proof_invalidated = true;
             if let Some(event) = retained_last_trade {
                 self.resync_events
                     .push_back(BufferedResyncEvent::LastTradePrice(event));
@@ -1782,6 +1853,7 @@ impl OrderBook {
                 .clone()
                 .unwrap_or_else(|| self.timestamp.clone().unwrap_or_default());
             self.resync_events.clear();
+            self.resync_replay_proof_invalidated = true;
             self.resync_events
                 .push_back(BufferedResyncEvent::LastTradePrice(event.clone()));
             self.mark_dirty(DirtyReason::ResyncBufferOverflow {
@@ -2975,6 +3047,207 @@ mod tests {
     }
 
     #[test]
+    fn older_snapshot_recovers_new_book_when_buffer_proves_latest_watermark() {
+        let baseline = signed_snapshot("1000", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&baseline);
+        let mut same_timestamp = change("1000", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &same_timestamp);
+        same_timestamp.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        let mut latest = change("1001", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &latest);
+        let latest_hash = authority.calculate_hash().unwrap();
+        latest.price_changes[0].hash = Some(latest_hash.clone());
+
+        let mut book = OrderBook::new("asset-a", "market-a");
+        for event in [&same_timestamp, &latest] {
+            assert!(matches!(
+                book.apply_price_change_checked(event),
+                ApplyOutcome::Rejected {
+                    reason: ApplyRejection::NotSynced {
+                        current: SyncStateKind::Resyncing
+                    }
+                }
+            ));
+        }
+        assert_eq!(book.resync_observed_watermark(), Some("1001"));
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("1001").unwrap();
+
+        assert_eq!(
+            book.complete_resync(&baseline).unwrap(),
+            ApplyOutcome::Applied {
+                levels: 2,
+                verified: true
+            }
+        );
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.timestamp(), Some("1001"));
+        assert_eq!(book.calculate_hash().unwrap(), latest_hash);
+        assert_eq!(book.resync_buffered_delta_count(), 0);
+        assert_eq!(book.resync_observed_watermark(), None);
+    }
+
+    #[test]
+    fn older_snapshot_settles_a_complete_same_timestamp_buffer_for_proof() {
+        let baseline = signed_snapshot("1000", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&baseline);
+        let mut first = change("1001", "0.4", "11", Side::Buy, None);
+        let mut second = change("1001", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash.clone());
+
+        let mut book = OrderBook::new("asset-a", "market-a");
+        let _ = book.apply_price_change_checked(&first);
+        let _ = book.apply_price_change_checked(&second);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("1001").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&baseline),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.timestamp(), Some("1001"));
+        assert_eq!(book.calculate_hash().unwrap(), final_hash);
+    }
+
+    #[test]
+    fn older_snapshot_without_final_buffer_hash_remains_a_rollback() {
+        let baseline = signed_snapshot("1000", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::new("asset-a", "market-a");
+        let missing_proof = change("1001", "0.4", "11", Side::Buy, None);
+        let _ = book.apply_price_change_checked(&missing_proof);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("1001").unwrap();
+
+        assert_eq!(
+            book.complete_resync(&baseline).unwrap(),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            }
+        );
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        assert_eq!(book.resync_observed_watermark(), Some("1001"));
+    }
+
+    #[test]
+    fn older_snapshot_failed_proof_preserves_buffer_and_fence() {
+        let baseline = signed_snapshot("1000", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::new("asset-a", "market-a");
+        let wrong = change("1001", "0.4", "11", Side::Buy, Some("wrong-final-hash"));
+        let _ = book.apply_price_change_checked(&wrong);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("1001").unwrap();
+
+        assert!(matches!(
+            book.complete_resync(&baseline),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::HashMismatch { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        assert_eq!(book.resync_observed_watermark(), Some("1001"));
+    }
+
+    #[test]
+    fn older_snapshot_cannot_use_a_post_overflow_buffer_as_complete_proof() {
+        let baseline = signed_snapshot("0", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::new("asset-a", "market-a");
+        for offset in 0..RESYNC_DELTA_BUFFER_CAPACITY {
+            let _ = book.apply_price_change_checked(&change(
+                &(offset + 1).to_string(),
+                "0.4",
+                "11",
+                Side::Buy,
+                Some("buffered-hash"),
+            ));
+        }
+        assert!(matches!(
+            book.apply_price_change_checked(&change(
+                &(RESYNC_DELTA_BUFFER_CAPACITY + 1).to_string(),
+                "0.5",
+                "12",
+                Side::Buy,
+                Some("overflow-hash"),
+            )),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::ResyncBufferOverflow { .. }
+            }
+        ));
+        let proof_after_loss = change(
+            &(RESYNC_DELTA_BUFFER_CAPACITY + 2).to_string(),
+            "0.6",
+            "13",
+            Side::Buy,
+            Some("post-overflow-proof"),
+        );
+        let _ = book.apply_price_change_checked(&proof_after_loss);
+        let floor = book.resync_observed_watermark().unwrap().to_owned();
+        book.begin_resync(floor).unwrap();
+
+        assert_eq!(
+            book.complete_resync(&baseline).unwrap(),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            }
+        );
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+    }
+
+    #[test]
+    fn continuity_gap_invalidates_buffered_rollback_proof_even_while_dirty() {
+        let baseline = signed_snapshot("1000", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&baseline);
+        let mut latest = change("1001", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &latest);
+        latest.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+
+        let mut book = OrderBook::new("asset-a", "market-a");
+        book.mark_dirty(DirtyReason::ExternalMark);
+        assert!(matches!(
+            book.apply_price_change_checked(&latest),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Dirty
+                }
+            }
+        ));
+        assert_eq!(book.resync_observed_watermark(), Some("1001"));
+
+        // The book is already Dirty, so this specifically guards against an early-return that
+        // preserves a proof gathered before the transport gap.
+        book.mark_dirty(DirtyReason::Disconnected);
+        book.begin_resync("1001").unwrap();
+
+        assert_eq!(
+            book.complete_resync(&baseline).unwrap(),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            }
+        );
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        assert_eq!(book.resync_observed_watermark(), Some("1001"));
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::SnapshotRollback { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn incomparable_resync_epoch_never_accepts_a_verified_snapshot() {
         let initial = signed_snapshot(
             "opaque-a",
@@ -3086,7 +3359,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_watermark_advances_snapshot_floor_before_resync_starts() {
+    fn disconnected_watermark_rejects_an_older_snapshot_before_proof_replay() {
         let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
         let old = signed_snapshot("149", vec![level("0.4", "40")], vec![level("0.6", "60")]);
         let mut book = OrderBook::from_book_snapshot(&initial);
@@ -3116,6 +3389,15 @@ mod tests {
                 reason: ApplyRejection::SnapshotRollback
             }
         );
+        assert!(matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::SnapshotRollback { .. },
+                ..
+            }
+        ));
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        assert_eq!(book.resync_observed_watermark(), Some("150"));
     }
 
     #[test]

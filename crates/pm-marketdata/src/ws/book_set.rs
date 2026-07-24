@@ -231,6 +231,17 @@ impl BookSet {
         affected
     }
 
+    /// Invalidates replay coverage and marks every configured book dirty.
+    pub fn mark_all_dirty_after_continuity_gap(&mut self, reason: DirtyReason) -> Vec<String> {
+        let mut affected = Vec::with_capacity(self.books.len());
+        for (asset_id, book) in &mut self.books {
+            book.invalidate_resync_replay_proof();
+            book.mark_dirty(reason.clone());
+            affected.push(asset_id.clone());
+        }
+        affected
+    }
+
     /// Marks the configured subset dirty and returns asset ids that had a mapping.
     pub fn mark_assets_dirty<I>(&mut self, asset_ids: I, reason: DirtyReason) -> Vec<String>
     where
@@ -241,6 +252,28 @@ impl BookSet {
         for asset_id in asset_ids {
             let asset_id = asset_id.as_ref();
             if let Some(book) = self.books.get_mut(asset_id) {
+                book.mark_dirty(reason.clone());
+                affected.insert(asset_id.to_owned());
+            }
+        }
+        affected.into_iter().collect()
+    }
+
+    /// Invalidates replay coverage and marks the configured subset dirty.
+    pub fn mark_assets_dirty_after_continuity_gap<I>(
+        &mut self,
+        asset_ids: I,
+        reason: DirtyReason,
+    ) -> Vec<String>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let mut affected = BTreeSet::new();
+        for asset_id in asset_ids {
+            let asset_id = asset_id.as_ref();
+            if let Some(book) = self.books.get_mut(asset_id) {
+                book.invalidate_resync_replay_proof();
                 book.mark_dirty(reason.clone());
                 affected.insert(asset_id.to_owned());
             }

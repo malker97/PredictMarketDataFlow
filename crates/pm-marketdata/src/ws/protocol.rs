@@ -631,7 +631,10 @@ impl MarketWsProtocol {
     /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
         self.increment_counter(Counter::WsDisconnects);
-        let affected = self.books.write().mark_all_dirty(DirtyReason::Disconnected);
+        let affected = self
+            .books
+            .write()
+            .mark_all_dirty_after_continuity_gap(DirtyReason::Disconnected);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
         self.connection.on_failure(now)
@@ -675,7 +678,10 @@ impl MarketWsProtocol {
     pub fn handle_json_parse_failure(&mut self, raw: &str) -> FrameReport {
         self.begin_frame_publications();
         let parse_failures = self.increment_counter(Counter::WsParseFailures);
-        let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
+        let affected = self
+            .books
+            .write()
+            .mark_all_dirty_after_continuity_gap(DirtyReason::ExternalMark);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
         if self.should_sample(parse_failures) {
@@ -723,7 +729,10 @@ impl MarketWsProtocol {
     pub fn handle_unsupported_transport_message(&mut self, label: &str) -> FrameReport {
         self.begin_frame_publications();
         let unsupported = self.increment_counter(Counter::WsUnsupportedTransportMessages);
-        let affected = self.books.write().mark_all_dirty(DirtyReason::ExternalMark);
+        let affected = self
+            .books
+            .write()
+            .mark_all_dirty_after_continuity_gap(DirtyReason::ExternalMark);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(
             affected.clone(),
@@ -875,7 +884,10 @@ impl MarketWsProtocol {
                 }
                 let (affected, missing) = {
                     let mut books = self.books.write();
-                    let affected = books.mark_assets_dirty(&targets, DirtyReason::ExternalMark);
+                    let affected = books.mark_assets_dirty_after_continuity_gap(
+                        &targets,
+                        DirtyReason::ExternalMark,
+                    );
                     let missing = targets
                         .iter()
                         .filter(|asset_id| books.get(asset_id).is_none())
@@ -922,6 +934,7 @@ impl MarketWsProtocol {
             let result = match result {
                 Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
                 Err(error) => {
+                    book.invalidate_resync_replay_proof();
                     book.mark_dirty(DirtyReason::ExternalMark);
                     (None, dirty_reason(book), Some(error))
                 }
@@ -963,7 +976,7 @@ impl MarketWsProtocol {
             let affected = {
                 let mut books = self.books.write();
                 let assets = books.assets_for_market(&event.market);
-                books.mark_assets_dirty(assets, DirtyReason::ExternalMark)
+                books.mark_assets_dirty_after_continuity_gap(assets, DirtyReason::ExternalMark)
             };
             self.enqueue_resync_assets(
                 affected.clone(),
@@ -1073,7 +1086,7 @@ impl MarketWsProtocol {
         let mapping_mismatches = self.increment_counter(Counter::WsMappingMismatches);
         self.books
             .write()
-            .mark_assets_dirty([asset_id], DirtyReason::ExternalMark);
+            .mark_assets_dirty_after_continuity_gap([asset_id], DirtyReason::ExternalMark);
         self.notify_asset(asset_id, RedisPublishChange::StateChanged);
         self.enqueue_resync_asset(
             asset_id,
@@ -1173,7 +1186,10 @@ impl MarketWsProtocol {
                 targets.extend(self.books.read().assets_for_market(market));
             }
         }
-        let affected = self.books.write().mark_assets_dirty(targets, reason);
+        let affected = self
+            .books
+            .write()
+            .mark_assets_dirty_after_continuity_gap(targets, reason);
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         affected
     }

@@ -67,11 +67,14 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 | T2.1c | e132e2a | crypto-hourly 可配置 symbol allowlist（部署收窄 BTC/ETH）|
 | T2.4d | 9e24e09 | source-scoped Redis catalog（当前 market/slug/outcome 权威清单）|
 | T3.5 | 870857f | validator inspection + 动态 catalog assets + LAN dashboard |
+| T1.3f | （本提交） | proof-carrying 旧 REST replay；continuity-gap proof invalidation |
 
 ### 进行中
-- **T3.2c**：VM 已部署，BTC/ETH crypto-only 正式 24h 窗口从
-  `2026-07-24T07:49:23Z` 开始。首个 summary 48 checks：raw DRIFT=0、
-  `non_resync_true_drift_count=0`；需持续跑满。卡：
+- **T3.1d**：validator 必须在 VIEW_STALE 时仍做内容比较，并按最新 catalog round 要求
+  100% asset coverage；当前 `soak.pass` 只看 DRIFT=0，尚不足以证明全量 mirror。
+- **T3.2c**：T1.3f 已部署，BTC/ETH crypto-only 正式 24h 窗口从
+  `2026-07-24T08:31:14Z` 重新开始。稳定态为 WS healthy/stable、24 Synced、0 Dirty；需在
+  T3.1d 严格 validator 部署后再次重置并跑满。卡：
   `docs/tasks/T3.2c-crypto-only-soak-v4.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
@@ -94,7 +97,10 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
 - **soak v4（当前）**：BTC/ETH 12 markets / 24 assets，crypto/validator/dashboard active，
   daily-temperature inactive；dashboard `http://192.168.50.110:8080`。不清 Redis，validator/
-  dashboard 只从 source catalog 取资产。正式开始时间见 `~/soak/SOAK-START.txt`。
+  dashboard 只从 source catalog 取资产。T1.3f release 为
+  `/home/zhengmao/releases/polymarket-20260724T082857Z-t13f`，稳定后窗口起点为
+  `2026-07-24T08:31:14Z`；切换前和 warmup 分别归档在
+  `~/soak/pre-t13f-20260724T082857Z/`、`~/soak/warmup-t13f-20260724T083114Z/`。
 - **旧 soak v3**（2026-07-24 03:51 UTC 起，部署前窗口）：systemd 同时运行
   `crypto-hourly` / `daily-temperature`，validator 扫描所有 top key。部署切换后归档，不再作为
   新 24h crypto-only 窗口。
@@ -111,10 +117,14 @@ data/recordings/  真实录制 JSONL（gitignored）；smoke-20260724-crypto-hou
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
 2. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-3. **残余 hash 失配**：同一 25,000 行录制回放为 29（893→190 by T1.3b →67 by T1.1d
-   →29 by T1.3c；T1.3d 不变）；其中 price-change 18、REST snapshot 11、WS snapshot 0。JSONL v1
-   不含 live attempt/apply journal，剩余项不能全部映射回生产 in-flight 区间。
-4. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+3. **validator coverage 缺口**：VIEW_STALE 当前在 REST 自证/full-depth diff 前提前返回，且
+   `soak.pass` 只检查 `non_resync_true_drift_count == 0`；即使存在 Dirty/Race/Unavailable asset
+   也可能 PASS。T3.1d 将增加 stale-independent content result 和严格 catalog round coverage。
+4. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+   旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
+   snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
+   生产 in-flight 区间。
+5. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）

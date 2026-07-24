@@ -16,7 +16,8 @@ use pm_marketdata::{
     WsCommand, WsTransport,
 };
 use pm_orderbook::{
-    generate_orderbook_summary_hash, ApplyOutcome, DirtyReason, SyncState, SyncStateKind,
+    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
+    SyncStateKind,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
@@ -513,6 +514,72 @@ fn unknown_parse_failure_and_mapping_miss_are_counted_and_never_silent() {
     assert_eq!(protocol.counters().unknown_events, 1);
     assert_eq!(protocol.counters().parse_failures, 1);
     assert_eq!(protocol.counters().mapping_misses, 1);
+}
+
+#[test]
+fn targeted_unknown_event_invalidates_buffered_rollback_proof() {
+    let baseline = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.3", "10")],
+        vec![level("0.7", "30")],
+    );
+    let mut latest = baseline.clone();
+    latest.timestamp = "1001".to_owned();
+    latest.bids = vec![level("0.4", "11"), level("0.3", "10")];
+    latest.hash = generate_orderbook_summary_hash(&latest).unwrap();
+    let mut protocol = protocol_with_market();
+    {
+        let mut books = protocol.books_mut();
+        let book = books.get_mut(ASSET_A_YES).expect("target must be mapped");
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let event = PriceChangeEvent {
+            market: MARKET_A.to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: ASSET_A_YES.to_owned(),
+                price: price("0.4"),
+                size: size("11"),
+                side: Side::Buy,
+                hash: Some(latest.hash),
+                best_bid: Some(price("0.4")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: "1001".to_owned(),
+        };
+        assert!(matches!(
+            book.apply_price_change_checked(&event),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::NotSynced {
+                    current: SyncStateKind::Dirty
+                }
+            }
+        ));
+    }
+
+    let report = protocol.handle_json_value(json!({
+        "event_type": "future_increment",
+        "asset_id": ASSET_A_YES,
+        "market": MARKET_A,
+        "price": "0.5"
+    }));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Unknown { affected_assets, .. }]
+            if affected_assets == &vec![ASSET_A_YES.to_owned()]
+    ));
+
+    let mut books = protocol.books_mut();
+    let book = books.get_mut(ASSET_A_YES).expect("target must be mapped");
+    book.begin_resync("1001").unwrap();
+    assert_eq!(
+        book.complete_resync(&baseline).unwrap(),
+        ApplyOutcome::Rejected {
+            reason: ApplyRejection::SnapshotRollback
+        }
+    );
+    assert_eq!(book.resync_buffered_delta_count(), 1);
+    assert_eq!(book.resync_observed_watermark(), Some("1001"));
 }
 
 #[test]
