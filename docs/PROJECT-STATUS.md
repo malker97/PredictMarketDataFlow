@@ -1,6 +1,6 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-24（里程碑 1 数据层收尾阶段）。
+> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-25（里程碑 1 数据层收尾阶段）。
 
 ## 1. 背景与目标
 从零重构 Polymarket 毫秒级套利的市场数据基础设施。旧系统（AWS Ireland `/data/projects/`，Python runtime + Rust executor + Redis）的根本问题：**没有做到真正的 mirror orderbook**——WS 事件写 Redis 再读回算信号，靠 30s/120s 轮询事后发现漂移，Redis 在热路径上，效率低；hash 从不校验；漂移从不自动修复。详见 `docs/legacy-orderbook-audit.md`（12 条缺陷 D01–D12）与 `docs/marketdata-incident.md`（executor 冻结根因）。
@@ -80,17 +80,19 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.5c | 95ff283 | VM dashboard-only 发布、真实浏览器与 10-round continuity 验收 |
 | T3.5d | 4937a51 | dashboard 近到期 10ms 前端轮询试验（服务端 cache 仍为 500ms）|
 | T1.3h | 023b2cd | 5 秒 intra-batch prefix proof、schema v2 fail-closed consumer |
-| T3.5e | 本提交 | T1.3h/T3.5d VM 协调发布、10ms canary 与 strict soak 重开 |
+| T3.5e | a3aa43b | T1.3h/T3.5d VM 协调发布、10ms canary 与 strict soak 重开 |
+| T2.3d | 4e1e48e | ambiguous resync 整轮耗尽后 generation-gated fresh-session reconnect |
+| T3.5f | 本提交 | T2.3d VM data-plane 发布、warmup 与 strict soak 重开 |
 
 ### 进行中 / 下一步
-- **T1.3h/T3.5d 已发布**：从精确 commit `023b2cd` 在 VM 原生构建并协调切换 v2 marketdata/
-  validator/dashboard；24/24 Redis schema-v2 gate、全 catalog API、真实浏览器 10ms canary、
-  warmup 与首 10 个正式 rounds 均通过。release、rollback 与证据见 T3.5e 卡。
-- **T3.2c 新 strict 窗口运行中**：START `2026-07-24T23:45:17Z`，RUN
-  `1784936717340-86324`，最早满 24h 为 `2026-07-25T23:45:17Z`。早期 240 checks 为 raw
+- **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
+  dashboard/Redis continuity 保持，24/24 Redis schema-v2、全 catalog API、真实页面、warmup 与
+  正式首 10 rounds 均通过。release、rollback 与证据见 T3.5f 卡。
+- **T3.2c 新 strict 窗口运行中**：START `2026-07-25T00:41:13Z`，RUN
+  `1784940073038-98998`，最早满 24h 为 `2026-07-26T00:41:13Z`。早期 240 checks 为 raw
   DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`；continuity proof
-  与 process/release/manifest 匹配，breach absent。仍须跑满 86,400 秒并完成 strict 终验，当前
-  REVIEW 不等于最终 PASS。
+  与新 process/release/manifest 匹配，breach absent。仍须跑满 86,400 秒并完成 strict 终验，
+  当前 REVIEW 不等于最终 PASS。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -100,6 +102,10 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   generation/owner token，防止未来多 worker/API caller 下的 ABA；当前 daemon 单 worker +
   per-asset dedupe 约束下不可达。按“超范围另开卡”规则不自动插入原授权队列，需另行决定。
   卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
+- **T2.3e fresh-session arbitration token**：新 generation 首份 full snapshot 当前会在验证前
+  消费一次性 arbitration privilege；坏首包可能让第二份有效 snapshot 需要再等一次 T2.3d
+  escalation。当前 bounded liveness 修复已生效，但该 commit-after-verify hardening 仍另卡排期。
+  卡：`docs/tasks/T2.3e-fresh-session-arbitration-token.md`。
 - **T2.2b daily-temperature capacity**：3,366 assets 现场出现 reconnect/reset、数十至数百秒
   receive lag 与大量 Redis channel full，需独立阶梯负载/分片设计；不混入 BTC/ETH soak。
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
@@ -111,18 +117,18 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **当前 T1.3h/T3.5d release 与 strict soak**：release 为
-  `/home/zhengmao/releases/polymarket-20260724T232838Z-t13h-t35d`，manifest SHA256
-  `163630c891ee57ec30550a1e1194badf03c6ffc664eb66c5b9770b86d98be6f1`，64/64 校验通过。
-  marketdata/dashboard/validator PID 分别为 83826/84751/86324，NRestarts=0，live/proc/release
-  hash 三方一致。catalog schema v2、12 markets / 24 assets，24/24 Synced；crypto/dashboard/
-  validator/Redis/timers active，daily-temperature inactive，dashboard 为
-  `http://192.168.50.110:8080`。
-- **当前正式窗口**：START `2026-07-24T23:45:17Z`，RUN `1784936717340-86324`；marketdata
-  PID 83826 / InvocationID `38a9ab9cae0840a1809ee0aec0425769` / NRestarts=0。proof SHA256
-  `f693d9665c85da269156877f122e671b53a285ecf69c7890339ceda473e1118d`，continuity 三项 true、
-  breach absent，最早满 24h 为 `2026-07-25T23:45:17Z`。首 10 rounds / 240 validations 的
-  DRIFT/CONTENT_MISMATCH/UNAVAILABLE/source error 全为 0。
+- **当前 T2.3d release 与 strict soak**：release 为
+  `/home/zhengmao/releases/polymarket-20260725T002805Z-t23d`，manifest SHA256
+  `ec6d1f1d5720df09fe38ee7b900395929dc329e140c5af97443857b95c180230`，15/15 校验通过。
+  marketdata/dashboard/validator PID 分别为 96517/84751/98998，NRestarts=0；marketdata
+  release/live/proc SHA256 均为 `fa6b7c1a…26318`，dashboard 未重启。catalog schema v2、
+  12 markets / 24 assets、24/24 Synced；crypto/dashboard/validator/Redis/timers active，
+  daily-temperature inactive，dashboard 为 `http://192.168.50.110:8080`。
+- **当前正式窗口**：START `2026-07-25T00:41:13Z`，RUN `1784940073038-98998`；marketdata
+  PID 96517 / InvocationID `d89d073b140b439a9b0d297876c12816` / NRestarts=0。proof SHA256
+  `c34845066ea8f30f2b0622e28fcd2c32da747ea00c82d7e12e881266fabb03e2`，continuity 三项 true、
+  breach absent，最早满 24h 为 `2026-07-26T00:41:13Z`。首 10 rounds / 240 validations 的
+  DRIFT/CONTENT_MISMATCH/UNAVAILABLE/source error 全为 0，`non_resync_true_drift_count=0`。
 - **10ms canary 现场口径**：近到期单 tab 实测 35 HTTP req/s、start-to-start p50=23.21ms，
   `checked_at_ms` p50=604ms、cache hit=95%；普通档约 2.1s。服务端 cache 仍为 500ms，因此不是
   10ms REST freshness。高频阶段 port 8080 TIME_WAIT 峰值约 1,568，浏览器关闭后回落；release
@@ -133,6 +139,10 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   rolling/final verdict 条件，不作为起跑前置；最终 24h 验收仍不放宽。warmup 中一次 WS 重连/
   resync 波段在正式 START 前已恢复 24/24 Synced；正式 metrics baseline 冻结 `disconnects=1`，
   后续只计算窗口增量，recorder/Redis/recording failure baseline 全为 0。
+- **T1.3h/T3.5d 窗口（已归档）**：START `2026-07-24T23:45:17Z`、RUN
+  `1784936717340-86324`；首 10 rounds 核心计数全 0，随后在 `23:55:01Z` 捕获一个约五分钟的
+  AmbiguousResyncCutoff VIEW_DIRTY liveness 缺口。它没有产生 DRIFT/MISMATCH，但 T2.3d 发布改变
+  marketdata invocation，因此旧窗口封存于 `~/soak/pre-t23d-20260725T003131Z/`，不能续算。
 - **最近一次正式窗口（已失效）**：起点 `2026-07-24T17:36:56Z`，validator run
   `1784914616393-57244`；marketdata PID 48788 / InvocationID
   `fa5cc5e363d642fbbe6e82d43e5011f3` / `NRestarts=0`。continuity proof 为
@@ -162,13 +172,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 ## 7. 已知未决问题
 1. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-2. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+2. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
+   generation 的一次性 fresh-session privilege；需要 commit-after-verify hardening，已另卡。
+3. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-3. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+4. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-4. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+5. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）

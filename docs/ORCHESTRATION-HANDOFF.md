@@ -35,16 +35,16 @@
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
 T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
-T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `本提交`。
-T1.3h 后 workspace 249 Rust tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
+T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `本提交`。
+T2.3d 后 workspace 254 Rust tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
 回放 `39912/34/3822/0` 不变。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
 cache 仍为 500ms，并已随 T3.5e 发布。
-T1.3h/T3.5d 已按 schema-v2 三组件协调流程发布到 VM；当前动态 catalog 12 markets / 24 assets
-的全 API、真实浏览器 10ms canary、warmup 与首 10 个正式 rounds 均通过。新 T3.2d continuity
-proof 已绑定当前 marketdata release/process，新 strict 窗口从 `2026-07-24T23:45:17Z` 起算。
+T2.3d 已在 VM 只切换 marketdata data-plane；当前 dynamic catalog 12 markets / 24 assets 的
+schema-v2 gate、全 API、真实页面、warmup 与正式首 10 rounds 均通过。T3.2d continuity proof 已
+绑定当前 release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
 
-1. **T3.2c 跑满当前 24h soak** — 当前 START 为 `2026-07-24T23:45:17Z`、RUN 为
-   `1784936717340-86324`，最早完成时间 `2026-07-25T23:45:17Z`。到点后执行 86,400 秒 duration、
+1. **T3.2c 跑满当前 24h soak** — 当前 START 为 `2026-07-25T00:41:13Z`、RUN 为
+   `1784940073038-98998`，最早完成时间 `2026-07-26T00:41:13Z`。到点后执行 86,400 秒 duration、
    cadence、raw/summary、process/journal、WS、recorder/Redis、continuity 与 strict coverage 终验；
    不能把早期 `non_resync_true_drift_count=0` 提前宣称为 PASS。
 2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
@@ -57,6 +57,9 @@ proof 已绑定当前 marketdata release/process，新 strict 窗口从 `2026-07
 - **T1.3e resync attempt ownership**（hardening，当前 singleton 下不可达）—
    generation/owner token 防未来多 caller ABA。它是 T1.3d 审查中新发现的超范围项，不自动
    插入原授权队列；需用户另行决定。卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
+- **T2.3e fresh-session arbitration token** — invalid first full snapshot 当前会在验证前消费新
+  generation 的一次性仲裁 privilege；需要 commit-after-verify hardening，已另卡且不阻断当前
+  bounded reconnect 修复。卡：`docs/tasks/T2.3e-fresh-session-arbitration-token.md`。
 - **T2.2b daily-temperature capacity** — 3,366 assets 现场不稳定，保持停止，另做容量阶梯
   与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 
