@@ -122,6 +122,11 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **T2.2b daily-temperature capacity**：3,366 assets 现场出现 reconnect/reset、数十至数百秒
   receive lag 与大量 Redis channel full，需独立阶梯负载/分片设计；不混入 BTC/ETH soak。
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
+- **T2.3h recording retention / disk guard**：当前 recorder 只做 256 MiB 分段、不清理；
+  2026-07-25 14:03 UTC 只读审计时 recordings 已 13.11 GB、root 仅余 11.49 GB，近期增速约
+  3.3–4.7 GB/day，约 2.4–3.5 天会耗尽。现有 restart 逻辑依赖连续 segment 编号，禁止直接
+  删除旧 prefix。已另卡设计 bounded retention、restart-safe epoch/manifest 与磁盘水位告警；
+  VM 清理/部署仍需明确确认。卡：`docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
 - **T3.2**：当前干净 BTC/ETH 窗口跑满 24h 后执行独立 duration/cadence/raw/summary/process/
@@ -215,6 +220,9 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
    生产 in-flight 区间。
 7. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
+8. **录制磁盘无 retention**：recordings 已占 13.11 GB 且近期增长约 3.3–4.7 GB/day；root 仅余
+   11.49 GB。当前 segment discovery 依赖从 0 开始的连续编号，不能用通用清理脚本直接删除旧
+   prefix。T2.3h 已建卡；它不是本轮 reconnect 根因，但在下一次长期 soak/AWS 常驻前需处理。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。

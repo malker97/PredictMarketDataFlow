@@ -70,6 +70,10 @@ schema-v2 gate、全 API、真实页面、warmup 与正式首 10 rounds 均通�
   bounded reconnect 修复。卡：`docs/tasks/T2.3e-fresh-session-arbitration-token.md`。
 - **T2.2b daily-temperature capacity** — 3,366 assets 现场不稳定，保持停止，另做容量阶梯
   与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
+- **T2.3h recording retention / disk guard** — recorder 当前只分段、不清理；现场 recordings
+  13.11 GB、root 余 11.49 GB，近期约 3.3–4.7 GB/day。连续 segment 编号是 restart 契约，禁止
+  用通用脚本直接删除旧 prefix。卡已记录 restart-safe retention、磁盘告警和部署约束；VM 清理/
+  部署仍需用户明确确认。卡：`docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
 ## 部署到 VM（soak 用）
 本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制，也不能使用只覆盖单组件的
