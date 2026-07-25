@@ -52,13 +52,20 @@ release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
    同时纳入 14:00 UTC 已复现的 same-generation live HashMismatch 后 homogeneous
    `SnapshotRollbackStall`，用 rounds + elapsed/floor/generation typed gate 排除短暂 REST lag，并
    完成全套离线门禁与回放。
-2. **T2.3f/T2.3g 协调 VM 发布 + strict soak 重开** — T2.3f 本地窄修复已全绿，但会增加
+2. **T3.1e reference-fork 验收语义裁决** — 当前窗口在 22:17:44 UTC 捕获唯一一次
+   same-timestamp `DRIFT + MISMATCH`；raw 证明 WS=`610` 与 REST=`620` 各自 hash 自洽、REST
+   状态不可由任何 WS batch prefix 重建，下一轮又收敛，因此是上游 reference split-brain 而非
+   本地 mirror defect。当前 raw fail-closed 计数正确且窗口已永久 FAIL；由用户决定保持 raw-only
+   strict，或按 `docs/tasks/T3.1e-upstream-same-timestamp-reference-fork.md` 设计独立、append-only、
+   可审计的 retrospective reconciliation。禁止 blanket downgrade 或 validator hotfix。
+3. **T2.3f/T2.3g 协调 VM 发布 + strict soak 重开** — T2.3f 本地窄修复已全绿，但会增加
    reconnect 来源，因此不得单独发布。生产发布、restart、proof/baseline 重建必须先取得用户明确
    确认；不得跨 marketdata invocation 续算。
-3. **T3.2c 跑满新 24h soak** — 当前旧 binary 窗口可继续只读取证，但不能证明 T2.3f/T2.3g。发布后
+4. **T3.2c 跑满新 24h soak** — 当前旧 binary 窗口已因累计唯一一条 upstream reference-fork
+   DRIFT 永久 FAIL，且不能证明 T2.3f/T2.3g。发布及 T3.1e 口径裁决后
    从新的 START/RUN/proof/baseline 起跑，最终执行 86,400 秒 duration、cadence、raw/summary、
    process/journal、WS、recorder/Redis、continuity 与 strict coverage 终验。
-4. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+5. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 

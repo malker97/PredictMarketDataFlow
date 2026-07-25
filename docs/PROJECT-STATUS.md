@@ -109,11 +109,18 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   watermark 来自未验证 batch，不能误称 verified floor。它不是 reconnect collateral 或 T2.3f
   replay mismatch，也必须以严格 rounds + elapsed/floor/generation gate 接入同一 target
   coordinator，不能放宽 rollback。卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
-- **T3.2c 当前窗口继续只读观测**：START `2026-07-25T00:41:13Z`，RUN
-  `1784940073038-98998`，continuity/breach 仍正常，16:00 UTC 累计 46,988 validations 的 raw
-  DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`。但当前 VM 仍是
-  T2.3d binary，本窗口不能证明 T2.3f/T2.3g；若授权协调发布 T2.3f/T2.3g，必须归档本窗口并从新
-  continuity proof 与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
+- **T3.1e 已建 reference-fork 语义卡、待用户裁决**：22:17:44 UTC 唯一 non-resync DRIFT
+  证明为上游 WS/REST same-timestamp split-brain：WS/raw 可重建 ask `0.55=610` 且 advertised hash
+  自洽，REST 独立自洽为 `620`，任何 raw prefix 都不能得到 `620`，下一轮重新收敛。当前 raw
+  `DRIFT + MISMATCH` 按 fail-closed 契约正确；禁止用宽松时间窗或“WS hash 自洽”吞掉真实漏包。
+  是否保持 raw-only strict，或增加 append-only retrospective reconciliation，须在卡内另行设计并
+  由用户确认。卡：`docs/tasks/T3.1e-upstream-same-timestamp-reference-fork.md`。
+- **T3.2c 当前窗口已 strict FAIL、继续只读取证**：START `2026-07-25T00:41:13Z`，RUN
+  `1784940073038-98998`，continuity/breach 仍正常；22:17:44 UTC round 2594 累计唯一一条 raw
+  DRIFT=1、CONTENT_MISMATCH=1、`non_resync_true_drift_count=1`，故本窗口永久不能通过。23:02 UTC
+  已恢复 24/24 Synced，且没有本地 apply/hash、REST transport、Redis、recorder、资源或 continuity
+  failure。当前 VM 仍是 T2.3d binary，也不能证明 T2.3f/T2.3g；下一次授权发布后必须归档本窗口，
+  从新 continuity proof 与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -170,6 +177,12 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   验证成功，而新 dump 仍为 825，故不能接受回退。07:54 UTC 累计 raw
   DRIFT/CONTENT_MISMATCH/non-resync drift 仍全为 0；服务、continuity、REST transport、Redis、
   recorder、VM/Proxmox 资源与网络均正常。本问题已另建阻断卡，T2.3f 暂停发布。
+- **T3.1e reference-fork episode**：22:17:44Z validator round 2594 在相同 exchange timestamp
+  `1785017851000` 捕获 ask `0.55` 的 WS/view=`610`、REST=`620`。两侧 hash 各自自洽；raw 只有
+  两条重复的绝对 WS `610` 更新，前态为 `630`，不存在可重建 `620` 的 batch prefix，且下一轮
+  回到 EXACT。这证明上游 WS/REST 短暂分叉而不是 mirror apply/hash bug，但按当前 raw strict
+  契约仍是真实 source divergence，窗口累计核心计数变成 1。23:02 UTC 为 24/24 Synced；VM
+  全程只读、服务/continuity/资源正常。验收语义另见 T3.1e 卡，不做宽松 validator hotfix。
 - **10ms canary 现场口径**：近到期单 tab 实测 35 HTTP req/s、start-to-start p50=23.21ms，
   `checked_at_ms` p50=604ms、cache hit=95%；普通档约 2.1s。服务端 cache 仍为 500ms，因此不是
   10ms REST freshness。高频阶段 port 8080 TIME_WAIT 峰值约 1,568，浏览器关闭后回落；release
@@ -219,19 +232,23 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 2. **T2.3f 尚未发布**：本地 control-plane 修复已完整验收，但会增加全局 reconnect 来源；必须先
    完成 T2.3g，再协调发布。生产发布会改变 marketdata InvocationID，需归档当前窗口并重建
    proof/baseline、重新跑满 24 小时，且必须取得用户明确确认。
-3. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+3. **T3.1e upstream same-timestamp reference fork**：当前窗口的唯一 true drift 已证明不是本地
+   mirror defect，而是 WS/REST 对同 timestamp 发布两个自洽版本。现有 raw fail-closed 语义正确，
+   但会永久判死 strict soak；是否保持该口径或增加独立、append-only 的事后 reconciliation，需
+   用户裁决和严格 proof 设计，禁止 blanket downgrade。已另卡。
+4. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-4. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
+5. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
    generation 的一次性 fresh-session privilege；需要 commit-after-verify hardening，已另卡。
-5. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+6. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-6. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+7. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-7. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+8. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
-8. **录制磁盘无 retention**：recordings 已占 13.53 GB；root 仅余 11.05 GB，最近一小时折算约
+9. **录制磁盘无 retention**：recordings 已占 13.53 GB；root 仅余 11.05 GB，最近一小时折算约
    5.4 GB/day。当前 segment discovery 依赖从 0 开始的连续编号，不能用通用清理脚本直接删除旧
    prefix。T2.3h 已建卡；它不是本轮 reconnect 根因，但在下一次长期 soak/AWS 常驻前需处理。
 
