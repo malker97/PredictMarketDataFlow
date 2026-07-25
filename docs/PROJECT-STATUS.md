@@ -83,7 +83,7 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.5e | a3aa43b | T1.3h/T3.5d VM 协调发布、10ms canary 与 strict soak 重开 |
 | T2.3d | 4e1e48e | ambiguous resync 整轮耗尽后 generation-gated fresh-session reconnect |
 | T3.5f | b26d8a7 | T2.3d VM data-plane 发布、warmup 与 strict soak 重开 |
-| T2.3f | 本提交 | verified REST 后 buffered replay hash mismatch 的有界 fresh-session escalation |
+| T2.3f | 2593609 | verified REST 后 buffered replay hash mismatch 的有界 fresh-session escalation |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -93,12 +93,19 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   stale hash replay 的确定性 liveness 缺口；单 asset 连续 11 个 validator rounds（约 330 秒）
   `VIEW_DIRTY` 后恢复，期间 DRIFT/CONTENT_MISMATCH/non-resync drift 均为 0。修复只对一整轮
   homogeneous typed failure 请求 fresh session，并与 T2.3d 共用 generation latch；260 tests、
-  离线门禁与 `39912/34/3822/0` 回放全绿。
+  离线门禁与 `39912/34/3822/0` 回放全绿。**T2.3g 已证明 generation-wide reconnect 会对 quiet
+  assets 造成 SnapshotRollback collateral，因此 T2.3f 当前不得单独发布。**
+- **T2.3g 已建阻断卡、待设计实现**：07:36/07:44/07:58/08:00 UTC 四次 T2.3d 全局 reconnect 后，多组 quiet
+  assets 的 fresh WS/REST snapshot 比断线前 verified floor 落后 1–7ms；BTC 6AM 与 ETH 4AM
+  两组各持续 11 rounds Dirty，ETH 8AM Down 至少持续 35 rounds；第四次 reconnect 又使其 Up
+  对侧持续 Dirty。两例旧 snapshot 确实缺少已验证的深度，不能放宽 rollback。修复须把 T2.3d、
+  T2.3f 与 REST audit 的全部自动 `ForceReconnect` producer 统一改为不打断其他 books 的
+  target-scoped fresh snapshot。卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
 - **T3.2c 当前窗口继续只读观测**：START `2026-07-25T00:41:13Z`，RUN
   `1784940073038-98998`，continuity/breach 仍正常，05:20 UTC 累计 13,392 validations 的 raw
   DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`。但当前 VM 仍是
-  T2.3d binary，本窗口不能证明 T2.3f；若授权发布 T2.3f，必须归档本窗口并从新 continuity proof
-  与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
+  T2.3d binary，本窗口不能证明 T2.3f/T2.3g；若授权协调发布 T2.3f/T2.3g，必须归档本窗口并从新
+  continuity proof 与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -128,8 +135,9 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `ec6d1f1d5720df09fe38ee7b900395929dc329e140c5af97443857b95c180230`，15/15 校验通过。
   marketdata/dashboard/validator PID 分别为 96517/84751/98998，NRestarts=0；marketdata
   release/live/proc SHA256 均为 `fa6b7c1a…26318`，dashboard 未重启。catalog schema v2、
-  12 markets / 24 assets、24/24 Synced；crypto/dashboard/validator/Redis/timers active，
-  daily-temperature inactive，dashboard 为 `http://192.168.50.110:8080`。
+  12 markets / 24 assets；08:02 UTC 为 22/24 Synced，Dirty 是 T2.3g 已定界的 quiet ETH 8AM
+  Up/Down SnapshotRollback；crypto/dashboard/validator/Redis/timers active，daily-temperature
+  inactive，dashboard 为 `http://192.168.50.110:8080`。
 - **当前正式窗口**：START `2026-07-25T00:41:13Z`，RUN `1784940073038-98998`；marketdata
   PID 96517 / InvocationID `d89d073b140b439a9b0d297876c12816` / NRestarts=0。proof SHA256
   `c34845066ea8f30f2b0622e28fcd2c32da747ea00c82d7e12e881266fabb03e2`，continuity 三项 true、
@@ -140,6 +148,13 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   资源没有饱和，raw DRIFT/CONTENT_MISMATCH/non-resync drift 仍为 0。RCA 证明 REST snapshot
   自验后 replay retained stale-hash delta 会重复毒化同一 recovery queue；本地修复已提交任务卡，
   VM 未写入、服务未重启，当前 continuity window 原样保留作只读证据。
+- **T2.3g reconnect collateral episode**：07:36:56Z、07:44:01Z、07:58:03Z 与 08:00:02Z 的
+  T2.3d controlled reconnect 各将全部 books fail-closed；quiet assets 的 fresh WS/REST dump 落后
+  本地 verified floor，形成
+  typed SnapshotRollback。ETH 8AM Down 的 raw delta 已把 `BUY 0.30` 从 825 更新到 830 且 hash
+  验证成功，而新 dump 仍为 825，故不能接受回退。07:54 UTC 累计 raw
+  DRIFT/CONTENT_MISMATCH/non-resync drift 仍全为 0；服务、continuity、REST transport、Redis、
+  recorder、VM/Proxmox 资源与网络均正常。本问题已另建阻断卡，T2.3f 暂停发布。
 - **10ms canary 现场口径**：近到期单 tab 实测 35 HTTP req/s、start-to-start p50=23.21ms，
   `checked_at_ms` p50=604ms、cache hit=95%；普通档约 2.1s。服务端 cache 仍为 500ms，因此不是
   10ms REST freshness。高频阶段 port 8080 TIME_WAIT 峰值约 1,568，浏览器关闭后回落；release
@@ -181,20 +196,24 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T2.3f 尚未发布**：本地 control-plane 修复已完整验收；生产发布会改变 marketdata
-   InvocationID 并要求归档当前 T3.2c 窗口、重建 proof/baseline、重新跑满 24 小时，必须先取得
-   用户明确确认。
-2. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+1. **T2.3g target-scoped recovery**：generation-wide `ForceReconnect` 会把单 asset liveness 修复
+   扩散成 quiet assets 的 SnapshotRollback Dirty；必须先改成不打断其他 books 的 target-scoped
+   fresh snapshot；T2.3d、T2.3f 与 REST audit 的自动全局 reconnect caller 都须迁移。它阻断
+   T2.3f VM 发布，不能以接受旧 snapshot 规避。
+2. **T2.3f 尚未发布**：本地 control-plane 修复已完整验收，但会增加全局 reconnect 来源；必须先
+   完成 T2.3g，再协调发布。生产发布会改变 marketdata InvocationID，需归档当前窗口并重建
+   proof/baseline、重新跑满 24 小时，且必须取得用户明确确认。
+3. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-3. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
+4. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
    generation 的一次性 fresh-session privilege；需要 commit-after-verify hardening，已另卡。
-4. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+5. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-5. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+6. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-6. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+7. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）
