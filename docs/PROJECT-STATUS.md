@@ -82,17 +82,23 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T1.3h | 023b2cd | 5 秒 intra-batch prefix proof、schema v2 fail-closed consumer |
 | T3.5e | a3aa43b | T1.3h/T3.5d VM 协调发布、10ms canary 与 strict soak 重开 |
 | T2.3d | 4e1e48e | ambiguous resync 整轮耗尽后 generation-gated fresh-session reconnect |
-| T3.5f | 本提交 | T2.3d VM data-plane 发布、warmup 与 strict soak 重开 |
+| T3.5f | b26d8a7 | T2.3d VM data-plane 发布、warmup 与 strict soak 重开 |
+| T2.3f | 本提交 | verified REST 后 buffered replay hash mismatch 的有界 fresh-session escalation |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
   dashboard/Redis continuity 保持，24/24 Redis schema-v2、全 catalog API、真实页面、warmup 与
   正式首 10 rounds 均通过。release、rollback 与证据见 T3.5f 卡。
-- **T3.2c 新 strict 窗口运行中**：START `2026-07-25T00:41:13Z`，RUN
-  `1784940073038-98998`，最早满 24h 为 `2026-07-26T00:41:13Z`。早期 240 checks 为 raw
-  DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`；continuity proof
-  与新 process/release/manifest 匹配，breach absent。仍须跑满 86,400 秒并完成 strict 终验，
-  当前 REVIEW 不等于最终 PASS。
+- **T2.3f 本地修复已完成、尚未部署**：小时巡检发现一个 self-verified REST cutoff 后 buffered
+  stale hash replay 的确定性 liveness 缺口；单 asset 连续 11 个 validator rounds（约 330 秒）
+  `VIEW_DIRTY` 后恢复，期间 DRIFT/CONTENT_MISMATCH/non-resync drift 均为 0。修复只对一整轮
+  homogeneous typed failure 请求 fresh session，并与 T2.3d 共用 generation latch；260 tests、
+  离线门禁与 `39912/34/3822/0` 回放全绿。
+- **T3.2c 当前窗口继续只读观测**：START `2026-07-25T00:41:13Z`，RUN
+  `1784940073038-98998`，continuity/breach 仍正常，05:20 UTC 累计 13,392 validations 的 raw
+  DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`。但当前 VM 仍是
+  T2.3d binary，本窗口不能证明 T2.3f；若授权发布 T2.3f，必须归档本窗口并从新 continuity proof
+  与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -129,6 +135,11 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `c34845066ea8f30f2b0622e28fcd2c32da747ea00c82d7e12e881266fabb03e2`，continuity 三项 true、
   breach absent，最早满 24h 为 `2026-07-26T00:41:13Z`。首 10 rounds / 240 validations 的
   DRIFT/CONTENT_MISMATCH/UNAVAILABLE/source error 全为 0，`non_resync_true_drift_count=0`。
+- **T2.3f 现场 episode**：03:24:15–03:29:45Z，同一 ETH Down asset 连续 11 rounds
+  `VIEW_DIRTY(HashMismatch)`，约 330 秒后恢复；REST/Redis/recorder/continuity 均无 failure，
+  资源没有饱和，raw DRIFT/CONTENT_MISMATCH/non-resync drift 仍为 0。RCA 证明 REST snapshot
+  自验后 replay retained stale-hash delta 会重复毒化同一 recovery queue；本地修复已提交任务卡，
+  VM 未写入、服务未重启，当前 continuity window 原样保留作只读证据。
 - **10ms canary 现场口径**：近到期单 tab 实测 35 HTTP req/s、start-to-start p50=23.21ms，
   `checked_at_ms` p50=604ms、cache hit=95%；普通档约 2.1s。服务端 cache 仍为 500ms，因此不是
   10ms REST freshness。高频阶段 port 8080 TIME_WAIT 峰值约 1,568，浏览器关闭后回落；release
@@ -170,17 +181,20 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+1. **T2.3f 尚未发布**：本地 control-plane 修复已完整验收；生产发布会改变 marketdata
+   InvocationID 并要求归档当前 T3.2c 窗口、重建 proof/baseline、重新跑满 24 小时，必须先取得
+   用户明确确认。
+2. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-2. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
+3. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
    generation 的一次性 fresh-session privilege；需要 commit-after-verify hardening，已另卡。
-3. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+4. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-4. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+5. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-5. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+6. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
 
 ## 8. 后续里程碑（不在 M1）

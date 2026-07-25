@@ -724,6 +724,8 @@ fn log_resync_report(report: &ResyncRunReport, source: &str) {
         resync_requeued_after_exhaustion = report.resync_requeued_after_exhaustion,
         ambiguous_reconnect_requested = report.ambiguous_reconnect_requested,
         ambiguous_reconnect_delivery_failed = report.ambiguous_reconnect_delivery_failed,
+        replay_hash_reconnect_requested = report.replay_hash_reconnect_requested,
+        replay_hash_reconnect_delivery_failed = report.replay_hash_reconnect_delivery_failed,
         outcomes = report.outcomes.len(),
         "resync worker drained"
     );

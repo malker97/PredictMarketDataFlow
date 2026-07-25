@@ -35,19 +35,22 @@
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
 T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
-T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `本提交`。
-T2.3d 后 workspace 254 Rust tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
+T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b26d8a7`。
+T2.3f `本提交` 已在小时巡检 RCA 后完成本地修复，VM 尚未部署。T2.3f 后 workspace 260 Rust
+tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
 回放 `39912/34/3822/0` 不变。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
 cache 仍为 500ms，并已随 T3.5e 发布。
 T2.3d 已在 VM 只切换 marketdata data-plane；当前 dynamic catalog 12 markets / 24 assets 的
 schema-v2 gate、全 API、真实页面、warmup 与正式首 10 rounds 均通过。T3.2d continuity proof 已
 绑定当前 release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
 
-1. **T3.2c 跑满当前 24h soak** — 当前 START 为 `2026-07-25T00:41:13Z`、RUN 为
-   `1784940073038-98998`，最早完成时间 `2026-07-26T00:41:13Z`。到点后执行 86,400 秒 duration、
-   cadence、raw/summary、process/journal、WS、recorder/Redis、continuity 与 strict coverage 终验；
-   不能把早期 `non_resync_true_drift_count=0` 提前宣称为 PASS。
-2. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+1. **T2.3f VM 发布 + strict soak 重开** — 当前 T2.3d window 捕获 self-verified REST 后 replay
+   hash mismatch 连续 11 rounds Dirty 的 liveness 缺口；本地窄修复已全绿。生产发布、restart、
+   proof/baseline 重建必须先取得用户明确确认；不得跨 marketdata invocation 续算。
+2. **T3.2c 跑满新 24h soak** — 当前旧 binary 窗口可继续只读取证，但不能证明 T2.3f。发布后
+   从新的 START/RUN/proof/baseline 起跑，最终执行 86,400 秒 duration、cadence、raw/summary、
+   process/journal、WS、recorder/Redis、continuity 与 strict coverage 终验。
+3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 

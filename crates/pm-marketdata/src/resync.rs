@@ -335,6 +335,10 @@ pub struct ResyncRunReport {
     pub ambiguous_reconnect_requested: u64,
     /// Eligible reconnect commands rejected by the bounded WS command channel.
     pub ambiguous_reconnect_delivery_failed: u64,
+    /// Verified-snapshot replay hash failures that requested a fresh WS session.
+    pub replay_hash_reconnect_requested: u64,
+    /// Eligible replay-hash reconnect commands rejected by the bounded WS channel.
+    pub replay_hash_reconnect_delivery_failed: u64,
     /// Actual REST calls, including retries.
     pub rest_attempts: u64,
     /// REST transport, status, or decode failures.
@@ -350,7 +354,7 @@ pub struct ResyncRunReport {
 #[derive(Debug)]
 struct AssetRunResult {
     outcome: ResyncAssetOutcome,
-    ambiguous_exhaustion_generation: Option<u64>,
+    reconnect_candidate: Option<ExhaustionReconnectCandidate>,
     rest_attempts: u64,
     rest_failures: u64,
     verification_failures: u64,
@@ -604,8 +608,7 @@ where
                         result,
                     } = completed;
                     let asset_id = result.outcome.asset_id().to_owned();
-                    let ambiguous_exhaustion_generation =
-                        result.ambiguous_exhaustion_generation;
+                    let reconnect_candidate = result.reconnect_candidate;
                     let exhausted_error = match &result.outcome {
                         ResyncAssetOutcome::Exhausted { last_error, .. } => {
                             Some(last_error.clone())
@@ -625,28 +628,48 @@ where
 
                     if let Some(last_error) = exhausted_error {
                         if channel_open {
-                            match self.context.try_escalate_ambiguous_exhaustion(
+                            match self.context.try_escalate_exhaustion(
                                 &tracked_request.request,
-                                ambiguous_exhaustion_generation,
+                                reconnect_candidate,
                                 &mut reconnect_requested_generation,
                             ) {
-                                AmbiguousReconnectEscalation::NotEligible => {}
-                                AmbiguousReconnectEscalation::Requested => {
-                                    report.ambiguous_reconnect_requested = report
-                                        .ambiguous_reconnect_requested
-                                        .saturating_add(1);
-                                    self.context.metrics.increment(
-                                        Counter::ResyncAmbiguousReconnectRequested,
-                                    );
-                                }
-                                AmbiguousReconnectEscalation::DeliveryFailed => {
-                                    report.ambiguous_reconnect_delivery_failed = report
-                                        .ambiguous_reconnect_delivery_failed
-                                        .saturating_add(1);
-                                    self.context.metrics.increment(
-                                        Counter::ResyncAmbiguousReconnectDeliveryFailed,
-                                    );
-                                }
+                                ReconnectEscalation::NotEligible => {}
+                                ReconnectEscalation::Requested { cause } => match cause {
+                                    ExhaustionReconnectCause::AmbiguousCutoff => {
+                                        report.ambiguous_reconnect_requested = report
+                                            .ambiguous_reconnect_requested
+                                            .saturating_add(1);
+                                        self.context.metrics.increment(
+                                            Counter::ResyncAmbiguousReconnectRequested,
+                                        );
+                                    }
+                                    ExhaustionReconnectCause::VerifiedReplayHashMismatch => {
+                                        report.replay_hash_reconnect_requested = report
+                                            .replay_hash_reconnect_requested
+                                            .saturating_add(1);
+                                        self.context.metrics.increment(
+                                            Counter::ResyncReplayHashReconnectRequested,
+                                        );
+                                    }
+                                },
+                                ReconnectEscalation::DeliveryFailed { cause } => match cause {
+                                    ExhaustionReconnectCause::AmbiguousCutoff => {
+                                        report.ambiguous_reconnect_delivery_failed = report
+                                            .ambiguous_reconnect_delivery_failed
+                                            .saturating_add(1);
+                                        self.context.metrics.increment(
+                                            Counter::ResyncAmbiguousReconnectDeliveryFailed,
+                                        );
+                                    }
+                                    ExhaustionReconnectCause::VerifiedReplayHashMismatch => {
+                                        report.replay_hash_reconnect_delivery_failed = report
+                                            .replay_hash_reconnect_delivery_failed
+                                            .saturating_add(1);
+                                        self.context.metrics.increment(
+                                            Counter::ResyncReplayHashReconnectDeliveryFailed,
+                                        );
+                                    }
+                                },
                             }
                             tracked_request.exhausted_rounds =
                                 tracked_request.exhausted_rounds.saturating_add(1);
@@ -696,15 +719,15 @@ where
                 attempts: 0,
                 last_error: "no REST attempt completed".to_owned(),
             },
-            ambiguous_exhaustion_generation: None,
+            reconnect_candidate: None,
             rest_attempts: 0,
             rest_failures: 0,
             verification_failures: 0,
             recording_failures: 0,
         };
         let mut last_error = String::new();
-        let mut every_attempt_was_ambiguous = true;
-        let mut ambiguous_generation = None;
+        let mut every_attempt_was_reconnect_candidate = true;
+        let mut reconnect_candidate = None;
 
         for attempt in 1..=self.config.max_attempts {
             let connection_generation = match self.begin_attempt(&request) {
@@ -737,7 +760,7 @@ where
                     return result;
                 }
                 BeginAttempt::ConnectionUnavailable { error } => {
-                    every_attempt_was_ambiguous = false;
+                    every_attempt_was_reconnect_candidate = false;
                     last_error = error;
                     let retry_after = self.retry_after(attempt, false);
                     self.log_retry(&request, attempt, retry_after, &last_error);
@@ -753,7 +776,7 @@ where
             if !session_after_pacing.permits_recovery()
                 || session_after_pacing.generation != connection_generation
             {
-                every_attempt_was_ambiguous = false;
+                every_attempt_was_reconnect_candidate = false;
                 last_error = format!(
                     "REST recovery became obsolete while pacing: started={} current={} connected={} subscribed={}",
                     connection_generation,
@@ -774,7 +797,7 @@ where
             let payload = match response {
                 Ok(payload) => payload,
                 Err(error) => {
-                    every_attempt_was_ambiguous = false;
+                    every_attempt_was_reconnect_candidate = false;
                     result.rest_failures = result.rest_failures.saturating_add(1);
                     self.metrics.increment(Counter::ResyncRestFailures);
                     last_error = error.to_string();
@@ -814,7 +837,7 @@ where
             }
 
             if snapshot.asset_id != request.asset_id || snapshot.market != request.market {
-                every_attempt_was_ambiguous = false;
+                every_attempt_was_reconnect_candidate = false;
                 result.rest_failures = result.rest_failures.saturating_add(1);
                 self.metrics.increment(Counter::ResyncRestFailures);
                 last_error = format!(
@@ -868,7 +891,7 @@ where
                     return result;
                 }
                 CompleteAttempt::Superseded { error } => {
-                    every_attempt_was_ambiguous = false;
+                    every_attempt_was_reconnect_candidate = false;
                     last_error = error;
                     let retry_after = self.retry_after(attempt, true);
                     self.log_retry(&request, attempt, retry_after, &last_error);
@@ -879,16 +902,20 @@ where
                 CompleteAttempt::Failed {
                     error,
                     snapshot_rollback,
-                    ambiguous_cutoff,
+                    reconnect_cause,
                 } => {
-                    if ambiguous_cutoff {
-                        match ambiguous_generation {
-                            None => ambiguous_generation = Some(connection_generation),
-                            Some(generation) if generation == connection_generation => {}
-                            Some(_) => every_attempt_was_ambiguous = false,
+                    if let Some(cause) = reconnect_cause {
+                        let candidate = ExhaustionReconnectCandidate {
+                            cause,
+                            generation: connection_generation,
+                        };
+                        match reconnect_candidate {
+                            None => reconnect_candidate = Some(candidate),
+                            Some(existing) if existing == candidate => {}
+                            Some(_) => every_attempt_was_reconnect_candidate = false,
                         }
                     } else {
-                        every_attempt_was_ambiguous = false;
+                        every_attempt_was_reconnect_candidate = false;
                     }
                     result.verification_failures = result.verification_failures.saturating_add(1);
                     self.metrics.increment(Counter::ResyncVerificationFailures);
@@ -907,8 +934,8 @@ where
             result.outcome = outcome;
             return result;
         }
-        result.ambiguous_exhaustion_generation = every_attempt_was_ambiguous
-            .then_some(ambiguous_generation)
+        result.reconnect_candidate = every_attempt_was_reconnect_candidate
+            .then_some(reconnect_candidate)
             .flatten();
         tracing::warn!(
             component = "resync",
@@ -1038,13 +1065,39 @@ where
                     "T1.3 complete_resync did not verify snapshot: outcome={outcome:?}, state={:?}",
                     book.sync_state()
                 );
-                let ambiguous_cutoff = matches!(
+                let reconnect_cause = if matches!(
                     book.sync_state(),
                     SyncState::Dirty {
                         reason: DirtyReason::AmbiguousResyncCutoff { .. },
                         ..
                     }
-                );
+                ) {
+                    Some(ExhaustionReconnectCause::AmbiguousCutoff)
+                } else {
+                    let counters_after = book.counters();
+                    let success_delta = counters_after
+                        .hash_verifications_succeeded
+                        .saturating_sub(counters_before.hash_verifications_succeeded);
+                    let failure_delta = counters_after
+                        .hash_verifications_failed
+                        .saturating_sub(counters_before.hash_verifications_failed);
+                    (matches!(
+                        outcome,
+                        ApplyOutcome::Applied {
+                            verified: false,
+                            ..
+                        }
+                    ) && success_delta >= 1
+                        && failure_delta == 1
+                        && matches!(
+                            book.sync_state(),
+                            SyncState::Dirty {
+                                reason: DirtyReason::HashMismatch { .. },
+                                ..
+                            }
+                        ))
+                    .then_some(ExhaustionReconnectCause::VerifiedReplayHashMismatch)
+                };
                 let snapshot_rollback = matches!(
                     outcome,
                     ApplyOutcome::Rejected {
@@ -1061,7 +1114,7 @@ where
                 CompleteAttempt::Failed {
                     error,
                     snapshot_rollback,
-                    ambiguous_cutoff,
+                    reconnect_cause,
                 }
             }
             Err(error) => {
@@ -1069,7 +1122,7 @@ where
                 CompleteAttempt::Failed {
                     error: format!("complete_resync transition failed: {error}"),
                     snapshot_rollback: false,
-                    ambiguous_cutoff: false,
+                    reconnect_cause: None,
                 }
             }
         };
@@ -1238,67 +1291,88 @@ where
         );
     }
 
-    fn try_escalate_ambiguous_exhaustion(
+    fn try_escalate_exhaustion(
         &self,
         request: &ResyncRequest,
-        candidate_generation: Option<u64>,
+        candidate: Option<ExhaustionReconnectCandidate>,
         reconnect_requested_generation: &mut Option<u64>,
-    ) -> AmbiguousReconnectEscalation {
-        let Some(candidate_generation) = candidate_generation else {
-            return AmbiguousReconnectEscalation::NotEligible;
+    ) -> ReconnectEscalation {
+        let Some(candidate) = candidate else {
+            return ReconnectEscalation::NotEligible;
         };
         let Some(ws_command_sender) = &self.ws_command_sender else {
-            return AmbiguousReconnectEscalation::NotEligible;
+            return ReconnectEscalation::NotEligible;
         };
         let connection = self.connection_state.read();
         if !connection.permits_recovery()
-            || connection.generation != candidate_generation
+            || connection.generation != candidate.generation
             || *reconnect_requested_generation == Some(connection.generation)
         {
-            return AmbiguousReconnectEscalation::NotEligible;
+            return ReconnectEscalation::NotEligible;
         }
         let books = self.books.read();
         let Some(book) = books.get(&request.asset_id) else {
-            return AmbiguousReconnectEscalation::NotEligible;
+            return ReconnectEscalation::NotEligible;
         };
         if book.market() != request.market
-            || !matches!(
-                book.sync_state(),
-                SyncState::Dirty {
-                    reason: DirtyReason::AmbiguousResyncCutoff { .. },
-                    ..
-                }
-            )
+            || !candidate.cause.matches_dirty_state(book.sync_state())
         {
-            return AmbiguousReconnectEscalation::NotEligible;
+            return ReconnectEscalation::NotEligible;
         }
 
         match ws_command_sender.try_send(WsCommand::ForceReconnect) {
             Ok(()) => {
                 *reconnect_requested_generation = Some(connection.generation);
-                tracing::warn!(
-                    component = "resync",
-                    source = "clob_rest",
-                    event_type = "ambiguous_resync_reconnect_requested",
-                    asset_id = %request.asset_id,
-                    market = %request.market,
-                    connection_generation = connection.generation,
-                    "ambiguous REST cutoff exhausted a bounded round; requested a fresh WS session"
-                );
-                AmbiguousReconnectEscalation::Requested
+                match candidate.cause {
+                    ExhaustionReconnectCause::AmbiguousCutoff => tracing::warn!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "ambiguous_resync_reconnect_requested",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        connection_generation = connection.generation,
+                        "ambiguous REST cutoff exhausted a bounded round; requested a fresh WS session"
+                    ),
+                    ExhaustionReconnectCause::VerifiedReplayHashMismatch => tracing::warn!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "replay_hash_resync_reconnect_requested",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        connection_generation = connection.generation,
+                        "verified REST snapshot followed by replay hash mismatch exhausted a bounded round; requested a fresh WS session"
+                    ),
+                }
+                ReconnectEscalation::Requested {
+                    cause: candidate.cause,
+                }
             }
             Err(error) => {
-                tracing::error!(
-                    component = "resync",
-                    source = "clob_rest",
-                    event_type = "ambiguous_resync_reconnect_delivery_failed",
-                    asset_id = %request.asset_id,
-                    market = %request.market,
-                    connection_generation = connection.generation,
-                    error = %error,
-                    "ambiguous REST cutoff remains dirty and the WS reconnect command was not delivered"
-                );
-                AmbiguousReconnectEscalation::DeliveryFailed
+                match candidate.cause {
+                    ExhaustionReconnectCause::AmbiguousCutoff => tracing::error!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "ambiguous_resync_reconnect_delivery_failed",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        connection_generation = connection.generation,
+                        error = %error,
+                        "ambiguous REST cutoff remains dirty and the WS reconnect command was not delivered"
+                    ),
+                    ExhaustionReconnectCause::VerifiedReplayHashMismatch => tracing::error!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "replay_hash_resync_reconnect_delivery_failed",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        connection_generation = connection.generation,
+                        error = %error,
+                        "verified snapshot replay hash mismatch remains dirty and the WS reconnect command was not delivered"
+                    ),
+                }
+                ReconnectEscalation::DeliveryFailed {
+                    cause: candidate.cause,
+                }
             }
         }
     }
@@ -1333,15 +1407,48 @@ enum CompleteAttempt {
     Failed {
         error: String,
         snapshot_rollback: bool,
-        ambiguous_cutoff: bool,
+        reconnect_cause: Option<ExhaustionReconnectCause>,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AmbiguousReconnectEscalation {
+enum ExhaustionReconnectCause {
+    AmbiguousCutoff,
+    VerifiedReplayHashMismatch,
+}
+
+impl ExhaustionReconnectCause {
+    fn matches_dirty_state(self, state: &SyncState) -> bool {
+        matches!(
+            (self, state),
+            (
+                Self::AmbiguousCutoff,
+                SyncState::Dirty {
+                    reason: DirtyReason::AmbiguousResyncCutoff { .. },
+                    ..
+                }
+            ) | (
+                Self::VerifiedReplayHashMismatch,
+                SyncState::Dirty {
+                    reason: DirtyReason::HashMismatch { .. },
+                    ..
+                }
+            )
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExhaustionReconnectCandidate {
+    cause: ExhaustionReconnectCause,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectEscalation {
     NotEligible,
-    Requested,
-    DeliveryFailed,
+    Requested { cause: ExhaustionReconnectCause },
+    DeliveryFailed { cause: ExhaustionReconnectCause },
 }
 
 fn exhaustion_retry_delay(exhausted_rounds: u32) -> Duration {
