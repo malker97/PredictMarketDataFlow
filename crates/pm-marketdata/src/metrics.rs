@@ -172,6 +172,8 @@ pub(crate) enum Counter {
     ResyncVerificationFailures,
     ResyncRecordingFailures,
     ResyncRequeuedAfterExhaustion,
+    ResyncAmbiguousReconnectRequested,
+    ResyncAmbiguousReconnectDeliveryFailed,
     ResyncOutcomeSynced,
     ResyncOutcomeAlreadySynced,
     ResyncOutcomeMissingAsset,
@@ -384,6 +386,10 @@ impl MetricsRegistry {
                 recording_failures: counters.load(Counter::ResyncRecordingFailures),
                 resync_requeued_after_exhaustion: counters
                     .load(Counter::ResyncRequeuedAfterExhaustion),
+                ambiguous_reconnect_requested: counters
+                    .load(Counter::ResyncAmbiguousReconnectRequested),
+                ambiguous_reconnect_delivery_failed: counters
+                    .load(Counter::ResyncAmbiguousReconnectDeliveryFailed),
                 outcome_synced: counters.load(Counter::ResyncOutcomeSynced),
                 outcome_already_synced: counters.load(Counter::ResyncOutcomeAlreadySynced),
                 outcome_missing_asset: counters.load(Counter::ResyncOutcomeMissingAsset),
@@ -619,6 +625,10 @@ pub struct ResyncMetrics {
     pub recording_failures: u64,
     /// Exhausted bounded rounds placed back into the delayed queue.
     pub resync_requeued_after_exhaustion: u64,
+    /// Eligible ambiguous-cutoff rounds that successfully requested a fresh WS session.
+    pub ambiguous_reconnect_requested: u64,
+    /// Eligible ambiguous-cutoff reconnect commands rejected by the bounded WS channel.
+    pub ambiguous_reconnect_delivery_failed: u64,
     /// Successful verified recovery handoffs, including fail-closed Pending batch tails.
     pub outcome_synced: u64,
     /// Obsolete requests for already-synced assets.

@@ -181,7 +181,7 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
         clob.clone(),
         books.clone(),
         connection_state.clone(),
-        RestAuditRecoveryChannels::new(resync_sender, ws_command_sender),
+        RestAuditRecoveryChannels::new(resync_sender, ws_command_sender.clone()),
         NoopRecordingHook,
         rest_pacer.clone(),
         config.rest_audit_config(),
@@ -194,6 +194,7 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
         NoopRecordingHook,
         config.resync_worker_config(),
     )?
+    .with_ws_command_sender(ws_command_sender)
     .with_rest_pacer(rest_pacer)
     .with_metrics(metrics);
     if let Some(redis_url) = &config.redis_url {
@@ -327,6 +328,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         config.resync_worker_config(),
     ) {
         Ok(worker) => worker
+            .with_ws_command_sender(ws_command_sender.clone())
             .with_rest_pacer(rest_pacer.clone())
             .with_metrics(metrics.clone()),
         Err(error) => {
@@ -719,6 +721,9 @@ fn log_resync_report(report: &ResyncRunReport, source: &str) {
         rest_failures = report.rest_failures,
         verification_failures = report.verification_failures,
         recording_failures = report.recording_failures,
+        resync_requeued_after_exhaustion = report.resync_requeued_after_exhaustion,
+        ambiguous_reconnect_requested = report.ambiguous_reconnect_requested,
+        ambiguous_reconnect_delivery_failed = report.ambiguous_reconnect_delivery_failed,
         outcomes = report.outcomes.len(),
         "resync worker drained"
     );
