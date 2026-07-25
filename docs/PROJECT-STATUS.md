@@ -93,16 +93,24 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   stale hash replay 的确定性 liveness 缺口；单 asset 连续 11 个 validator rounds（约 330 秒）
   `VIEW_DIRTY` 后恢复，期间 DRIFT/CONTENT_MISMATCH/non-resync drift 均为 0。修复只对一整轮
   homogeneous typed failure 请求 fresh session，并与 T2.3d 共用 generation latch；260 tests、
-  离线门禁与 `39912/34/3822/0` 回放全绿。**T2.3g 已证明 generation-wide reconnect 会对 quiet
-  assets 造成 SnapshotRollback collateral，因此 T2.3f 当前不得单独发布。**
+  离线门禁与 `39912/34/3822/0` 回放全绿。14:55 UTC 又有第二个 asset 精确复现该 cause，连续
+  五轮 Dirty 后随 REST 前移恢复；15:09–15:43 UTC 同一 ETH 12PM 市场又有 Down 三段 5/3/3
+  rounds 和 Up 一段 3 rounds 的同 cause 复现，均已自愈。当前 VM 仍是 T2.3d，故没有触发本地
+  已完成的 escalation。
+  **T2.3g 已证明 generation-wide reconnect 会对 quiet assets 造成 SnapshotRollback collateral，
+  因此 T2.3f 当前不得单独发布。**
 - **T2.3g 已建阻断卡、待设计实现**：07:36/07:44/07:58/08:00 UTC 四次 T2.3d 全局 reconnect 后，多组 quiet
   assets 的 fresh WS/REST snapshot 比断线前 verified floor 落后 1–7ms；BTC 6AM 与 ETH 4AM
   两组各持续 11 rounds Dirty，ETH 8AM Down 至少持续 35 rounds；第四次 reconnect 又使其 Up
   对侧持续 Dirty。两例旧 snapshot 确实缺少已验证的深度，不能放宽 rollback。修复须把 T2.3d、
   T2.3f 与 REST audit 的全部自动 `ForceReconnect` producer 统一改为不打断其他 books 的
-  target-scoped fresh snapshot。卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
+  target-scoped fresh snapshot。14:00 UTC 又确认同 generation live HashMismatch 后，self-valid REST
+  连续落后 fail-closed `resync_observed_watermark` 1ms 会形成五轮 `SnapshotRollback` stall；该
+  watermark 来自未验证 batch，不能误称 verified floor。它不是 reconnect collateral 或 T2.3f
+  replay mismatch，也必须以严格 rounds + elapsed/floor/generation gate 接入同一 target
+  coordinator，不能放宽 rollback。卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
 - **T3.2c 当前窗口继续只读观测**：START `2026-07-25T00:41:13Z`，RUN
-  `1784940073038-98998`，continuity/breach 仍正常，05:20 UTC 累计 13,392 validations 的 raw
+  `1784940073038-98998`，continuity/breach 仍正常，16:00 UTC 累计 46,988 validations 的 raw
   DRIFT=0、CONTENT_MISMATCH=0、source error=0、`non_resync_true_drift_count=0`。但当前 VM 仍是
   T2.3d binary，本窗口不能证明 T2.3f/T2.3g；若授权协调发布 T2.3f/T2.3g，必须归档本窗口并从新
   continuity proof 与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
@@ -123,8 +131,8 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   receive lag 与大量 Redis channel full，需独立阶梯负载/分片设计；不混入 BTC/ETH soak。
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 - **T2.3h recording retention / disk guard**：当前 recorder 只做 256 MiB 分段、不清理；
-  2026-07-25 14:03 UTC 只读审计时 recordings 已 13.11 GB、root 仅余 11.49 GB，近期增速约
-  3.3–4.7 GB/day，约 2.4–3.5 天会耗尽。现有 restart 逻辑依赖连续 segment 编号，禁止直接
+  2026-07-25 16:00 UTC 只读复核时 recordings 已 13.53 GB、root 仅余 11.05 GB，最近一小时折算约
+  5.4 GB/day、较长窗口约 2.8 天余量。现有 restart 逻辑依赖连续 segment 编号，禁止直接
   删除旧 prefix。已另卡设计 bounded retention、restart-safe epoch/manifest 与磁盘水位告警；
   VM 清理/部署仍需明确确认。卡：`docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
@@ -139,20 +147,22 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `/home/zhengmao/releases/polymarket-20260725T002805Z-t23d`，manifest SHA256
   `ec6d1f1d5720df09fe38ee7b900395929dc329e140c5af97443857b95c180230`，15/15 校验通过。
   marketdata/dashboard/validator PID 分别为 96517/84751/98998，NRestarts=0；marketdata
-  release/live/proc SHA256 均为 `fa6b7c1a…26318`，dashboard 未重启。catalog schema v2、
-  12 markets / 24 assets；08:02 UTC 为 22/24 Synced，Dirty 是 T2.3g 已定界的 quiet ETH 8AM
-  Up/Down SnapshotRollback；crypto/dashboard/validator/Redis/timers active，daily-temperature
-  inactive，dashboard 为 `http://192.168.50.110:8080`。
+  release/live/proc SHA256 均为 `fa6b7c1a…26318`，dashboard 未重启。catalog schema v2 且随到期
+  动态 rollover：16:00 UTC 为 14 markets / 28 assets、28/28 Synced，16:10 UTC 退役到期项后为
+  12/24、24/24 Synced。crypto/dashboard/validator/Redis/timers active，daily-temperature inactive，
+  dashboard 为 `http://192.168.50.110:8080`。
 - **当前正式窗口**：START `2026-07-25T00:41:13Z`，RUN `1784940073038-98998`；marketdata
   PID 96517 / InvocationID `d89d073b140b439a9b0d297876c12816` / NRestarts=0。proof SHA256
   `c34845066ea8f30f2b0622e28fcd2c32da747ea00c82d7e12e881266fabb03e2`，continuity 三项 true、
   breach absent，最早满 24h 为 `2026-07-26T00:41:13Z`。首 10 rounds / 240 validations 的
   DRIFT/CONTENT_MISMATCH/UNAVAILABLE/source error 全为 0，`non_resync_true_drift_count=0`。
-- **T2.3f 现场 episode**：03:24:15–03:29:45Z，同一 ETH Down asset 连续 11 rounds
+- **T2.3f 现场 episodes**：03:24:15–03:29:45Z，ETH Down asset 连续 11 rounds
   `VIEW_DIRTY(HashMismatch)`，约 330 秒后恢复；REST/Redis/recorder/continuity 均无 failure，
   资源没有饱和，raw DRIFT/CONTENT_MISMATCH/non-resync drift 仍为 0。RCA 证明 REST snapshot
-  自验后 replay retained stale-hash delta 会重复毒化同一 recovery queue；本地修复已提交任务卡，
-  VM 未写入、服务未重启，当前 continuity window 原样保留作只读证据。
+  自验后 replay retained stale-hash delta 会重复毒化同一 recovery queue。14:55–15:43Z 在 ETH
+  12PM 市场又重复出现五段相同 cause（其中一段 Up/Down 并发），均已自愈；这确认本地 T2.3f
+  gate，但也再次证明其全局 reconnect 不能早于 T2.3g 单独发布。VM 未写入、服务未重启，当前
+  continuity window 原样保留作只读证据。
 - **T2.3g reconnect collateral episode**：07:36:56Z、07:44:01Z、07:58:03Z 与 08:00:02Z 的
   T2.3d controlled reconnect 各将全部 books fail-closed；quiet assets 的 fresh WS/REST dump 落后
   本地 verified floor，形成
@@ -203,8 +213,9 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 ## 7. 已知未决问题
 1. **T2.3g target-scoped recovery**：generation-wide `ForceReconnect` 会把单 asset liveness 修复
    扩散成 quiet assets 的 SnapshotRollback Dirty；必须先改成不打断其他 books 的 target-scoped
-   fresh snapshot；T2.3d、T2.3f 与 REST audit 的自动全局 reconnect caller 都须迁移。它阻断
-   T2.3f VM 发布，不能以接受旧 snapshot 规避。
+   fresh snapshot；T2.3d、T2.3f 与 REST audit 的自动全局 reconnect caller 都须迁移，新增的
+   same-generation `IntegrityFault(HashMismatch) -> SnapshotRollbackStall` 也须接入同一 coordinator。
+   它阻断 T2.3f VM 发布，不能以接受旧 snapshot 规避。
 2. **T2.3f 尚未发布**：本地 control-plane 修复已完整验收，但会增加全局 reconnect 来源；必须先
    完成 T2.3g，再协调发布。生产发布会改变 marketdata InvocationID，需归档当前窗口并重建
    proof/baseline、重新跑满 24 小时，且必须取得用户明确确认。
@@ -220,8 +231,8 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
    生产 in-flight 区间。
 7. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
-8. **录制磁盘无 retention**：recordings 已占 13.11 GB 且近期增长约 3.3–4.7 GB/day；root 仅余
-   11.49 GB。当前 segment discovery 依赖从 0 开始的连续编号，不能用通用清理脚本直接删除旧
+8. **录制磁盘无 retention**：recordings 已占 13.53 GB；root 仅余 11.05 GB，最近一小时折算约
+   5.4 GB/day。当前 segment discovery 依赖从 0 开始的连续编号，不能用通用清理脚本直接删除旧
    prefix。T2.3h 已建卡；它不是本轮 reconnect 根因，但在下一次长期 soak/AWS 常驻前需处理。
 
 ## 8. 后续里程碑（不在 M1）

@@ -40,15 +40,18 @@ T2.3f `2593609` 已在小时巡检 RCA 后完成本地修复，VM 尚未部署�
 tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
 回放 `39912/34/3822/0` 不变。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
 cache 仍为 500ms，并已随 T3.5e 发布。
-T2.3d 已在 VM 只切换 marketdata data-plane；当前 dynamic catalog 12 markets / 24 assets 的
-schema-v2 gate、全 API、真实页面、warmup 与正式首 10 rounds 均通过。T3.2d continuity proof 已
-绑定当前 release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
+T2.3d 已在 VM 只切换 marketdata data-plane；dynamic catalog 随到期 rollover，16:00 UTC 为
+14 markets / 28 assets、28/28 Synced，16:10 UTC 退役到期项后为 12/24、24/24 Synced；schema-v2
+gate、全 API、真实页面、warmup 与正式首 10 rounds 均通过。T3.2d continuity proof 已绑定当前
+release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
 
 1. **T2.3g target-scoped fresh snapshot** — 生产已证明 T2.3d generation-wide reconnect 会把
    单 asset 恢复扩散成 quiet assets 的持续 SnapshotRollback；旧 snapshot 有真实深度缺失，禁止
    放宽 rollback。先按 `docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md` 把 T2.3d/T2.3f
-   escalation 以及 REST audit 的自动全局 reconnect 改成不打断其他 books 的统一 target refresh，
-   并完成全套离线门禁与回放。
+   escalation 以及 REST audit 的自动全局 reconnect 改成不打断其他 books 的统一 target refresh；
+   同时纳入 14:00 UTC 已复现的 same-generation live HashMismatch 后 homogeneous
+   `SnapshotRollbackStall`，用 rounds + elapsed/floor/generation typed gate 排除短暂 REST lag，并
+   完成全套离线门禁与回放。
 2. **T2.3f/T2.3g 协调 VM 发布 + strict soak 重开** — T2.3f 本地窄修复已全绿，但会增加
    reconnect 来源，因此不得单独发布。生产发布、restart、proof/baseline 重建必须先取得用户明确
    确认；不得跨 marketdata invocation 续算。
@@ -70,10 +73,11 @@ schema-v2 gate、全 API、真实页面、warmup 与正式首 10 rounds 均通�
   bounded reconnect 修复。卡：`docs/tasks/T2.3e-fresh-session-arbitration-token.md`。
 - **T2.2b daily-temperature capacity** — 3,366 assets 现场不稳定，保持停止，另做容量阶梯
   与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
-- **T2.3h recording retention / disk guard** — recorder 当前只分段、不清理；现场 recordings
-  13.11 GB、root 余 11.49 GB，近期约 3.3–4.7 GB/day。连续 segment 编号是 restart 契约，禁止
-  用通用脚本直接删除旧 prefix。卡已记录 restart-safe retention、磁盘告警和部署约束；VM 清理/
-  部署仍需用户明确确认。卡：`docs/tasks/T2.3h-recording-retention-disk-guard.md`。
+- **T2.3h recording retention / disk guard** — recorder 当前只分段、不清理；16:00 UTC 现场
+  recordings 13.53 GB、root 余 11.05 GB，最近一小时折算约 5.4 GB/day。连续 segment 编号是
+  restart 契约，禁止用通用脚本直接删除旧 prefix。卡已记录 restart-safe retention、磁盘告警和
+  部署约束；VM 清理/部署仍需用户明确确认。卡：
+  `docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
 ## 部署到 VM（soak 用）
 本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制，也不能使用只覆盖单组件的
