@@ -89,7 +89,8 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T3.1e | 680469f | append-only reference-fork reconciliation + ingress/filesystem proof + fail-closed soak acceptance v2 |
 | T2.3i | 688eabc | market+generation+RecoveryToken versioned resync coalescing；active/delayed supersession 与 no-spin drain |
 | T2.3j | e6868ca | same-incarnation admission liveness；保留 completion exact-CAS 与跨 lineage fail-closed |
-| T3.5g | 本提交 | T3.1e/T2.3i/T2.3j VM 原生构建、rejected-canary 归档与 10-round 短验收 |
+| T3.5g | db8ab21 | T3.1e/T2.3i/T2.3j VM 原生构建、rejected-canary 归档与 10-round 短验收 |
+| T3.5h | 本提交 | 200 GiB 数据盘迁移、accepted release 重启与 strict 24h soak 起跑 |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -150,8 +151,17 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `1784940073038-98998`，continuity/breach 仍正常；22:17:44 UTC round 2594 累计唯一一条 raw
   DRIFT=1、CONTENT_MISMATCH=1、`non_resync_true_drift_count=1`，故本窗口永久不能通过。23:02 UTC
   已恢复 24/24 Synced，且没有本地 apply/hash、REST transport、Redis、recorder、资源或 continuity
-  failure。发布前已归档至 `~/soak/pre-t31e-t23i-20260726T090200Z/`；当前没有正式 24h 窗口，
-  validator 与 health/verdict timers 均停止，不能跨 invocation 续算。
+  failure。发布前已归档至 `~/soak/pre-t31e-t23i-20260726T090200Z/`，不能跨 invocation 续算。
+- **T3.5h 数据迁移完成，新的 T3.2c 正式窗口正在运行**：新增 `/dev/sdb1` 200 GiB ext4 数据盘
+  以稳定 UUID 挂载 `/data`；reference evidence 经 manifest/dry-run 校验后 bind 到原 canonical
+  路径，旧 recordings 归档至新盘。marketdata/validator 对 `/data` 与 bind mount 均 fail closed。
+  accepted `e6868ca` marketdata 从新盘重启后 warmup 11 rounds 全绿；正式 START
+  `2026-07-26T15:58:46Z`、RUN `1785081526180-227029`，最早完成时间
+  `2026-07-27T15:58:46Z`。首 10 rounds / 260 validations 序列连续，catalog rollover 为
+  28→24 assets，DRIFT/CONTENT_MISMATCH/source error/non-resync drift 全 0，最长连续 Dirty=1。
+  continuity proof/health 正常、breach absent，两个 timers active/waiting。当前仍是滚动 `REVIEW`，
+  仅因最新一轮未完全 content-resolved，不能提前当作 24h PASS。卡：
+  `docs/tasks/T3.5h-vm-data-volume-and-soak-start.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -169,28 +179,40 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   receive lag 与大量 Redis channel full，需独立阶梯负载/分片设计；不混入 BTC/ETH soak。
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 - **T2.3h recording retention / disk guard**：当前 recorder 只做 256 MiB 分段、不清理；
-  T3.5g 验收时 root 仅余约 6.25 GiB，reference evidence 当前约以 9–14 GB/day 增长。现有
-  restart/append-only proof 依赖连续 prefix，禁止直接删除。已另卡设计 bounded retention、
-  restart-safe epoch/manifest 与磁盘水位告警；扩盘、清理或 retention 部署仍需明确确认。卡：
+  T3.5h 已把 recordings/evidence 迁到 200 GiB 数据盘并将 root 恢复到 29% used，解除本次 24h
+  窗口阻塞；但 reference evidence 仍约以 9–14 GB/day 增长，177 GiB 可用空间只约 12–20 天。
+  restart/append-only proof 依赖连续 prefix，禁止用通用删除脚本。bounded retention、restart-safe
+  epoch/manifest 与磁盘水位告警仍须另卡实现。卡：
   `docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
 ### 待做（Claude/人工，涉及生产机/延迟）
-- **T3.2**：先完成 T2.3h/扩盘，再从新 START/RUN/proof/baseline 跑满 24h，并执行独立
-  duration/cadence/raw/summary/process/journal/Redis/strict coverage 终验（见 §6）。
+- **T3.2**：扩盘和新 START/RUN/proof/baseline 已完成；继续跑到
+  `2026-07-27T15:58:46Z` 后执行独立 duration/cadence/raw/summary/process/journal/Redis/strict
+  coverage 终验（见 §6）。
 - **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **当前 accepted short-canary release**：source `e6868cac76ce6ff92bb4a55ad7e057ab7f4087dd`，
+- **当前 accepted release**：source `e6868cac76ce6ff92bb4a55ad7e057ab7f4087dd`，
   release `/home/zhengmao/releases/polymarket-20260726T092500Z-e6868ca/`。marketdata 于
-  `2026-07-26T09:24:45Z` 启动，PID `211650`、InvocationID
-  `58a524240fe046b98be8fa2afae2e3e5`、NRestarts=0，release/live/proc SHA256 均为
-  `11a6e88a0164637098a8405427bc2979f22647d924e7729a6cfc7bbc99b4e573`。12 markets / 24 assets
-  全 Synced，WS healthy/stable。dashboard PID `84751` 与 Redis PID `2282` 全程未变；validator
-  warmup 已停止归档，health/verdict timers 与 daily-temperature inactive。完整证据见 T3.5g。
-- **当前无正式 24h 窗口**：旧 T3.2c 已归档至
-  `~/soak/pre-t31e-t23i-20260726T090200Z/`。short canary 未生成新的 START/RUN/proof，也不得跨
-  marketdata invocation 续算；root 仅余约 6.25 GiB，须先扩盘或完成 T2.3h 才能重开。
+  `2026-07-26T15:30:48Z` 从新盘启动，PID `220051`、InvocationID
+  `39597f1999cc435eb0055f13f36f5796`、NRestarts=0，release/live/proc SHA256 均为
+  `11a6e88a0164637098a8405427bc2979f22647d924e7729a6cfc7bbc99b4e573`。当前动态 catalog 为
+  12 markets / 24 assets，全 Synced，WS healthy/stable。dashboard PID `84751` 与 Redis PID
+  `2282` 未重启；daily-temperature inactive。完整 code release 证据见 T3.5g，存储/重启证据见
+  T3.5h。
+- **当前 T3.2c 正式 24h 窗口**：START `2026-07-26T15:58:46Z`、RUN
+  `1785081526180-227029`、最早完成时间 `2026-07-27T15:58:46Z`。marketdata proof SHA256
+  `5859939f62e3e93f03038074b7e665309d02f2c801a7d2e6f49f14d3f57e3ca2`，proof/process/release/
+  journal witness 均匹配，breach absent；validator PID `227029` / InvocationID
+  `58ea0cc6ef8145f48e619908d237c371`，health/verdict timers active/waiting。首 10 rounds 核心指标
+  全绿，但 24h duration 与最终 100% content-resolved gate 尚未完成。
+- **当前存储**：`/dev/sdb1`（UUID `cd49efef-41b1-4284-8bee-8fe3f7eb6985`）挂载 `/data`；
+  `/data/polymarket/reference-evidence` bind 到 `/var/lib/pm-reference-evidence`，live writer FD 均在
+  device `8,17`。root 为 29% used / 约 22 GiB available；数据盘为 10% used / 约 177 GiB
+  available。immutable ops release 为
+  `/home/zhengmao/releases/polymarket-storage-20260726T151932Z-db8ab21/`，manifest 文件 SHA256
+  `a214245ac7625e09c81a1f7e382943b9ee4e016ad0c413848b1dd3d5fc2c14e6`。
 - **T2.3f 现场 episodes**：03:24:15–03:29:45Z，ETH Down asset 连续 11 rounds
   `VIEW_DIRTY(HashMismatch)`，约 330 秒后恢复；REST/Redis/recorder/continuity 均无 failure，
   资源没有饱和，raw DRIFT/CONTENT_MISMATCH/non-resync drift 仍为 0。RCA 证明 REST snapshot
@@ -252,9 +274,10 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **正式 24h soak 被磁盘容量阻断**：组合 short canary 已接受，但 reference evidence 约以
-   9–14 GB/day 增长，root 仅余约 6.25 GiB。必须先扩盘或完成 T2.3h restart-safe retention；不得
-   直接删除 append-only prefix，也不得把 short canary 续算为正式窗口。
+1. **正式 24h soak 正在运行，最终裁决未到时**：200 GiB 扩盘、迁移、新 START/RUN/proof/
+   baseline 均已完成，最早终验时间为 `2026-07-27T15:58:46Z`。当前首 10 rounds 核心指标为 0，
+   但仍须跑满 duration 并满足最新 catalog round 100% content-resolved；不得把滚动状态提前称为
+   PASS。按 9–14 GB/day 增长，数据盘剩余空间约 12–20 天，T2.3h 长期 retention/水位告警仍未完成。
 2. **T3.1e upstream same-timestamp reference fork**：原窗口的唯一 true drift 已证明不是本地
    mirror defect，而是 WS/REST 对同 timestamp 发布两个自洽版本。raw fail-closed 记录继续保留；
    append-only retrospective reconciliation 的 writer/permission/validator 已通过短 canary，但仍需
