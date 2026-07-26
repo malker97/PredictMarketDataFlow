@@ -2649,6 +2649,43 @@ async fn transport_failure_adopts_buffered_same_incarnation_revision_before_retr
     assert!(books.read().get(asset_id).unwrap().sync_state().is_synced());
 }
 
+#[tokio::test]
+async fn queued_request_survives_same_incarnation_buffer_revision() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let request_before_buffer = request(&books, asset_id, market);
+    buffer_recovery_revision(&books, asset_id, market, "250");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+            market, asset_id, "300", "0.5",
+        ))]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request_before_buffer).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(report.requests_stale, 0);
+    assert_eq!(observer.call_count(), 1);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 1, .. }]
+    ));
+    assert!(books.read().get(asset_id).unwrap().sync_state().is_synced());
+}
+
 #[tokio::test(start_paused = true)]
 async fn newer_version_wakes_delayed_five_ten_and_three_hundred_seconds_then_drains_on_close() {
     let delays = [5_u64, 10, 20, 40, 80, 160, 300];

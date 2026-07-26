@@ -87,7 +87,8 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3g | a0d3bdb | 四类 cause 统一 target-scoped fresh snapshot；RecoveryToken 双重 CAS；移除自动全局 reconnect |
 | T1.4c | 94170aa | raw sidecar + lock-ordered causal journal + per-asset evidence/source gate（T3.1e-B 前置）|
 | T3.1e | 680469f | append-only reference-fork reconciliation + ingress/filesystem proof + fail-closed soak acceptance v2 |
-| T2.3i | 本提交 | market+generation+RecoveryToken versioned resync coalescing；active/delayed supersession 与 no-spin drain |
+| T2.3i | 688eabc | market+generation+RecoveryToken versioned resync coalescing；active/delayed supersession 与 no-spin drain |
+| T2.3j | 本提交 | same-incarnation admission liveness；保留 completion exact-CAS 与跨 lineage fail-closed |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -99,8 +100,8 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   homogeneous typed failure 请求 fresh session，并与 T2.3d 共用 generation latch；260 tests、
   离线门禁与 `39912/34/3822/0` 回放全绿。14:55 UTC 又有第二个 asset 精确复现该 cause，连续
   五轮 Dirty 后随 REST 前移恢复；15:09–15:43 UTC 同一 ETH 12PM 市场又有 Down 三段 5/3/3
-  rounds 和 Up 一段 3 rounds 的同 cause 复现，均已自愈。当前 VM 仍是 T2.3d，故没有触发本地
-  已完成的 escalation。
+  rounds 和 Up 一段 3 rounds 的同 cause 复现，均已自愈。T2.3f 已随首次 `688eabc` 组合 canary
+  进入 VM，但该 release 因 T2.3i admission 回归被整体拒绝，尚无独立现场接受结论。
   **T2.3g 已证明 generation-wide reconnect 会对 quiet assets 造成 SnapshotRollback collateral，
   因此 T2.3f 当前不得单独发布。**
 - **T2.3g 本地实现已完成、尚未部署**：07:36/07:44/07:58/08:00 UTC 四次 T2.3d 全局 reconnect 后，多组 quiet
@@ -114,16 +115,23 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   replay mismatch，也必须以严格 rounds + elapsed/floor/generation gate 接入同一 target
   coordinator，不能放宽 rollback。现已删除全部自动 `ForceReconnect` producer，以隔离 one-shot
   target WS、四类 typed cause、`RecoveryToken` preflight/commit CAS、并发/spacing/deadline/cooldown
-  边界完成本地修复；全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。VM 仍运行 T2.3d。
+  边界完成本地修复；全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。已随首次 `688eabc`
+  组合 canary 进入 VM，但该 release 因 T2.3i admission 回归被整体拒绝。
   卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
-- **T2.3i 本地实现与独立验收已完成、待协调发布**：resync request 以
+- **T2.3i 已完成本地实现，首次 VM canary 已拒绝**：resync request 以
   `market + connection_generation + RecoveryToken` 绑定 recovery episode；queued/active/delayed
   coalescing 只接受与 live authority 完全相符的新版本，exact duplicate 不重置 backoff/evidence，旧
   token/generation/catalog mapping 均 stale。active 最多完成当前 REST 后停止旧 round，5/10/300 秒
   delayed 可即时唤醒，channel close drain 已接收版本；same-inc revision 作为内部 continuation，不把
-  superseded round 误计 exhausted。全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。卡：
-  `docs/tasks/T2.3i-resync-request-versioning.md`。
-- **T3.1e-B 本地实现与独立验收已完成、待协调发布**：22:17:44 UTC 唯一 non-resync DRIFT
+  superseded round 误计 exhausted。`688eabc` 首次 canary 在请求入队后、worker admission 前同
+  incarnation revision 被 buffer 推进时把合法 request 判 stale，最终形成 12/12 orphan Dirty；该
+  release 已拒绝。卡：`docs/tasks/T2.3i-resync-request-versioning.md`。
+- **T2.3j 本地修复与独立验收已完成、待精确提交重部署**：worker admission 允许同 market、同
+  generation、同 incarnation 且不晚于 live revision 的请求进入，并在 dispatch 前采用 live evidence；
+  同 lineage 较旧 revision 不能覆盖 queued/active/delayed 较新 work，跨 lineage 仍 fail closed，REST
+  completion exact token CAS 不变。全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。卡：
+  `docs/tasks/T2.3j-same-incarnation-resync-liveness.md`。
+- **T3.1e-B 本地实现与独立验收已完成，首次 evidence canary 已安装但未接受**：22:17:44 UTC 唯一 non-resync DRIFT
   证明为上游 WS/REST same-timestamp split-brain：WS/raw 可重建 ask `0.55=610` 且 advertised hash
   自洽，REST 独立自洽为 `620`，任何 raw prefix 都不能得到 `620`，下一轮重新收敛。当前 raw
   `DRIFT + MISMATCH` 按 fail-closed 契约正确；禁止用宽松时间窗或“WS hash 自洽”吞掉真实漏包。
@@ -131,14 +139,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   primary `ROLE/G1/A1/files/A2/G2/ROLE`、WS/REST/target-refresh ingress fence、streaming raw/journal
   replay、stable-prefix manifest 与 tracker/soak 双层 fail-closed 校验；旧/缺字段/篡改 proof 不能
   获益，原始 DRIFT/MISMATCH 永不覆盖。全仓 offline 四门禁、continuity 正负例与
-  `39912/34/3822/0` 回放全绿。独立 evidence root 为 `/var/lib/pm-reference-evidence`；VM 尚未发布。
+  `39912/34/3822/0` 回放全绿。独立 evidence root 为 `/var/lib/pm-reference-evidence`；首次随
+  `688eabc` canary 安装，因 T2.3i admission 回归尚未形成可接受 release。
   卡：`docs/tasks/T3.1e-upstream-same-timestamp-reference-fork.md`。
-- **T3.2c 当前窗口已 strict FAIL、继续只读取证**：START `2026-07-25T00:41:13Z`，RUN
+- **T3.2c 旧窗口已 strict FAIL 并归档**：START `2026-07-25T00:41:13Z`，RUN
   `1784940073038-98998`，continuity/breach 仍正常；22:17:44 UTC round 2594 累计唯一一条 raw
   DRIFT=1、CONTENT_MISMATCH=1、`non_resync_true_drift_count=1`，故本窗口永久不能通过。23:02 UTC
   已恢复 24/24 Synced，且没有本地 apply/hash、REST transport、Redis、recorder、资源或 continuity
-  failure。当前 VM 仍是 T2.3d binary，也不能证明 T2.3f/T2.3g；下一次授权发布后必须归档本窗口，
-  从新 continuity proof 与 metrics baseline 重新起算 24 小时，不能跨 invocation 续算。
+  failure。发布前已归档至 `~/soak/pre-t31e-t23i-20260726T090200Z/`；当前没有正式 24h 窗口，
+  validator 与 health/verdict timers 均停止，不能跨 invocation 续算。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -168,19 +177,16 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **当前 T2.3d release 与 strict soak**：release 为
-  `/home/zhengmao/releases/polymarket-20260725T002805Z-t23d`，manifest SHA256
-  `ec6d1f1d5720df09fe38ee7b900395929dc329e140c5af97443857b95c180230`，15/15 校验通过。
-  marketdata/dashboard/validator PID 分别为 96517/84751/98998，NRestarts=0；marketdata
-  release/live/proc SHA256 均为 `fa6b7c1a…26318`，dashboard 未重启。catalog schema v2 且随到期
-  动态 rollover：16:00 UTC 为 14 markets / 28 assets、28/28 Synced，16:10 UTC 退役到期项后为
-  12/24、24/24 Synced。crypto/dashboard/validator/Redis/timers active，daily-temperature inactive，
-  dashboard 为 `http://192.168.50.110:8080`。
-- **当前正式窗口**：START `2026-07-25T00:41:13Z`，RUN `1784940073038-98998`；marketdata
-  PID 96517 / InvocationID `d89d073b140b439a9b0d297876c12816` / NRestarts=0。proof SHA256
-  `c34845066ea8f30f2b0622e28fcd2c32da747ea00c82d7e12e881266fabb03e2`，continuity 三项 true、
-  breach absent，最早满 24h 为 `2026-07-26T00:41:13Z`。首 10 rounds / 240 validations 的
-  DRIFT/CONTENT_MISMATCH/UNAVAILABLE/source error 全为 0，`non_resync_true_drift_count=0`。
+- **当前失败 canary（待 T2.3j 重部署）**：首次组合 release source 为 `688eabc`，marketdata 于
+  `2026-07-26T08:58:59Z` 启动，PID `199225`、InvocationID
+  `91586c48140f4770a68048a9350cc457`、NRestarts=0，live SHA256
+  `628df24b18d811b1d8d6def6a471728a1f7c552f9dd8fef6d47aef8fa4340119`。health 最终为
+  `12 synced / 12 dirty`，已由 T2.3j RCA 定位为 same-incarnation admission liveness 回归，因此该
+  canary 明确拒绝。dashboard PID `84751` 与 Redis PID `2282` 全程未变；validator 和 health/verdict
+  timers 保持停止，daily-temperature inactive。
+- **当前无正式 24h 窗口**：旧 T3.2c 已归档至
+  `~/soak/pre-t31e-t23i-20260726T090200Z/`。失败 canary 未生成新的 START/RUN/proof，也不得跨
+  marketdata invocation 续算；待 T2.3j 精确提交 canary 通过和磁盘容量处置后才能重开。
 - **T2.3f 现场 episodes**：03:24:15–03:29:45Z，ETH Down asset 连续 11 rounds
   `VIEW_DIRTY(HashMismatch)`，约 330 秒后恢复；REST/Redis/recorder/continuity 均无 failure，
   资源没有饱和，raw DRIFT/CONTENT_MISMATCH/non-resync drift 仍为 0。RCA 证明 REST snapshot
@@ -242,34 +248,30 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T2.3g target-scoped recovery 尚未发布**：本地已将 T2.3d、T2.3f、REST audit 与
-   `SnapshotRollbackStall` 迁入隔离 target refresh，并用 RecoveryToken CAS 保留 fail-closed；VM 仍是
-   T2.3d，尚无现场验收。
-2. **T2.3f/T2.3g 协调发布待确认**：两项本地修复均完整验收。生产发布会改变 marketdata
-   InvocationID，需归档当前窗口并重建
-   proof/baseline、重新跑满 24 小时，且必须取得用户明确确认。
-3. **T3.1e upstream same-timestamp reference fork**：当前窗口的唯一 true drift 已证明不是本地
-   mirror defect，而是 WS/REST 对同 timestamp 发布两个自洽版本。现有 raw fail-closed 语义正确，
-   但会永久判死 strict soak；是否保持该口径或增加独立、append-only 的事后 reconciliation，需
-   用户裁决和严格 proof 设计，禁止 blanket downgrade。已另卡。
-4. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
+1. **组合 canary 待 T2.3j 重部署接受**：T2.3f/T2.3g/T3.1e/T2.3i 已进入首次 VM canary，因
+   T2.3i same-incarnation admission liveness 回归产生 12/12 orphan Dirty 而拒绝；T2.3j 本地修复与
+   全仓门禁已完成。重部署必须从精确提交 VM 原生构建，并验证全 catalog Synced 与 10 个 validator
+   rounds；失败 canary 不能计入正式 soak。
+2. **T3.1e upstream same-timestamp reference fork**：原窗口的唯一 true drift 已证明不是本地
+   mirror defect，而是 WS/REST 对同 timestamp 发布两个自洽版本。raw fail-closed 记录继续保留；
+   append-only retrospective reconciliation 已实现，但首次 evidence canary 随上述组合 release 一并
+   被拒绝，仍需重部署现场验收。
+3. **T1.3e resync attempt ownership**：T1.3d 当前依赖 singleton worker + asset dedupe；若
    未来开放第二个 caller，需要 generation/token 防止旧 attempt ABA。已另卡。
-5. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
+4. **T2.3e fresh-session arbitration token**：invalid first full snapshot 会在 verify 前消费当前
    generation 的一次性 fresh-session privilege；需要 commit-after-verify hardening，已另卡。
-6. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
+5. **T1.4b / bug #4 观测缺口**：JSONL v1 无 causal live apply/resync journal，已定界并
    defer 出 M1；未来必须走 v2 或独立 versioned companion journal，不能改写 v1 契约。
-7. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
+6. **残余 hash 失配**：同一 25,000 行录制在 T1.3f 后为 34（其中 3 次 REST 自验失败、2 次
    旧 snapshot replay proof 失败由新路径显式观察并继续 fail closed）；price-change 20、REST
    snapshot 14、WS snapshot 0。JSONL v1 不含 live attempt/apply journal，剩余项不能全部映射回
    生产 in-flight 区间。
-8. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
+7. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
-9. **录制磁盘无 retention**：recordings 已占 13.53 GB；root 仅余 11.05 GB，最近一小时折算约
-   5.4 GB/day。当前 segment discovery 依赖从 0 开始的连续编号，不能用通用清理脚本直接删除旧
-   prefix。T2.3h 已建卡；它不是本轮 reconnect 根因，但在下一次长期 soak/AWS 常驻前需处理。
-10. **resync request 缺 recovery-episode versioning**：asset-level dedupe 会保留首个 trigger；并行
-    producer 的更新 episode 可能无法形成正确 rollback-stall evidence。T2.3i 已另卡，禁止采用无
-    token 的 last-arrival replacement；协调发布前须裁决。
+8. **录制与 evidence 磁盘无 retention**：reference evidence 当前约 9–14 GB/day，root 仅余约
+   7.5 GiB；当前 segment discovery/append-only proof 都不能用通用清理脚本直接删除 prefix。
+   T2.3h 已建卡；它不是本轮 admission 根因，但正式 24h soak/AWS 常驻前必须扩盘或实现
+   restart-safe retention。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。

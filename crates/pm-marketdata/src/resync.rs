@@ -400,6 +400,15 @@ impl RequestVersion {
             recovery_token: request.recovery_token,
         }
     }
+
+    fn precedes_in_same_lineage(&self, other: &Self) -> bool {
+        // Revision is monotonic only inside one incarnation. Cross-incarnation authority must
+        // continue to come from the live book instead of numeric token ordering.
+        self.market == other.market
+            && self.connection_generation == other.connection_generation
+            && self.recovery_token.incarnation == other.recovery_token.incarnation
+            && self.recovery_token.revision < other.recovery_token.revision
+    }
 }
 
 #[derive(Debug)]
@@ -461,7 +470,9 @@ fn coalesce_request(
     {
         return if incoming == RequestVersion::of(&queued.request) {
             RequestDisposition::Duplicate
-        } else if !current_authority {
+        } else if !current_authority
+            || incoming.precedes_in_same_lineage(&RequestVersion::of(&queued.request))
+        {
             RequestDisposition::Stale
         } else {
             *queued = PendingRequest::new(request);
@@ -476,7 +487,9 @@ fn coalesce_request(
             .unwrap_or(&active_request.pending);
         return if incoming == RequestVersion::of(&latest.request) {
             RequestDisposition::Duplicate
-        } else if !current_authority {
+        } else if !current_authority
+            || incoming.precedes_in_same_lineage(&RequestVersion::of(&latest.request))
+        {
             RequestDisposition::Stale
         } else {
             active_request.replacement = Some(PendingRequest::new(request));
@@ -488,7 +501,10 @@ fn coalesce_request(
     if let Some(delayed_request) = delayed.get(&asset_id) {
         return if incoming == RequestVersion::of(&delayed_request.pending.request) {
             RequestDisposition::Duplicate
-        } else if !current_authority {
+        } else if !current_authority
+            || incoming
+                .precedes_in_same_lineage(&RequestVersion::of(&delayed_request.pending.request))
+        {
             RequestDisposition::Stale
         } else {
             delayed.remove(&asset_id);
@@ -996,7 +1012,16 @@ where
             .get(&request.asset_id)
             .is_some_and(|book| {
                 book.market() == request.market
-                    && book.recovery_token() == request.recovery_token
+                    && {
+                        let current = book.recovery_token();
+                        // The producer captures a request in the same critical section as the
+                        // fault, but ordinary Dirty/Resyncing buffer mutations can advance the
+                        // live revision before the channel is drained. That request still owns
+                        // this incarnation; process_request refreshes it before the first REST.
+                        current == request.recovery_token
+                            || (current.incarnation == request.recovery_token.incarnation
+                                && request.recovery_token.revision <= current.revision)
+                    }
                     && matches!(
                         book.sync_state().kind(),
                         SyncStateKind::Dirty | SyncStateKind::Resyncing
@@ -2318,6 +2343,75 @@ mod tests {
                 .map(|entry| entry.request.market.as_str()),
             Some("current-market")
         );
+    }
+
+    #[test]
+    fn older_same_lineage_request_cannot_replace_newer_tracked_work() {
+        let request_at = |revision, label: &str| ResyncRequest {
+            asset_id: "asset".to_owned(),
+            market: "market".to_owned(),
+            trigger: ResyncTrigger::UnknownEvent(label.to_owned()),
+            connection_generation: 7,
+            recovery_token: RecoveryToken {
+                incarnation: 11,
+                revision,
+            },
+        };
+        let newer = request_at(9, "newer");
+        let older = request_at(8, "older");
+
+        let mut pending = VecDeque::from([PendingRequest::new(newer.clone())]);
+        assert_eq!(
+            coalesce_request(
+                older.clone(),
+                true,
+                &mut pending,
+                &mut BTreeMap::new(),
+                &mut BTreeMap::new(),
+            ),
+            RequestDisposition::Stale
+        );
+        assert_eq!(pending[0].request.trigger, newer.trigger);
+
+        let (supersession, _) = watch::channel(None);
+        let mut active = BTreeMap::from([(
+            "asset".to_owned(),
+            ActiveRequest {
+                pending: PendingRequest::new(newer.clone()),
+                replacement: None,
+                supersession,
+            },
+        )]);
+        assert_eq!(
+            coalesce_request(
+                older.clone(),
+                true,
+                &mut VecDeque::new(),
+                &mut active,
+                &mut BTreeMap::new(),
+            ),
+            RequestDisposition::Stale
+        );
+        assert!(active["asset"].replacement.is_none());
+
+        let mut delayed = BTreeMap::from([(
+            "asset".to_owned(),
+            DelayedRequest {
+                pending: PendingRequest::new(newer.clone()),
+                ready_at: Instant::now() + Duration::from_secs(5),
+            },
+        )]);
+        assert_eq!(
+            coalesce_request(
+                older,
+                true,
+                &mut VecDeque::new(),
+                &mut BTreeMap::new(),
+                &mut delayed,
+            ),
+            RequestDisposition::Stale
+        );
+        assert_eq!(delayed["asset"].pending.request.trigger, newer.trigger);
     }
 
     #[test]
