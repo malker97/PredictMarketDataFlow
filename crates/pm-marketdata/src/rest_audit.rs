@@ -18,7 +18,7 @@ use crate::redis::{RedisPublishChange, RedisPublisherHandle};
 use crate::resync::{RestBookClient, RestBookPayload, RestRequestPacer};
 use crate::ws::{
     ConnectionSession, RecordingHook, ResyncRequest, ResyncTrigger, SharedBookSet,
-    SharedConnectionState, WsCommand,
+    SharedConnectionState, TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
 };
 
 /// Default delay between globally round-robin audit selections.
@@ -109,7 +109,7 @@ struct AuditCandidate {
 #[derive(Clone, Debug)]
 pub struct RestAuditRecoveryChannels {
     resync_sender: mpsc::UnboundedSender<ResyncRequest>,
-    ws_command_sender: mpsc::Sender<WsCommand>,
+    target_refresh_sender: mpsc::Sender<TargetRefreshRequest>,
 }
 
 impl RestAuditRecoveryChannels {
@@ -117,11 +117,11 @@ impl RestAuditRecoveryChannels {
     #[must_use]
     pub fn new(
         resync_sender: mpsc::UnboundedSender<ResyncRequest>,
-        ws_command_sender: mpsc::Sender<WsCommand>,
+        target_refresh_sender: mpsc::Sender<TargetRefreshRequest>,
     ) -> Self {
         Self {
             resync_sender,
-            ws_command_sender,
+            target_refresh_sender,
         }
     }
 }
@@ -132,7 +132,7 @@ pub struct RestAuditWorker<C, R> {
     books: SharedBookSet,
     connection_state: SharedConnectionState,
     resync_sender: mpsc::UnboundedSender<ResyncRequest>,
-    ws_command_sender: mpsc::Sender<WsCommand>,
+    target_refresh_sender: mpsc::Sender<TargetRefreshRequest>,
     recording: R,
     pacer: Arc<RestRequestPacer>,
     config: RestAuditConfig,
@@ -162,7 +162,7 @@ where
             books,
             connection_state,
             resync_sender: recovery.resync_sender,
-            ws_command_sender: recovery.ws_command_sender,
+            target_refresh_sender: recovery.target_refresh_sender,
             recording,
             pacer,
             config: config.validate()?,
@@ -418,6 +418,7 @@ where
             self.record_obsolete(report, &capture, "book_changed");
             return;
         }
+        let recovery_token = book.recovery_token();
         drop(books);
         drop(connection);
 
@@ -433,26 +434,50 @@ where
                 rest_timestamp: reference.timestamp.clone(),
                 rest_hash: reference.hash.clone(),
             },
+            connection_generation: capture.session.generation,
         };
-        let reconnect_requested = if ordering == Ordering::Equal {
-            match self.ws_command_sender.try_send(WsCommand::ForceReconnect) {
-                Ok(()) => true,
+        let target_refresh_required = ordering == Ordering::Equal;
+        let target_refresh_requested = if target_refresh_required {
+            let target_refresh = TargetRefreshRequest {
+                asset_id: capture.asset_id.clone(),
+                market: capture.market.clone(),
+                connection_generation: capture.session.generation,
+                cause: TargetRefreshCause::PersistentRestMismatch {
+                    local_timestamp: capture.local_timestamp.clone(),
+                    local_hash: capture.local_hash.clone(),
+                    rest_timestamp: reference.timestamp.clone(),
+                    rest_hash: reference.hash.clone(),
+                },
+                floor: TargetRefreshFloor::VerifiedRoot {
+                    timestamp: capture.local_timestamp.clone(),
+                    hash: capture.local_hash.clone(),
+                },
+                recovery_token,
+            };
+            match self.target_refresh_sender.try_send(target_refresh) {
+                Ok(()) => {
+                    self.metrics
+                        .increment(Counter::RestAuditTargetRefreshRequested);
+                    true
+                }
                 Err(error) => {
                     self.record_failure(report);
+                    self.metrics
+                        .increment(Counter::RestAuditTargetRefreshDeliveryFailed);
                     tracing::error!(
                         component = "rest_audit",
                         source = "clob_rest",
-                        event_type = "ws_reconnect_delivery_failed",
+                        event_type = "target_refresh_delivery_failed",
                         asset_id = %capture.asset_id,
                         market = %capture.market,
                         error = %error,
-                        "unknown same-timestamp conflict could not request a fresh WS session"
+                        "unknown same-timestamp conflict could not request a target fresh dump"
                     );
                     false
                 }
             }
         } else {
-            true
+            false
         };
         let resync_requested = if self.resync_sender.send(request).is_err() {
             self.record_failure(report);
@@ -469,7 +494,7 @@ where
             true
         };
 
-        if resync_requested && reconnect_requested {
+        if resync_requested && (!target_refresh_required || target_refresh_requested) {
             report.repair_requested = report.repair_requested.saturating_add(1);
             self.metrics.increment(Counter::RestAuditRepairRequested);
         }
@@ -479,7 +504,7 @@ where
             event_type = if ordering == Ordering::Greater {
                 "newer_reference_repair_requested"
             } else {
-                "same_timestamp_reconnect_requested"
+                "same_timestamp_target_refresh_requested"
             },
             asset_id = %capture.asset_id,
             market = %capture.market,
@@ -489,7 +514,7 @@ where
             rest_hash = %reference.hash,
             connection_generation = capture.session.generation,
             resync_requested,
-            reconnect_requested,
+            target_refresh_requested,
             "persistent REST mismatch failed closed and attempted controlled recovery delivery"
         );
     }

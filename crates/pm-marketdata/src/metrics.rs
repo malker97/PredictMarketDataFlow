@@ -174,8 +174,24 @@ pub(crate) enum Counter {
     ResyncRequeuedAfterExhaustion,
     ResyncAmbiguousReconnectRequested,
     ResyncAmbiguousReconnectDeliveryFailed,
+    ResyncAmbiguousTargetRefreshRequested,
+    ResyncAmbiguousTargetRefreshDeliveryFailed,
+    ResyncAmbiguousTargetRefreshSucceeded,
+    ResyncAmbiguousTargetRefreshStale,
     ResyncReplayHashReconnectRequested,
     ResyncReplayHashReconnectDeliveryFailed,
+    ResyncReplayHashTargetRefreshRequested,
+    ResyncReplayHashTargetRefreshDeliveryFailed,
+    ResyncReplayHashTargetRefreshSucceeded,
+    ResyncReplayHashTargetRefreshStale,
+    RestAuditTargetRefreshRequested,
+    RestAuditTargetRefreshDeliveryFailed,
+    RestAuditTargetRefreshSucceeded,
+    RestAuditTargetRefreshStale,
+    ResyncRollbackTargetRefreshRequested,
+    ResyncRollbackTargetRefreshDeliveryFailed,
+    ResyncRollbackTargetRefreshSucceeded,
+    ResyncRollbackTargetRefreshStale,
     ResyncOutcomeSynced,
     ResyncOutcomeAlreadySynced,
     ResyncOutcomeMissingAsset,
@@ -396,6 +412,36 @@ impl MetricsRegistry {
                     .load(Counter::ResyncReplayHashReconnectRequested),
                 replay_hash_reconnect_delivery_failed: counters
                     .load(Counter::ResyncReplayHashReconnectDeliveryFailed),
+                target_refresh: TargetRefreshMetrics {
+                    ambiguous_resync_cutoff: TargetRefreshCauseMetrics {
+                        requested: counters.load(Counter::ResyncAmbiguousTargetRefreshRequested),
+                        delivery_failed: counters
+                            .load(Counter::ResyncAmbiguousTargetRefreshDeliveryFailed),
+                        succeeded: counters.load(Counter::ResyncAmbiguousTargetRefreshSucceeded),
+                        stale: counters.load(Counter::ResyncAmbiguousTargetRefreshStale),
+                    },
+                    verified_replay_hash_mismatch: TargetRefreshCauseMetrics {
+                        requested: counters.load(Counter::ResyncReplayHashTargetRefreshRequested),
+                        delivery_failed: counters
+                            .load(Counter::ResyncReplayHashTargetRefreshDeliveryFailed),
+                        succeeded: counters.load(Counter::ResyncReplayHashTargetRefreshSucceeded),
+                        stale: counters.load(Counter::ResyncReplayHashTargetRefreshStale),
+                    },
+                    persistent_rest_mismatch: TargetRefreshCauseMetrics {
+                        requested: counters.load(Counter::RestAuditTargetRefreshRequested),
+                        delivery_failed: counters
+                            .load(Counter::RestAuditTargetRefreshDeliveryFailed),
+                        succeeded: counters.load(Counter::RestAuditTargetRefreshSucceeded),
+                        stale: counters.load(Counter::RestAuditTargetRefreshStale),
+                    },
+                    snapshot_rollback_stall: TargetRefreshCauseMetrics {
+                        requested: counters.load(Counter::ResyncRollbackTargetRefreshRequested),
+                        delivery_failed: counters
+                            .load(Counter::ResyncRollbackTargetRefreshDeliveryFailed),
+                        succeeded: counters.load(Counter::ResyncRollbackTargetRefreshSucceeded),
+                        stale: counters.load(Counter::ResyncRollbackTargetRefreshStale),
+                    },
+                },
                 outcome_synced: counters.load(Counter::ResyncOutcomeSynced),
                 outcome_already_synced: counters.load(Counter::ResyncOutcomeAlreadySynced),
                 outcome_missing_asset: counters.load(Counter::ResyncOutcomeMissingAsset),
@@ -631,14 +677,16 @@ pub struct ResyncMetrics {
     pub recording_failures: u64,
     /// Exhausted bounded rounds placed back into the delayed queue.
     pub resync_requeued_after_exhaustion: u64,
-    /// Eligible ambiguous-cutoff rounds that successfully requested a fresh WS session.
+    /// Legacy generation-wide ambiguous-cutoff reconnect requests; retained as a zero-valued field.
     pub ambiguous_reconnect_requested: u64,
-    /// Eligible ambiguous-cutoff reconnect commands rejected by the bounded WS channel.
+    /// Legacy ambiguous-cutoff reconnect delivery failures; retained as a zero-valued field.
     pub ambiguous_reconnect_delivery_failed: u64,
-    /// Verified-snapshot replay-hash rounds that requested a fresh WS session.
+    /// Legacy generation-wide replay-hash reconnect requests; retained as a zero-valued field.
     pub replay_hash_reconnect_requested: u64,
-    /// Eligible replay-hash commands rejected by the bounded WS channel.
+    /// Legacy replay-hash reconnect delivery failures; retained as a zero-valued field.
     pub replay_hash_reconnect_delivery_failed: u64,
+    /// Unified target-scoped fresh-snapshot outcomes split by typed recovery cause.
+    pub target_refresh: TargetRefreshMetrics,
     /// Successful verified recovery handoffs, including fail-closed Pending batch tails.
     pub outcome_synced: u64,
     /// Obsolete requests for already-synced assets.
@@ -649,6 +697,32 @@ pub struct ResyncMetrics {
     pub outcome_stale_request: u64,
     /// Requests that exhausted bounded retries.
     pub outcome_exhausted: u64,
+}
+
+/// Requested/delivery/snapshot outcome counters for one target-refresh cause.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TargetRefreshCauseMetrics {
+    /// Commands accepted by the bounded target-refresh channel.
+    pub requested: u64,
+    /// Commands rejected by the channel or isolated target transport boundary.
+    pub delivery_failed: u64,
+    /// Fresh full dumps that covered the exact floor and restored a verified book.
+    pub succeeded: u64,
+    /// Duplicate, retired, cross-generation, token-mismatched, or non-covering responses.
+    pub stale: u64,
+}
+
+/// Cause-separated target-scoped fresh-snapshot metrics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TargetRefreshMetrics {
+    /// T2.3d ambiguous cutoff recovery.
+    pub ambiguous_resync_cutoff: TargetRefreshCauseMetrics,
+    /// T2.3f verified replay hash mismatch recovery.
+    pub verified_replay_hash_mismatch: TargetRefreshCauseMetrics,
+    /// Same-timestamp periodic REST audit recovery.
+    pub persistent_rest_mismatch: TargetRefreshCauseMetrics,
+    /// Same-generation homogeneous snapshot rollback stall recovery.
+    pub snapshot_rollback_stall: TargetRefreshCauseMetrics,
 }
 
 /// Periodic REST audit classifications and repair-trigger outcomes.

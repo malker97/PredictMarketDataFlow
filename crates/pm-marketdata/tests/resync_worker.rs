@@ -14,11 +14,12 @@ use pm_marketdata::{
     DiscoveryHealth, EventDisposition, HealthPolicy, MarketSource, MarketWsProtocol,
     MetricsRegistry, RecordingHook, RecordingHookError, RestBookClient, RestBookPayload,
     RestClientError, RestRateLimit, ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker,
-    ResyncWorkerConfig, RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState, WsCommand,
+    ResyncWorkerConfig, RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState,
+    TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
 };
 use pm_orderbook::{
-    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
-    SyncStateKind,
+    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, RecoveryToken,
+    SyncState, SyncStateKind,
 };
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::Instant;
@@ -111,6 +112,23 @@ fn request(asset_id: &str, market: &str) -> ResyncRequest {
         asset_id: asset_id.to_owned(),
         market: market.to_owned(),
         trigger: ResyncTrigger::IntegrityFault(DirtyReason::ExternalMark),
+        connection_generation: 1,
+    }
+}
+
+fn placeholder_target_request(asset_id: &str, market: &str) -> TargetRefreshRequest {
+    TargetRefreshRequest {
+        asset_id: asset_id.to_owned(),
+        market: market.to_owned(),
+        connection_generation: 1,
+        cause: TargetRefreshCause::AmbiguousResyncCutoff {
+            snapshot_timestamp: "0".to_owned(),
+            snapshot_hash: "placeholder".to_owned(),
+        },
+        floor: TargetRefreshFloor::ObservedWatermark {
+            timestamp: "0".to_owned(),
+        },
+        recovery_token: RecoveryToken::default(),
     }
 }
 
@@ -1003,7 +1021,286 @@ async fn persistent_stale_snapshot_requeues_then_recovers_when_rest_catches_up()
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23d_eligible_ambiguous_rounds_request_one_global_reconnect_and_keep_requeue() {
+async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let baseline = signed_snapshot(market, asset_id, "1022", "0.4");
+    let original_fault = DirtyReason::HashMismatch {
+        expected: "advertised-1023".to_owned(),
+        actual: "computed-1023".to_owned(),
+    };
+    {
+        let mut books_guard = books.write();
+        let book = books_guard.get_mut(asset_id).unwrap();
+        book.begin_resync("").unwrap();
+        assert!(matches!(
+            book.complete_resync(&baseline),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        book.mark_dirty(original_fault.clone());
+        let _ = book.apply_price_change_checked(&PriceChangeEvent {
+            market: market.clone(),
+            price_changes: vec![PriceChange {
+                asset_id: asset_id.clone(),
+                price: price("0.4"),
+                size: size("100"),
+                side: Side::Buy,
+                hash: None,
+                best_bid: Some(price("0.4")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: "1023".to_owned(),
+        });
+        assert_eq!(book.resync_observed_watermark(), Some("1023"));
+    }
+
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(baseline.clone()),
+            RestBookPayload::from_snapshot(baseline.clone()),
+            RestBookPayload::from_snapshot(baseline),
+        ]),
+    );
+    let metrics = MetricsRegistry::default();
+    let connection = connected_session();
+    let (target_sender, mut target_receiver) = mpsc::channel(4);
+    let worker = ResyncWorker::new(
+        MockRestClient::new(responses),
+        books.clone(),
+        connection.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap()
+    .with_target_refresh_sender(target_sender)
+    .with_metrics(metrics.handle());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender
+        .send(ResyncRequest {
+            asset_id: asset_id.clone(),
+            market: market.clone(),
+            trigger: ResyncTrigger::IntegrityFault(original_fault.clone()),
+            connection_generation: connection.snapshot().generation,
+        })
+        .unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 1 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 2 {
+        tokio::task::yield_now().await;
+    }
+    let early_target = target_receiver.try_recv();
+    assert!(
+        early_target.is_err(),
+        "unexpected early target refresh: {early_target:?}"
+    );
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .snapshot_rollback_stall
+        .requested
+        == 0
+    {
+        tokio::task::yield_now().await;
+    }
+    let target = target_receiver.try_recv().expect("rollback target refresh");
+    assert_eq!(
+        target.connection_generation,
+        connection.snapshot().generation
+    );
+    assert!(matches!(
+        target.floor,
+        TargetRefreshFloor::ObservedWatermark { ref timestamp } if timestamp == "1023"
+    ));
+    assert!(matches!(
+        target.cause,
+        TargetRefreshCause::SnapshotRollbackStall {
+            original_trigger: DirtyReason::HashMismatch { .. },
+            ref observed_watermark,
+            ref rest_timestamp,
+            homogeneous_rounds: 3,
+            elapsed_ms,
+            ..
+        } if observed_watermark == "1023" && rest_timestamp == "1022" && elapsed_ms >= 15_000
+    ));
+    assert!(target_receiver.try_recv().is_err());
+    assert_eq!(connection.snapshot().generation, 1);
+    assert!(matches!(
+        books.read().get(asset_id).unwrap().sync_state(),
+        SyncState::Dirty {
+            reason: DirtyReason::SnapshotRollback { .. },
+            ..
+        }
+    ));
+
+    drop(sender);
+    let report = run.await.unwrap();
+    assert_eq!(report.snapshot_rollback_target_refresh_requested, 1);
+    assert_eq!(report.snapshot_rollback_target_refresh_delivery_failed, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_noop_hash_mismatch_to_rollback_stall_keeps_siblings_and_session_unchanged() {
+    let books = SharedBookSet::new(
+        BookSet::from_markets([market(0), market(1)]).expect("markets must build"),
+    );
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+    let target_asset = "asset-0-yes";
+    let mut rollback_snapshot = signed_snapshot("market-0", target_asset, "1022", "0.49");
+    rollback_snapshot.bids = vec![level("0.49", "50")];
+    rollback_snapshot.hash = generate_orderbook_summary_hash(&rollback_snapshot).unwrap();
+    let snapshots = [
+        rollback_snapshot.clone(),
+        signed_snapshot("market-0", "asset-0-no", "1022", "0.4"),
+        signed_snapshot("market-1", "asset-1-yes", "1022", "0.4"),
+        signed_snapshot("market-1", "asset-1-no", "1022", "0.4"),
+    ];
+    for snapshot in &snapshots {
+        let report =
+            protocol.handle_json_value(serde_json::to_value(websocket_snapshot(snapshot)).unwrap());
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::Book {
+                outcome: ApplyOutcome::Applied { verified: true, .. },
+                ..
+            }]
+        ));
+    }
+    let session_before = protocol.shared_connection_state().snapshot();
+    let bad_advertised_hash = "5445260000000000000000000000000000000000";
+    let report = protocol.handle_json_value(
+        serde_json::to_value(MarketEvent::PriceChange(PriceChangeEvent {
+            market: "market-0".to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: target_asset.to_owned(),
+                price: price("0.49"),
+                size: size("50"),
+                side: Side::Buy,
+                hash: Some(bad_advertised_hash.to_owned()),
+                best_bid: Some(price("0.49")),
+                best_ask: Some(price("0.7")),
+            }],
+            timestamp: "1023".to_owned(),
+        }))
+        .unwrap(),
+    );
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::PriceChange {
+            outcome: ApplyOutcome::Applied {
+                verified: false,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert_eq!(protocol.finalize_quiet_batches(Duration::ZERO), 1);
+    let resync_request = protocol
+        .drain_resync_requests()
+        .into_iter()
+        .find(|request| request.asset_id == target_asset)
+        .expect("quiet hash mismatch must enqueue target resync");
+    assert!(matches!(
+        &resync_request.trigger,
+        ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch { .. })
+    ));
+    {
+        let books = books.read();
+        let target = books.get(target_asset).unwrap();
+        assert_eq!(target.resync_observed_watermark(), Some("1023"));
+        for peer in ["asset-0-no", "asset-1-yes", "asset-1-no"] {
+            assert!(books.get(peer).unwrap().sync_state().is_synced());
+        }
+    }
+    let counters_before = protocol.counters().clone();
+
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        target_asset.to_owned(),
+        response_queue((0..3).map(|_| RestBookPayload::from_snapshot(rollback_snapshot.clone()))),
+    );
+    let metrics = MetricsRegistry::default();
+    let (target_sender, mut target_receiver) = mpsc::channel(2);
+    let worker = ResyncWorker::new(
+        MockRestClient::new(responses),
+        books.clone(),
+        protocol.shared_connection_state(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap()
+    .with_target_refresh_sender(target_sender)
+    .with_metrics(metrics.handle());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(resync_request).unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 1 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert!(target_receiver.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .snapshot_rollback_stall
+        .requested
+        == 0
+    {
+        tokio::task::yield_now().await;
+    }
+    let target = target_receiver.try_recv().expect("target refresh request");
+    assert_eq!(target.asset_id, target_asset);
+    assert!(matches!(
+        target.cause,
+        TargetRefreshCause::SnapshotRollbackStall {
+            original_trigger: DirtyReason::HashMismatch { .. },
+            ref observed_watermark,
+            ref rest_timestamp,
+            homogeneous_rounds: 3,
+            elapsed_ms,
+            ..
+        } if observed_watermark == "1023" && rest_timestamp == "1022" && elapsed_ms >= 15_000
+    ));
+    assert!(target_receiver.try_recv().is_err());
+    assert_eq!(
+        protocol.shared_connection_state().snapshot(),
+        session_before
+    );
+    assert_eq!(protocol.counters(), &counters_before);
+    {
+        let books = books.read();
+        for peer in ["asset-0-no", "asset-1-yes", "asset-1-no"] {
+            assert!(books.get(peer).unwrap().sync_state().is_synced());
+        }
+    }
+
+    drop(sender);
+    let report = run.await.unwrap();
+    assert_eq!(report.snapshot_rollback_target_refresh_requested, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t23d_eligible_ambiguous_rounds_request_each_target_and_keep_requeue() {
     let (books, mappings) = shared_books(1);
     let targets = [&mappings[0], &mappings[1]];
     let mut responses = BTreeMap::new();
@@ -1031,7 +1328,7 @@ async fn t23d_eligible_ambiguous_rounds_request_one_global_reconnect_and_keep_re
         worker_config(2, 3),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in targets {
@@ -1053,14 +1350,39 @@ async fn t23d_eligible_ambiguous_rounds_request_one_global_reconnect_and_keep_re
     }
 
     assert!(!run.is_finished());
+    let first = ws_command_receiver
+        .try_recv()
+        .expect("first target refresh");
+    let second = ws_command_receiver
+        .try_recv()
+        .expect("second target refresh");
+    assert_ne!(first.asset_id, second.asset_id);
     assert!(matches!(
-        ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        first.cause,
+        TargetRefreshCause::AmbiguousResyncCutoff { .. }
+    ));
+    assert!(matches!(
+        second.cause,
+        TargetRefreshCause::AmbiguousResyncCutoff { .. }
     ));
     assert!(ws_command_receiver.try_recv().is_err());
     let snapshot = metrics.snapshot();
-    assert_eq!(snapshot.resync.ambiguous_reconnect_requested, 1);
-    assert_eq!(snapshot.resync.ambiguous_reconnect_delivery_failed, 0);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        2
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .delivery_failed,
+        0
+    );
     for (asset_id, _) in targets {
         assert!(matches!(
             books.read().get(asset_id).unwrap().sync_state(),
@@ -1074,8 +1396,8 @@ async fn t23d_eligible_ambiguous_rounds_request_one_global_reconnect_and_keep_re
     drop(sender);
     let report = run.await.unwrap();
     assert_eq!(report.resync_requeued_after_exhaustion, 2);
-    assert_eq!(report.ambiguous_reconnect_requested, 1);
-    assert_eq!(report.ambiguous_reconnect_delivery_failed, 0);
+    assert_eq!(report.ambiguous_target_refresh_requested, 2);
+    assert_eq!(report.ambiguous_target_refresh_delivery_failed, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1094,7 +1416,9 @@ async fn t23d_full_command_channel_does_not_latch_and_next_round_retries() {
     let connection = connected_session();
     let metrics = MetricsRegistry::default();
     let (ws_commands, mut ws_command_receiver) = mpsc::channel(1);
-    ws_commands.try_send(WsCommand::ForceReconnect).unwrap();
+    ws_commands
+        .try_send(placeholder_target_request(asset_id, market))
+        .unwrap();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
         books,
@@ -1103,7 +1427,7 @@ async fn t23d_full_command_channel_does_not_latch_and_next_round_retries() {
         worker_config(1, 1),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1112,36 +1436,139 @@ async fn t23d_full_command_channel_does_not_latch_and_next_round_retries() {
     while metrics
         .snapshot()
         .resync
-        .ambiguous_reconnect_delivery_failed
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .delivery_failed
         == 0
     {
         tokio::task::yield_now().await;
     }
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
     tokio::time::advance(Duration::from_secs(5)).await;
-    while metrics.snapshot().resync.ambiguous_reconnect_requested == 0 {
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .requested
+        == 0
+    {
         tokio::task::yield_now().await;
     }
 
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
     let snapshot = metrics.snapshot();
-    assert_eq!(snapshot.resync.ambiguous_reconnect_delivery_failed, 1);
-    assert_eq!(snapshot.resync.ambiguous_reconnect_requested, 1);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .delivery_failed,
+        1
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        1
+    );
     assert_eq!(snapshot.resync.resync_requeued_after_exhaustion, 2);
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.ambiguous_reconnect_delivery_failed, 1);
-    assert_eq!(report.ambiguous_reconnect_requested, 1);
+    assert_eq!(report.ambiguous_target_refresh_delivery_failed, 1);
+    assert_eq!(report.ambiguous_target_refresh_requested, 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23d_new_connection_generation_reenables_one_reconnect() {
+async fn closed_target_refresh_channel_stays_fail_closed_and_keeps_requeueing() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let snapshot = prepare_stale_advertised_equal_cutoff(&books, asset_id, market);
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(snapshot.clone()),
+            RestBookPayload::from_snapshot(snapshot),
+        ]),
+    );
+    let metrics = MetricsRegistry::default();
+    let (target_sender, target_receiver) = mpsc::channel(1);
+    drop(target_receiver);
+    let worker = ResyncWorker::new(
+        MockRestClient::new(responses),
+        books.clone(),
+        connected_session(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap()
+    .with_target_refresh_sender(target_sender)
+    .with_metrics(metrics.handle());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .delivery_failed
+        < 1
+    {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .delivery_failed
+        < 2
+    {
+        tokio::task::yield_now().await;
+    }
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        0
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .delivery_failed,
+        2
+    );
+    assert_eq!(snapshot.resync.resync_requeued_after_exhaustion, 2);
+    assert!(matches!(
+        books.read().get(asset_id).unwrap().sync_state(),
+        SyncState::Dirty { .. }
+    ));
+    drop(sender);
+    let report = run.await.unwrap();
+    assert_eq!(report.ambiguous_target_refresh_requested, 0);
+    assert_eq!(report.ambiguous_target_refresh_delivery_failed, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t23d_new_connection_generation_reenables_target_refresh() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
     let snapshot = prepare_stale_advertised_equal_cutoff(&books, asset_id, market);
@@ -1165,46 +1592,148 @@ async fn t23d_new_connection_generation_reenables_one_reconnect() {
         worker_config(1, 1),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
-    while metrics.snapshot().resync.ambiguous_reconnect_requested < 1 {
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .requested
+        < 1
+    {
         tokio::task::yield_now().await;
     }
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
     tokio::time::advance(Duration::from_secs(5)).await;
     while metrics.snapshot().resync.resync_requeued_after_exhaustion < 2 {
         tokio::task::yield_now().await;
     }
     assert!(ws_command_receiver.try_recv().is_err());
-    assert_eq!(metrics.snapshot().resync.ambiguous_reconnect_requested, 1);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        1
+    );
 
     connection.on_disconnected();
     connection.on_connected();
     connection.on_subscribe_success();
     tokio::time::advance(Duration::from_secs(10)).await;
-    while metrics.snapshot().resync.ambiguous_reconnect_requested < 2 {
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .requested
+        < 2
+    {
         tokio::task::yield_now().await;
     }
 
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
-    assert_eq!(metrics.snapshot().resync.ambiguous_reconnect_requested, 2);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        2
+    );
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.ambiguous_reconnect_requested, 2);
+    assert_eq!(report.ambiguous_target_refresh_requested, 2);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23d_transport_hash_and_rollback_rounds_do_not_reconnect() {
+async fn t23d_same_generation_target_refresh_retries_after_cooldown() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let snapshot = prepare_stale_advertised_equal_cutoff(&books, asset_id, market);
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue((0..5).map(|_| RestBookPayload::from_snapshot(snapshot.clone()))),
+    );
+    let (target_sender, mut target_receiver) = mpsc::channel(4);
+    let metrics = MetricsRegistry::default();
+    let worker = ResyncWorker::new(
+        MockRestClient::new(responses),
+        books,
+        connected_session(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap()
+    .with_target_refresh_sender(target_sender)
+    .with_metrics(metrics.handle());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .requested
+        < 1
+    {
+        tokio::task::yield_now().await;
+    }
+    assert!(target_receiver.try_recv().is_ok());
+    for (advance, exhausted_rounds) in [(5, 2), (10, 3), (20, 4)] {
+        tokio::time::advance(Duration::from_secs(advance)).await;
+        while metrics.snapshot().resync.resync_requeued_after_exhaustion < exhausted_rounds {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        1
+    );
+    assert!(target_receiver.try_recv().is_err());
+
+    tokio::time::advance(Duration::from_secs(40)).await;
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .ambiguous_resync_cutoff
+        .requested
+        < 2
+    {
+        tokio::task::yield_now().await;
+    }
+    assert!(target_receiver.try_recv().is_ok());
+
+    drop(sender);
+    let report = run.await.unwrap();
+    assert_eq!(report.ambiguous_target_refresh_requested, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t23d_transport_hash_and_rollback_rounds_do_not_target_refresh() {
     let (books, mappings) = shared_books(2);
     let transport = &mappings[0];
     let bad_hash = &mappings[1];
@@ -1252,7 +1781,7 @@ async fn t23d_transport_hash_and_rollback_rounds_do_not_reconnect() {
         worker_config(3, 1),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in [transport, bad_hash, rollback] {
@@ -1264,28 +1793,48 @@ async fn t23d_transport_hash_and_rollback_rounds_do_not_reconnect() {
         tokio::time::advance(Duration::from_millis(1)).await;
     }
     assert!(ws_command_receiver.try_recv().is_err());
-    assert_eq!(metrics.snapshot().resync.ambiguous_reconnect_requested, 0);
     assert_eq!(
         metrics
             .snapshot()
             .resync
-            .ambiguous_reconnect_delivery_failed,
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
         0
     );
-    assert_eq!(metrics.snapshot().resync.replay_hash_reconnect_requested, 0);
     assert_eq!(
         metrics
             .snapshot()
             .resync
-            .replay_hash_reconnect_delivery_failed,
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .delivery_failed,
+        0
+    );
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        0
+    );
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .delivery_failed,
         0
     );
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.ambiguous_reconnect_requested, 0);
-    assert_eq!(report.ambiguous_reconnect_delivery_failed, 0);
-    assert_eq!(report.replay_hash_reconnect_requested, 0);
-    assert_eq!(report.replay_hash_reconnect_delivery_failed, 0);
+    assert_eq!(report.ambiguous_target_refresh_requested, 0);
+    assert_eq!(report.ambiguous_target_refresh_delivery_failed, 0);
+    assert_eq!(report.replay_hash_target_refresh_requested, 0);
+    assert_eq!(report.replay_hash_target_refresh_delivery_failed, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1314,7 +1863,7 @@ async fn t23d_round_crossing_connection_generations_is_not_eligible() {
         worker_config(1, 2),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1342,14 +1891,22 @@ async fn t23d_round_crossing_connection_generations_is_not_eligible() {
 
     assert_eq!(observer.call_count(), 2);
     assert!(ws_command_receiver.try_recv().is_err());
-    assert_eq!(metrics.snapshot().resync.ambiguous_reconnect_requested, 0);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        0
+    );
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.ambiguous_reconnect_requested, 0);
+    assert_eq!(report.ambiguous_target_refresh_requested, 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23f_verified_replay_hash_round_reconnects_once_and_executes_delayed_requeue() {
+async fn t23f_verified_replay_hash_round_targets_once_and_executes_delayed_requeue() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
     let cutoff = prepare_verified_replay_hash_mismatch(&books, asset_id, market);
@@ -1375,7 +1932,7 @@ async fn t23f_verified_replay_hash_round_reconnects_once_and_executes_delayed_re
         worker_config(1, 3),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1388,15 +1945,40 @@ async fn t23f_verified_replay_hash_round_reconnects_once_and_executes_delayed_re
     assert!(!run.is_finished());
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
     assert!(ws_command_receiver.try_recv().is_err());
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.resync.rest_attempts, 3);
     assert_eq!(snapshot.resync.verification_failures, 3);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_requested, 1);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_delivery_failed, 0);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        1
+    );
     assert_eq!(snapshot.resync.ambiguous_reconnect_requested, 0);
+    assert_eq!(snapshot.resync.ambiguous_reconnect_delivery_failed, 0);
+    assert_eq!(snapshot.resync.replay_hash_reconnect_requested, 0);
+    assert_eq!(snapshot.resync.replay_hash_reconnect_delivery_failed, 0);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .delivery_failed,
+        0
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        0
+    );
     assert_eq!(snapshot.orderbook.hash_verifications_succeeded, 3);
     assert_eq!(snapshot.orderbook.hash_verifications_failed, 3);
     {
@@ -1431,8 +2013,8 @@ async fn t23f_verified_replay_hash_round_reconnects_once_and_executes_delayed_re
     drop(sender);
     let report = run.await.unwrap();
     assert_eq!(report.resync_requeued_after_exhaustion, 1);
-    assert_eq!(report.replay_hash_reconnect_requested, 1);
-    assert_eq!(report.replay_hash_reconnect_delivery_failed, 0);
+    assert_eq!(report.replay_hash_target_refresh_requested, 1);
+    assert_eq!(report.replay_hash_target_refresh_delivery_failed, 0);
     assert!(matches!(
         report.outcomes.as_slice(),
         [
@@ -1443,7 +2025,7 @@ async fn t23f_verified_replay_hash_round_reconnects_once_and_executes_delayed_re
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23f_bad_rest_hash_mixed_into_round_prevents_reconnect() {
+async fn t23f_bad_rest_hash_mixed_into_round_prevents_target_refresh() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
     let cutoff = prepare_verified_replay_hash_mismatch(&books, asset_id, market);
@@ -1469,7 +2051,7 @@ async fn t23f_bad_rest_hash_mixed_into_round_prevents_reconnect() {
         worker_config(1, 3),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1482,18 +2064,32 @@ async fn t23f_bad_rest_hash_mixed_into_round_prevents_reconnect() {
     assert!(ws_command_receiver.try_recv().is_err());
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.resync.verification_failures, 3);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_requested, 0);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_delivery_failed, 0);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        0
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .delivery_failed,
+        0
+    );
     assert_eq!(snapshot.orderbook.hash_verifications_succeeded, 2);
     assert_eq!(snapshot.orderbook.hash_verifications_failed, 3);
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.replay_hash_reconnect_requested, 0);
-    assert_eq!(report.replay_hash_reconnect_delivery_failed, 0);
+    assert_eq!(report.replay_hash_target_refresh_requested, 0);
+    assert_eq!(report.replay_hash_target_refresh_delivery_failed, 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23f_mixed_ambiguous_and_replay_hash_attempts_prevent_reconnect() {
+async fn t23f_mixed_ambiguous_and_replay_hash_attempts_prevent_target_refresh() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
     let cutoff = prepare_verified_replay_hash_mismatch(&books, asset_id, market);
@@ -1520,7 +2116,7 @@ async fn t23f_mixed_ambiguous_and_replay_hash_attempts_prevent_reconnect() {
         worker_config(1, 2),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1533,8 +2129,22 @@ async fn t23f_mixed_ambiguous_and_replay_hash_attempts_prevent_reconnect() {
     assert!(ws_command_receiver.try_recv().is_err());
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.resync.verification_failures, 2);
-    assert_eq!(snapshot.resync.ambiguous_reconnect_requested, 0);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_requested, 0);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        0
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        0
+    );
     assert!(matches!(
         books.read().get(asset_id).unwrap().sync_state(),
         SyncState::Dirty {
@@ -1544,12 +2154,12 @@ async fn t23f_mixed_ambiguous_and_replay_hash_attempts_prevent_reconnect() {
     ));
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.ambiguous_reconnect_requested, 0);
-    assert_eq!(report.replay_hash_reconnect_requested, 0);
+    assert_eq!(report.ambiguous_target_refresh_requested, 0);
+    assert_eq!(report.replay_hash_target_refresh_requested, 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23f_full_command_channel_does_not_latch_replay_hash_reconnect() {
+async fn t23f_full_command_channel_does_not_latch_replay_hash_target_refresh() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
     let cutoff = prepare_verified_replay_hash_mismatch(&books, asset_id, market);
@@ -1564,7 +2174,9 @@ async fn t23f_full_command_channel_does_not_latch_replay_hash_reconnect() {
     let connection = connected_session();
     let metrics = MetricsRegistry::default();
     let (ws_commands, mut ws_command_receiver) = mpsc::channel(1);
-    ws_commands.try_send(WsCommand::ForceReconnect).unwrap();
+    ws_commands
+        .try_send(placeholder_target_request(asset_id, market))
+        .unwrap();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
         books,
@@ -1573,7 +2185,7 @@ async fn t23f_full_command_channel_does_not_latch_replay_hash_reconnect() {
         worker_config(1, 1),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1582,36 +2194,59 @@ async fn t23f_full_command_channel_does_not_latch_replay_hash_reconnect() {
     while metrics
         .snapshot()
         .resync
-        .replay_hash_reconnect_delivery_failed
+        .target_refresh
+        .verified_replay_hash_mismatch
+        .delivery_failed
         == 0
     {
         tokio::task::yield_now().await;
     }
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
     tokio::time::advance(Duration::from_secs(5)).await;
-    while metrics.snapshot().resync.replay_hash_reconnect_requested == 0 {
+    while metrics
+        .snapshot()
+        .resync
+        .target_refresh
+        .verified_replay_hash_mismatch
+        .requested
+        == 0
+    {
         tokio::task::yield_now().await;
     }
 
     assert!(matches!(
         ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
+        Ok(TargetRefreshRequest { .. })
     ));
     let snapshot = metrics.snapshot();
-    assert_eq!(snapshot.resync.replay_hash_reconnect_delivery_failed, 1);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_requested, 1);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .delivery_failed,
+        1
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        1
+    );
     assert_eq!(snapshot.resync.resync_requeued_after_exhaustion, 2);
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.replay_hash_reconnect_delivery_failed, 1);
-    assert_eq!(report.replay_hash_reconnect_requested, 1);
+    assert_eq!(report.replay_hash_target_refresh_delivery_failed, 1);
+    assert_eq!(report.replay_hash_target_refresh_requested, 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t23f_ambiguous_and_replay_hash_causes_share_one_generation_latch() {
+async fn t23f_different_assets_do_not_share_one_generation_latch() {
     let (books, mappings) = shared_books(1);
     let ambiguous = &mappings[0];
     let replay_hash = &mappings[1];
@@ -1639,7 +2274,7 @@ async fn t23f_ambiguous_and_replay_hash_causes_share_one_generation_latch() {
         worker_config(1, 1),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(&ambiguous.0, &ambiguous.1)).unwrap();
@@ -1652,18 +2287,35 @@ async fn t23f_ambiguous_and_replay_hash_causes_share_one_generation_latch() {
         tokio::time::advance(Duration::from_millis(10)).await;
     }
 
-    assert!(matches!(
-        ws_command_receiver.try_recv(),
-        Ok(WsCommand::ForceReconnect)
-    ));
+    let first = ws_command_receiver
+        .try_recv()
+        .expect("first target refresh");
+    let second = ws_command_receiver
+        .try_recv()
+        .expect("second target refresh");
+    assert_ne!(first.asset_id, second.asset_id);
     assert!(ws_command_receiver.try_recv().is_err());
     let snapshot = metrics.snapshot();
-    assert_eq!(snapshot.resync.ambiguous_reconnect_requested, 1);
-    assert_eq!(snapshot.resync.replay_hash_reconnect_requested, 0);
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .ambiguous_resync_cutoff
+            .requested,
+        1
+    );
+    assert_eq!(
+        snapshot
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        1
+    );
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.ambiguous_reconnect_requested, 1);
-    assert_eq!(report.replay_hash_reconnect_requested, 0);
+    assert_eq!(report.ambiguous_target_refresh_requested, 1);
+    assert_eq!(report.replay_hash_target_refresh_requested, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1692,7 +2344,7 @@ async fn t23f_replay_hash_round_crossing_generations_is_not_eligible() {
         worker_config(1, 2),
     )
     .unwrap()
-    .with_ws_command_sender(ws_commands)
+    .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     sender.send(request(asset_id, market)).unwrap();
@@ -1711,10 +2363,18 @@ async fn t23f_replay_hash_round_crossing_generations_is_not_eligible() {
 
     assert_eq!(observer.call_count(), 2);
     assert!(ws_command_receiver.try_recv().is_err());
-    assert_eq!(metrics.snapshot().resync.replay_hash_reconnect_requested, 0);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .resync
+            .target_refresh
+            .verified_replay_hash_mismatch
+            .requested,
+        0
+    );
     drop(sender);
     let report = run.await.unwrap();
-    assert_eq!(report.replay_hash_reconnect_requested, 0);
+    assert_eq!(report.replay_hash_target_refresh_requested, 0);
 }
 
 #[tokio::test]

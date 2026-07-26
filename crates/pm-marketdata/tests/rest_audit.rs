@@ -4,14 +4,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pm_core::types::events::{BookEvent, MarketEvent, PriceChange, PriceChangeEvent, Side};
+use pm_core::types::events::{PriceChange, PriceChangeEvent, Side};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
-    BackoffPolicy, BookSet, DiscoveredMarket, EventDisposition, MarketSource, MarketWsProtocol,
-    MetricsRegistry, NoopRecordingHook, RestAuditConfig, RestAuditRecoveryChannels,
-    RestAuditWorker, RestBookClient, RestBookPayload, RestClientError, RestRateLimit,
-    RestRequestPacer, ResyncTrigger, SharedBookSet, SharedConnectionState, WsCommand,
+    BookSet, DiscoveredMarket, MarketSource, MetricsRegistry, NoopRecordingHook, RestAuditConfig,
+    RestAuditRecoveryChannels, RestAuditWorker, RestBookClient, RestBookPayload, RestClientError,
+    RestRateLimit, RestRequestPacer, ResyncTrigger, SharedBookSet, SharedConnectionState,
+    TargetRefreshRequest,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, BatchFinalizeOutcome, DirtyReason, SyncState,
@@ -88,21 +88,6 @@ fn change(timestamp: &str, side: Side, new_size: &str, hash: &str) -> PriceChang
         }],
         timestamp: timestamp.to_owned(),
     }
-}
-
-fn websocket_snapshot(snapshot: &OrderBookResponse) -> MarketEvent {
-    MarketEvent::Book(BookEvent {
-        asset_id: snapshot.asset_id.clone(),
-        market: snapshot.market.clone(),
-        bids: snapshot.bids.clone(),
-        asks: snapshot.asks.clone(),
-        timestamp: snapshot.timestamp.clone(),
-        hash: Some(snapshot.hash.clone()),
-        min_order_size: Some(snapshot.min_order_size),
-        tick_size: Some(snapshot.tick_size),
-        neg_risk: Some(snapshot.neg_risk),
-        last_trade_price: snapshot.last_trade_price,
-    })
 }
 
 fn books_with_snapshot(initial: &OrderBookResponse) -> SharedBookSet {
@@ -216,7 +201,7 @@ fn worker(
     RestAuditWorker<RepeatingClient, NoopRecordingHook>,
     MetricsRegistry,
     mpsc::UnboundedReceiver<pm_marketdata::ResyncRequest>,
-    mpsc::Receiver<WsCommand>,
+    mpsc::Receiver<TargetRefreshRequest>,
 ) {
     worker_with_config(
         client,
@@ -238,7 +223,7 @@ fn worker_with_config(
     RestAuditWorker<RepeatingClient, NoopRecordingHook>,
     MetricsRegistry,
     mpsc::UnboundedReceiver<pm_marketdata::ResyncRequest>,
-    mpsc::Receiver<WsCommand>,
+    mpsc::Receiver<TargetRefreshRequest>,
 ) {
     let metrics = MetricsRegistry::default();
     let (resync_sender, resync_receiver) = mpsc::unbounded_channel();
@@ -380,7 +365,10 @@ async fn batch_prefix_is_temporarily_reference_stale_then_expires_and_requests_r
         ResyncTrigger::PersistentRestAudit { rest_hash, .. }
             if rest_hash == after_first.hash
     ));
-    assert!(matches!(commands.try_recv(), Ok(WsCommand::ForceReconnect)));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(TargetRefreshRequest { .. })
+    ));
     assert!(matches!(
         books.read().get("asset-a").unwrap().sync_state(),
         SyncState::Dirty { .. }
@@ -647,7 +635,7 @@ async fn book_change_while_rest_is_in_flight_makes_the_sample_obsolete() {
 }
 
 #[tokio::test]
-async fn unknown_same_timestamp_conflict_fails_closed_and_requests_new_session() {
+async fn unknown_same_timestamp_conflict_fails_closed_and_requests_typed_target_refresh() {
     let local = snapshot("110", "11", "21");
     let conflicting = snapshot("110", "999", "21");
     let books = books_with_snapshot(&local);
@@ -666,33 +654,33 @@ async fn unknown_same_timestamp_conflict_fails_closed_and_requests_new_session()
         request.trigger,
         ResyncTrigger::PersistentRestAudit { rest_hash, .. } if rest_hash == conflicting.hash
     ));
-    assert!(matches!(commands.try_recv(), Ok(WsCommand::ForceReconnect)));
+    let target = commands.try_recv().expect("typed target refresh");
+    assert_eq!(target.asset_id, "asset-a");
+    assert_eq!(target.market, "market-a");
+    assert_eq!(target.connection_generation, 1);
     assert!(matches!(
-        books.read().get("asset-a").unwrap().sync_state(),
-        SyncState::Dirty { .. }
+        target.floor,
+        pm_marketdata::TargetRefreshFloor::VerifiedRoot {
+            ref timestamp,
+            ref hash,
+        } if timestamp == "110" && hash == &local.hash
     ));
-
-    let mut protocol = MarketWsProtocol::new_shared(
-        books.clone(),
-        BackoffPolicy::default(),
-        Duration::from_secs(30),
-    );
-    protocol.on_disconnected(Duration::from_secs(1));
-    protocol.on_connected(Duration::from_secs(2));
-    protocol.on_subscribe_success(Duration::from_secs(2));
-    let fresh_dump = protocol.handle_json_value(
-        serde_json::to_value(websocket_snapshot(&local)).expect("WS snapshot serializes"),
-    );
     assert!(matches!(
-        fresh_dump.dispositions.as_slice(),
-        [EventDisposition::Book {
-            outcome: ApplyOutcome::Applied { verified: true, .. },
-            ..
-        }]
+        target.cause,
+        pm_marketdata::TargetRefreshCause::PersistentRestMismatch {
+            ref local_timestamp,
+            ref local_hash,
+            ref rest_timestamp,
+            ref rest_hash,
+        } if local_timestamp == "110"
+            && local_hash == &local.hash
+            && rest_timestamp == "110"
+            && rest_hash == &conflicting.hash
     ));
     let guard = books.read();
     let book = guard.get("asset-a").unwrap();
-    assert!(book.sync_state().is_synced());
+    assert_eq!(book.recovery_token(), target.recovery_token);
+    assert!(matches!(book.sync_state(), SyncState::Dirty { .. }));
     assert_eq!(book.calculate_hash().unwrap(), local.hash);
 }
 

@@ -84,6 +84,7 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3d | 4e1e48e | ambiguous resync 整轮耗尽后 generation-gated fresh-session reconnect |
 | T3.5f | b26d8a7 | T2.3d VM data-plane 发布、warmup 与 strict soak 重开 |
 | T2.3f | 2593609 | verified REST 后 buffered replay hash mismatch 的有界 fresh-session escalation |
+| T2.3g | 本提交 | 四类 cause 统一 target-scoped fresh snapshot；RecoveryToken 双重 CAS；移除自动全局 reconnect |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -99,7 +100,7 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   已完成的 escalation。
   **T2.3g 已证明 generation-wide reconnect 会对 quiet assets 造成 SnapshotRollback collateral，
   因此 T2.3f 当前不得单独发布。**
-- **T2.3g 已建阻断卡、待设计实现**：07:36/07:44/07:58/08:00 UTC 四次 T2.3d 全局 reconnect 后，多组 quiet
+- **T2.3g 本地实现已完成、尚未部署**：07:36/07:44/07:58/08:00 UTC 四次 T2.3d 全局 reconnect 后，多组 quiet
   assets 的 fresh WS/REST snapshot 比断线前 verified floor 落后 1–7ms；BTC 6AM 与 ETH 4AM
   两组各持续 11 rounds Dirty，ETH 8AM Down 至少持续 35 rounds；第四次 reconnect 又使其 Up
   对侧持续 Dirty。两例旧 snapshot 确实缺少已验证的深度，不能放宽 rollback。修复须把 T2.3d、
@@ -108,7 +109,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   连续落后 fail-closed `resync_observed_watermark` 1ms 会形成五轮 `SnapshotRollback` stall；该
   watermark 来自未验证 batch，不能误称 verified floor。它不是 reconnect collateral 或 T2.3f
   replay mismatch，也必须以严格 rounds + elapsed/floor/generation gate 接入同一 target
-  coordinator，不能放宽 rollback。卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
+  coordinator，不能放宽 rollback。现已删除全部自动 `ForceReconnect` producer，以隔离 one-shot
+  target WS、四类 typed cause、`RecoveryToken` preflight/commit CAS、并发/spacing/deadline/cooldown
+  边界完成本地修复；全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。VM 仍运行 T2.3d。
+  卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
+- **T2.3i 已建 resync-request versioning 卡、待裁决**：并行审查确认 asset-level dedupe 保留首个
+  request，缺少跨 WS/REST-audit producer 的 recovery-episode versioning；正常 recovery 仍 fail
+  closed，但更新 episode 可能拿不到正确 `SnapshotRollbackStall` 原始 trigger。无 token replacement
+  原型会绕过 backoff、延迟取消与 shutdown 语义，已完整撤回；不在 T2.3g 顺手扩大实现。协调 VM
+  发布前须决定是否先做。卡：`docs/tasks/T2.3i-resync-request-versioning.md`。
 - **T3.1e 已建 reference-fork 语义卡、待用户裁决**：22:17:44 UTC 唯一 non-resync DRIFT
   证明为上游 WS/REST same-timestamp split-brain：WS/raw 可重建 ask `0.55=610` 且 advertised hash
   自洽，REST 独立自洽为 `620`，任何 raw prefix 都不能得到 `620`，下一轮重新收敛。当前 raw
@@ -224,13 +233,11 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **T2.3g target-scoped recovery**：generation-wide `ForceReconnect` 会把单 asset liveness 修复
-   扩散成 quiet assets 的 SnapshotRollback Dirty；必须先改成不打断其他 books 的 target-scoped
-   fresh snapshot；T2.3d、T2.3f 与 REST audit 的自动全局 reconnect caller 都须迁移，新增的
-   same-generation `IntegrityFault(HashMismatch) -> SnapshotRollbackStall` 也须接入同一 coordinator。
-   它阻断 T2.3f VM 发布，不能以接受旧 snapshot 规避。
-2. **T2.3f 尚未发布**：本地 control-plane 修复已完整验收，但会增加全局 reconnect 来源；必须先
-   完成 T2.3g，再协调发布。生产发布会改变 marketdata InvocationID，需归档当前窗口并重建
+1. **T2.3g target-scoped recovery 尚未发布**：本地已将 T2.3d、T2.3f、REST audit 与
+   `SnapshotRollbackStall` 迁入隔离 target refresh，并用 RecoveryToken CAS 保留 fail-closed；VM 仍是
+   T2.3d，尚无现场验收。
+2. **T2.3f/T2.3g 协调发布待确认**：两项本地修复均完整验收。生产发布会改变 marketdata
+   InvocationID，需归档当前窗口并重建
    proof/baseline、重新跑满 24 小时，且必须取得用户明确确认。
 3. **T3.1e upstream same-timestamp reference fork**：当前窗口的唯一 true drift 已证明不是本地
    mirror defect，而是 WS/REST 对同 timestamp 发布两个自洽版本。现有 raw fail-closed 语义正确，
@@ -251,6 +258,9 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 9. **录制磁盘无 retention**：recordings 已占 13.53 GB；root 仅余 11.05 GB，最近一小时折算约
    5.4 GB/day。当前 segment discovery 依赖从 0 开始的连续编号，不能用通用清理脚本直接删除旧
    prefix。T2.3h 已建卡；它不是本轮 reconnect 根因，但在下一次长期 soak/AWS 常驻前需处理。
+10. **resync request 缺 recovery-episode versioning**：asset-level dedupe 会保留首个 trigger；并行
+    producer 的更新 episode 可能无法形成正确 rollback-stall evidence。T2.3i 已另卡，禁止采用无
+    token 的 last-arrival replacement；协调发布前须裁决。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。

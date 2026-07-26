@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use pm_core::types::events::{LastTradePriceEvent, MarketEvent, PriceChangeEvent};
-use pm_orderbook::{ApplyOutcome, DirtyReason, SyncState, SyncStateKind};
+use pm_orderbook::{ApplyOutcome, DirtyReason, RecoveryToken, SyncState, SyncStateKind};
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -392,6 +392,20 @@ pub enum ResyncTrigger {
     },
 }
 
+impl ResyncTrigger {
+    pub(crate) fn same_generation_live_integrity_fault(&self) -> Option<&DirtyReason> {
+        match self {
+            Self::IntegrityFault(reason) if live_integrity_fault(reason) => Some(reason),
+            Self::Disconnected
+            | Self::IntegrityFault(_)
+            | Self::UnknownEvent(_)
+            | Self::MalformedEvent(_)
+            | Self::MarketResolved
+            | Self::PersistentRestAudit { .. } => None,
+        }
+    }
+}
+
 /// One deduplicated resync request exported to the later T2.3 worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResyncRequest {
@@ -401,7 +415,177 @@ pub struct ResyncRequest {
     pub market: String,
     /// Fault that requested resynchronization.
     pub trigger: ResyncTrigger,
+    /// Connection generation in which the original fault was observed.
+    pub connection_generation: u64,
 }
+
+/// Stable metric/log classification for one target-scoped fresh-snapshot request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetRefreshCauseKind {
+    /// A REST snapshot shared a cutoff with buffered deltas without ordering proof.
+    AmbiguousResyncCutoff,
+    /// A self-verified REST snapshot failed while replaying the verified WS tail.
+    VerifiedReplayHashMismatch,
+    /// Two spaced REST audits disagreed with one unchanged verified mirror root.
+    PersistentRestMismatch,
+    /// Self-valid REST snapshots remained behind one same-generation live integrity fault.
+    SnapshotRollbackStall,
+}
+
+impl TargetRefreshCauseKind {
+    pub(crate) const fn delivery_failed_counter(self) -> Counter {
+        match self {
+            Self::AmbiguousResyncCutoff => Counter::ResyncAmbiguousTargetRefreshDeliveryFailed,
+            Self::VerifiedReplayHashMismatch => {
+                Counter::ResyncReplayHashTargetRefreshDeliveryFailed
+            }
+            Self::PersistentRestMismatch => Counter::RestAuditTargetRefreshDeliveryFailed,
+            Self::SnapshotRollbackStall => Counter::ResyncRollbackTargetRefreshDeliveryFailed,
+        }
+    }
+
+    pub(crate) const fn succeeded_counter(self) -> Counter {
+        match self {
+            Self::AmbiguousResyncCutoff => Counter::ResyncAmbiguousTargetRefreshSucceeded,
+            Self::VerifiedReplayHashMismatch => Counter::ResyncReplayHashTargetRefreshSucceeded,
+            Self::PersistentRestMismatch => Counter::RestAuditTargetRefreshSucceeded,
+            Self::SnapshotRollbackStall => Counter::ResyncRollbackTargetRefreshSucceeded,
+        }
+    }
+
+    pub(crate) const fn stale_counter(self) -> Counter {
+        match self {
+            Self::AmbiguousResyncCutoff => Counter::ResyncAmbiguousTargetRefreshStale,
+            Self::VerifiedReplayHashMismatch => Counter::ResyncReplayHashTargetRefreshStale,
+            Self::PersistentRestMismatch => Counter::RestAuditTargetRefreshStale,
+            Self::SnapshotRollbackStall => Counter::ResyncRollbackTargetRefreshStale,
+        }
+    }
+}
+
+/// Exact lower bound a target refresh must cover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetRefreshFloor {
+    /// A hash-verified local root captured before fail-closed recovery began.
+    VerifiedRoot {
+        /// Exact exchange timestamp of the verified root.
+        timestamp: String,
+        /// Exact official summary hash of the verified root.
+        hash: String,
+    },
+    /// Highest observed timestamp, which may include an unverified live integrity fault.
+    ObservedWatermark {
+        /// Exact exchange timestamp that a fresh snapshot must cover.
+        timestamp: String,
+    },
+}
+
+impl TargetRefreshFloor {
+    /// Timestamp component used in structured logs and snapshot coverage checks.
+    #[must_use]
+    pub fn timestamp(&self) -> &str {
+        match self {
+            Self::VerifiedRoot { timestamp, .. } | Self::ObservedWatermark { timestamp } => {
+                timestamp
+            }
+        }
+    }
+}
+
+/// Typed evidence authorizing one target-scoped fresh-snapshot boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetRefreshCause {
+    /// T2.3d ambiguous cutoff remained unresolved for one bounded REST round.
+    AmbiguousResyncCutoff {
+        /// Snapshot timestamp shared with buffered deltas.
+        snapshot_timestamp: String,
+        /// Verified full-summary hash carried by that snapshot.
+        snapshot_hash: String,
+    },
+    /// T2.3f verified snapshot plus replay ended in this exact hash mismatch.
+    VerifiedReplayHashMismatch {
+        /// Hash advertised by the replayed WS event.
+        expected: String,
+        /// Hash computed after replay.
+        actual: String,
+    },
+    /// A same-timestamp periodic audit mismatch against a verified local root.
+    PersistentRestMismatch {
+        /// Mirror timestamp captured before both REST samples.
+        local_timestamp: String,
+        /// Hash authorizing the captured mirror.
+        local_hash: String,
+        /// Timestamp carried by the repeated REST reference.
+        rest_timestamp: String,
+        /// Independently verified hash carried by the repeated REST reference.
+        rest_hash: String,
+    },
+    /// A live integrity fault was followed by a homogeneous, self-valid rollback stall.
+    SnapshotRollbackStall {
+        /// Original same-generation live integrity fault.
+        original_trigger: DirtyReason,
+        /// Highest observed timestamp that every recovery snapshot remained behind.
+        observed_watermark: String,
+        /// Timestamp carried by every homogeneous self-valid REST snapshot.
+        rest_timestamp: String,
+        /// Official summary hash carried by every homogeneous self-valid REST snapshot.
+        rest_hash: String,
+        /// Number of complete homogeneous bounded rounds.
+        homogeneous_rounds: u32,
+        /// Elapsed monotonic evidence window in milliseconds.
+        elapsed_ms: u64,
+    },
+}
+
+impl TargetRefreshCause {
+    /// Stable cause bucket shared by metrics and logs.
+    #[must_use]
+    pub const fn kind(&self) -> TargetRefreshCauseKind {
+        match self {
+            Self::AmbiguousResyncCutoff { .. } => TargetRefreshCauseKind::AmbiguousResyncCutoff,
+            Self::VerifiedReplayHashMismatch { .. } => {
+                TargetRefreshCauseKind::VerifiedReplayHashMismatch
+            }
+            Self::PersistentRestMismatch { .. } => TargetRefreshCauseKind::PersistentRestMismatch,
+            Self::SnapshotRollbackStall { .. } => TargetRefreshCauseKind::SnapshotRollbackStall,
+        }
+    }
+}
+
+/// One generation-bound request to obtain an initial full dump for exactly one asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetRefreshRequest {
+    /// Outcome asset id requested on the isolated one-shot subscription.
+    pub asset_id: String,
+    /// Condition id that must still own the asset.
+    pub market: String,
+    /// Exact live connection generation that authorized the request.
+    pub connection_generation: u64,
+    /// Typed recovery evidence.
+    pub cause: TargetRefreshCause,
+    /// Exact verified root or observed watermark the fresh dump must cover.
+    pub floor: TargetRefreshFloor,
+    /// Exact recovery episode and evidence revision captured when the command was authorized.
+    pub recovery_token: RecoveryToken,
+}
+
+impl TargetRefreshRequest {
+    pub(crate) fn matches_book(&self, book: &pm_orderbook::OrderBook) -> bool {
+        book.market() == self.market
+            && matches!(
+                book.sync_state().kind(),
+                SyncStateKind::Dirty | SyncStateKind::Resyncing
+            )
+            && book.recovery_token() == self.recovery_token
+            && target_refresh_floor_matches(book, &self.floor)
+    }
+}
+
+/// Complete homogeneous rollback rounds required before escalating a live integrity fault.
+pub const SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS: u32 = 3;
+/// Minimum elapsed evidence window for snapshot-rollback escalation.
+pub const SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS: u64 = 15_000;
 
 /// Explicit disposition for every decoded market-channel event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1365,10 +1549,12 @@ impl MarketWsProtocol {
             return;
         };
         self.pending_resync_assets.insert(asset_id.to_owned());
+        let connection_generation = self.connection_state.snapshot().generation;
         self.resync_requests.push_back(ResyncRequest {
             asset_id: asset_id.to_owned(),
             market,
             trigger,
+            connection_generation,
         });
     }
 
@@ -1463,6 +1649,33 @@ fn dirty_reason(book: &pm_orderbook::OrderBook) -> Option<DirtyReason> {
     }
 }
 
+fn target_refresh_floor_matches(
+    book: &pm_orderbook::OrderBook,
+    floor: &TargetRefreshFloor,
+) -> bool {
+    match floor {
+        TargetRefreshFloor::VerifiedRoot { timestamp, hash } => {
+            book.timestamp() == Some(timestamp.as_str())
+                && book.calculate_hash().as_deref() == Ok(hash.as_str())
+        }
+        TargetRefreshFloor::ObservedWatermark { timestamp } => {
+            book.resync_observed_watermark() == Some(timestamp.as_str())
+        }
+    }
+}
+
+fn live_integrity_fault(reason: &DirtyReason) -> bool {
+    matches!(
+        reason,
+        DirtyReason::HashMismatch { .. }
+            | DirtyReason::StaleEvent { .. }
+            | DirtyReason::MissingHash
+            | DirtyReason::HashUnavailable { .. }
+            | DirtyReason::ConflictingHashes { .. }
+            | DirtyReason::ResyncBufferOverflow { .. }
+    )
+}
+
 fn target_assets(value: &Value) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
     if let Some(asset_id) = value.get("asset_id").and_then(Value::as_str) {
@@ -1497,5 +1710,32 @@ fn sample_text(raw: &str) -> String {
         format!("{sample}…")
     } else {
         sample
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_stall_accepts_only_live_ingest_integrity_faults() {
+        assert!(ResyncTrigger::IntegrityFault(DirtyReason::MissingHash)
+            .same_generation_live_integrity_fault()
+            .is_some());
+        for reason in [
+            DirtyReason::ExternalMark,
+            DirtyReason::SnapshotRollback {
+                current_timestamp: "2".to_owned(),
+                snapshot_timestamp: "1".to_owned(),
+            },
+            DirtyReason::AmbiguousResyncCutoff {
+                snapshot_timestamp: "1".to_owned(),
+                snapshot_hash: "hash".to_owned(),
+            },
+        ] {
+            assert!(ResyncTrigger::IntegrityFault(reason)
+                .same_generation_live_integrity_fault()
+                .is_none());
+        }
     }
 }

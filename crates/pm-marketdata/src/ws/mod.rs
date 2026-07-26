@@ -19,6 +19,7 @@ pub use protocol::{
     initial_subscription_message, subscription_update_message, ConnectionBackoff, ConnectionHealth,
     ConnectionSession, ControlMessage, EventDisposition, FrameReport, MarketWsProtocol,
     ProtocolCounters, ResyncRequest, ResyncTrigger, SharedConnectionState,
-    SubscriptionMessageError, SubscriptionOperation, SubscriptionOptions,
-    DEFAULT_MARKET_WS_ENDPOINT,
+    SubscriptionMessageError, SubscriptionOperation, SubscriptionOptions, TargetRefreshCause,
+    TargetRefreshCauseKind, TargetRefreshFloor, TargetRefreshRequest, DEFAULT_MARKET_WS_ENDPOINT,
+    SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS, SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS,
 };

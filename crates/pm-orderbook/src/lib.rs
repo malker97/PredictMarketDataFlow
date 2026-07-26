@@ -265,6 +265,20 @@ pub enum SyncStateKind {
     Resyncing,
 }
 
+/// Opaque compare-and-swap token for one order-book recovery episode.
+///
+/// `incarnation` changes when a previously safe live book enters a new unsafe episode. `revision`
+/// changes whenever recovery evidence inside that episode changes. Callers may retain this value
+/// across [`OrderBook::begin_resync`], but must reject a recovery result when the current token no
+/// longer equals the value captured before its asynchronous fetch began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryToken {
+    /// Monotonic process-local identity of the unsafe episode.
+    pub incarnation: u64,
+    /// Monotonic process-local recovery-evidence revision within that incarnation.
+    pub revision: u64,
+}
+
 /// Why an order book became dirty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirtyReason {
@@ -687,6 +701,7 @@ pub struct OrderBook {
     bid_hash_order: LevelOrder,
     ask_hash_order: LevelOrder,
     sync_state: SyncState,
+    recovery_token: RecoveryToken,
     counters: OrderBookCounters,
 }
 
@@ -718,6 +733,12 @@ impl Default for OrderBook {
             ask_hash_order: LevelOrder::Ascending,
             sync_state: SyncState::Resyncing {
                 epoch: String::new(),
+            },
+            // An empty book is already in its first unsafe episode. The first successfully
+            // verified snapshot completes this incarnation; a later live fault starts the next.
+            recovery_token: RecoveryToken {
+                incarnation: 1,
+                revision: 0,
             },
             counters: OrderBookCounters::default(),
         }
@@ -1153,12 +1174,48 @@ impl OrderBook {
         self.resync_observed_watermark.as_deref()
     }
 
+    /// Returns the compare-and-swap token for the current recovery evidence.
+    ///
+    /// A target snapshot fetched asynchronously may commit only while this exact token is still
+    /// current. Beginning a REST resync without changing its floor deliberately preserves it;
+    /// buffered events, metadata fences, proof invalidation, and recovery completion do not.
+    #[must_use]
+    pub const fn recovery_token(&self) -> RecoveryToken {
+        self.recovery_token
+    }
+
+    fn start_recovery_incarnation(&mut self) {
+        self.recovery_token.incarnation = self.recovery_token.incarnation.wrapping_add(1);
+        self.recovery_token.revision = 0;
+    }
+
+    fn bump_recovery_revision(&mut self) {
+        let (revision, overflowed) = self.recovery_token.revision.overflowing_add(1);
+        if overflowed {
+            self.recovery_token.incarnation = self.recovery_token.incarnation.wrapping_add(1);
+            self.recovery_token.revision = 0;
+        } else {
+            self.recovery_token.revision = revision;
+        }
+    }
+
     /// Marks a Synced, Pending, or Resyncing book Dirty.
     ///
     /// Re-marking an already Dirty book preserves the original reason and start time, so metrics
     /// measure one continuous unsafe interval and root-cause evidence is not overwritten.
     pub fn mark_dirty(&mut self, reason: DirtyReason) {
-        self.provisional_ws_prefixes.clear();
+        let starts_new_incarnation = matches!(
+            self.sync_state,
+            SyncState::Synced { .. } | SyncState::Pending { .. }
+        );
+        let returns_to_dirty = matches!(self.sync_state, SyncState::Resyncing { .. });
+        if starts_new_incarnation {
+            self.start_recovery_incarnation();
+        }
+        if !self.provisional_ws_prefixes.is_empty() {
+            self.provisional_ws_prefixes.clear();
+            self.bump_recovery_revision();
+        }
         if matches!(&reason, DirtyReason::Disconnected) {
             self.invalidate_resync_replay_proof();
         }
@@ -1187,6 +1244,9 @@ impl OrderBook {
             reason,
             since: Instant::now(),
         };
+        if returns_to_dirty {
+            self.bump_recovery_revision();
+        }
     }
 
     /// Marks a verified live view dirty while retaining its exact `(timestamp, hash)` floor.
@@ -1214,9 +1274,15 @@ impl OrderBook {
     /// already Dirty. Later deltas cannot repair an unknown gap; only a normally covering verified
     /// snapshot can clear the invalidation fence.
     pub fn invalidate_resync_replay_proof(&mut self) {
+        let changed = !self.resync_replay_proof_invalidated
+            || !self.provisional_ws_prefixes.is_empty()
+            || !self.verified_ws_hash_chain.is_empty();
         self.resync_replay_proof_invalidated = true;
         self.provisional_ws_prefixes.clear();
         self.verified_ws_hash_chain.clear();
+        if changed {
+            self.bump_recovery_revision();
+        }
     }
 
     /// Starts a controlled resync from Dirty.
@@ -1295,11 +1361,7 @@ impl OrderBook {
         }
 
         let mut candidate = self.clone();
-        candidate.resync_events.clear();
-        candidate.resync_observed_hash = None;
-        candidate.resync_floor_requires_proof = false;
-        candidate.resync_replay_proof_invalidated = false;
-        candidate.resync_tick_size_fence = None;
+        candidate.clear_ws_session_recovery_evidence();
         let epoch = candidate
             .resync_observed_watermark
             .clone()
@@ -1777,6 +1839,9 @@ impl OrderBook {
         }
 
         let buffered = std::mem::take(&mut self.resync_events);
+        if !buffered.is_empty() {
+            self.bump_recovery_revision();
+        }
         for (index, event) in buffered.iter().enumerate() {
             let replay_outcome = match event {
                 BufferedResyncEvent::LastTradePrice(event) => {
@@ -1821,7 +1886,10 @@ impl OrderBook {
         }
 
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
-            self.resync_events = buffered;
+            if self.resync_events != buffered {
+                self.resync_events = buffered;
+                self.bump_recovery_revision();
+            }
             return ApplyOutcome::Applied {
                 levels: snapshot_levels,
                 verified: false,
@@ -1841,7 +1909,10 @@ impl OrderBook {
                     snapshot_timestamp,
                     snapshot_hash: snapshot_hash.to_owned(),
                 });
-                self.resync_events = buffered;
+                if self.resync_events != buffered {
+                    self.resync_events = buffered;
+                    self.bump_recovery_revision();
+                }
                 return ApplyOutcome::Applied {
                     levels: snapshot_levels,
                     verified: false,
@@ -1849,14 +1920,42 @@ impl OrderBook {
             }
         }
 
+        self.clear_completed_recovery_evidence();
+        ApplyOutcome::Applied {
+            levels: snapshot_levels,
+            verified: self.sync_state.is_synced(),
+        }
+    }
+
+    fn clear_ws_session_recovery_evidence(&mut self) {
+        let changed = !self.resync_events.is_empty()
+            || self.resync_observed_hash.is_some()
+            || self.resync_floor_requires_proof
+            || self.resync_replay_proof_invalidated
+            || self.resync_tick_size_fence.is_some();
+        self.resync_events.clear();
+        self.resync_observed_hash = None;
+        self.resync_floor_requires_proof = false;
+        self.resync_replay_proof_invalidated = false;
+        self.resync_tick_size_fence = None;
+        if changed {
+            self.bump_recovery_revision();
+        }
+    }
+
+    fn clear_completed_recovery_evidence(&mut self) {
+        let changed = self.resync_observed_watermark.is_some()
+            || self.resync_observed_hash.is_some()
+            || self.resync_floor_requires_proof
+            || self.resync_replay_proof_invalidated
+            || self.resync_tick_size_fence.is_some();
         self.resync_observed_watermark = None;
         self.resync_observed_hash = None;
         self.resync_floor_requires_proof = false;
         self.resync_replay_proof_invalidated = false;
         self.resync_tick_size_fence = None;
-        ApplyOutcome::Applied {
-            levels: snapshot_levels,
-            verified: self.sync_state.is_synced(),
+        if changed {
+            self.bump_recovery_revision();
         }
     }
 
@@ -1873,36 +1972,46 @@ impl OrderBook {
     }
 
     fn merge_resync_fence(&mut self, candidate: &Self) {
+        let before = (
+            self.resync_replay_proof_invalidated,
+            self.resync_observed_watermark.clone(),
+            self.resync_observed_hash.clone(),
+            self.resync_floor_requires_proof,
+        );
         self.resync_replay_proof_invalidated |= candidate.resync_replay_proof_invalidated;
-        let Some(candidate_watermark) = candidate.resync_observed_watermark.as_deref() else {
-            return;
-        };
-        let replace = match self.resync_observed_watermark.as_deref() {
-            None => true,
-            Some(current) => {
-                compare_timestamps(candidate_watermark, current) == Some(Ordering::Greater)
-            }
-        };
-        if replace {
-            self.resync_observed_watermark = Some(candidate_watermark.to_owned());
-            self.resync_observed_hash = candidate.resync_observed_hash.clone();
-            self.resync_floor_requires_proof = candidate.resync_floor_requires_proof;
-            return;
-        }
-
-        let Some(current) = self.resync_observed_watermark.as_deref() else {
-            return;
-        };
-        match compare_timestamps(candidate_watermark, current) {
-            Some(Ordering::Equal) if !self.resync_floor_requires_proof => {
+        if let Some(candidate_watermark) = candidate.resync_observed_watermark.as_deref() {
+            let replace = match self.resync_observed_watermark.as_deref() {
+                None => true,
+                Some(current) => {
+                    compare_timestamps(candidate_watermark, current) == Some(Ordering::Greater)
+                }
+            };
+            if replace {
+                self.resync_observed_watermark = Some(candidate_watermark.to_owned());
                 self.resync_observed_hash = candidate.resync_observed_hash.clone();
                 self.resync_floor_requires_proof = candidate.resync_floor_requires_proof;
+            } else if let Some(current) = self.resync_observed_watermark.as_deref() {
+                match compare_timestamps(candidate_watermark, current) {
+                    Some(Ordering::Equal) if !self.resync_floor_requires_proof => {
+                        self.resync_observed_hash = candidate.resync_observed_hash.clone();
+                        self.resync_floor_requires_proof = candidate.resync_floor_requires_proof;
+                    }
+                    None => {
+                        self.resync_observed_hash = None;
+                        self.resync_floor_requires_proof = true;
+                    }
+                    Some(Ordering::Equal | Ordering::Less | Ordering::Greater) => {}
+                }
             }
-            None => {
-                self.resync_observed_hash = None;
-                self.resync_floor_requires_proof = true;
-            }
-            Some(Ordering::Equal | Ordering::Less | Ordering::Greater) => {}
+        }
+        let after = (
+            self.resync_replay_proof_invalidated,
+            self.resync_observed_watermark.clone(),
+            self.resync_observed_hash.clone(),
+            self.resync_floor_requires_proof,
+        );
+        if after != before {
+            self.bump_recovery_revision();
         }
     }
 
@@ -2105,6 +2214,7 @@ impl OrderBook {
                 self.resync_events
                     .push_back(BufferedResyncEvent::LastTradePrice(event));
             }
+            self.bump_recovery_revision();
             self.mark_dirty(DirtyReason::ResyncBufferOverflow {
                 capacity: RESYNC_DELTA_BUFFER_CAPACITY,
                 observed_timestamp,
@@ -2118,6 +2228,7 @@ impl OrderBook {
 
         self.resync_events
             .push_back(BufferedResyncEvent::PriceChange(event.clone()));
+        self.bump_recovery_revision();
         self.reject_not_synced()
     }
 
@@ -2131,6 +2242,7 @@ impl OrderBook {
             self.resync_replay_proof_invalidated = true;
             self.resync_events
                 .push_back(BufferedResyncEvent::LastTradePrice(event.clone()));
+            self.bump_recovery_revision();
             self.mark_dirty(DirtyReason::ResyncBufferOverflow {
                 capacity: RESYNC_DELTA_BUFFER_CAPACITY,
                 observed_timestamp,
@@ -2139,37 +2251,47 @@ impl OrderBook {
         }
         self.resync_events
             .push_back(BufferedResyncEvent::LastTradePrice(event.clone()));
+        self.bump_recovery_revision();
         true
     }
 
     fn observe_resync_tick_size(&mut self, event: &TickSizeChangeEvent) -> bool {
-        let Some(current) = self.resync_tick_size_fence.as_mut() else {
-            self.resync_tick_size_fence = Some(ResyncTickSizeFence {
-                timestamp: event.timestamp.clone(),
-                expected: event.new_tick_size,
-                order_ambiguous: false,
-            });
-            return true;
-        };
-        let ordering = if event.timestamp == current.timestamp {
-            Some(Ordering::Equal)
-        } else {
-            compare_timestamps(&event.timestamp, &current.timestamp)
-        };
-        match ordering {
-            Some(Ordering::Less) => false,
-            Some(Ordering::Equal | Ordering::Greater) => {
-                current.timestamp.clone_from(&event.timestamp);
-                current.expected = event.new_tick_size;
-                true
-            }
+        let before = self.resync_tick_size_fence.clone();
+        let applied = match self.resync_tick_size_fence.as_mut() {
             None => {
-                current.timestamp.clone_from(&event.timestamp);
-                current.expected = event.new_tick_size;
-                current.order_ambiguous = true;
+                self.resync_tick_size_fence = Some(ResyncTickSizeFence {
+                    timestamp: event.timestamp.clone(),
+                    expected: event.new_tick_size,
+                    order_ambiguous: false,
+                });
                 true
             }
+            Some(current) => {
+                let ordering = if event.timestamp == current.timestamp {
+                    Some(Ordering::Equal)
+                } else {
+                    compare_timestamps(&event.timestamp, &current.timestamp)
+                };
+                match ordering {
+                    Some(Ordering::Less) => false,
+                    Some(Ordering::Equal | Ordering::Greater) => {
+                        current.timestamp.clone_from(&event.timestamp);
+                        current.expected = event.new_tick_size;
+                        true
+                    }
+                    None => {
+                        current.timestamp.clone_from(&event.timestamp);
+                        current.expected = event.new_tick_size;
+                        current.order_ambiguous = true;
+                        true
+                    }
+                }
+            }
+        };
+        if self.resync_tick_size_fence != before {
+            self.bump_recovery_revision();
         }
+        applied
     }
 
     fn observe_resync_depth_event(&mut self, event: &PriceChangeEvent) {
@@ -2178,6 +2300,8 @@ impl OrderBook {
     }
 
     fn observe_resync_depth_fence(&mut self, timestamp: &str, expected_hash: Option<&str>) {
+        let hash_before = self.resync_observed_hash.clone();
+        let proof_before = self.resync_floor_requires_proof;
         let incomparable = self
             .resync_observed_watermark
             .as_deref()
@@ -2197,11 +2321,21 @@ impl OrderBook {
                 self.resync_floor_requires_proof = true;
             }
             if !matches_current {
+                if self.resync_observed_hash != hash_before
+                    || self.resync_floor_requires_proof != proof_before
+                {
+                    self.bump_recovery_revision();
+                }
                 return;
             }
         }
         self.resync_observed_hash = expected_hash.map(str::to_owned);
         self.resync_floor_requires_proof = true;
+        if self.resync_observed_hash != hash_before
+            || self.resync_floor_requires_proof != proof_before
+        {
+            self.bump_recovery_revision();
+        }
     }
 
     fn advance_resync_watermark(&mut self, timestamp: &str) {
@@ -2217,6 +2351,7 @@ impl OrderBook {
             self.resync_observed_watermark = Some(timestamp.to_owned());
             self.resync_observed_hash = None;
             self.resync_floor_requires_proof = false;
+            self.bump_recovery_revision();
         }
     }
 
@@ -2367,6 +2502,10 @@ impl OrderBook {
     }
 
     fn set_synced(&mut self, hash: String, origin: VerificationOrigin) {
+        let completed_recovery = matches!(
+            self.sync_state,
+            SyncState::Dirty { .. } | SyncState::Resyncing { .. }
+        );
         if origin == VerificationOrigin::Snapshot {
             self.verified_ws_hash_chain.clear();
         } else if let Some(timestamp) = self.timestamp.clone() {
@@ -2375,6 +2514,9 @@ impl OrderBook {
         self.sync_state = SyncState::Synced {
             last_verified_hash: hash,
         };
+        if completed_recovery {
+            self.bump_recovery_revision();
+        }
     }
 
     fn append_verified_ws_hash(
@@ -3787,6 +3929,130 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn recovery_token_tracks_unsafe_incarnations_but_not_begin_resync() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        let safe = book.recovery_token();
+        assert_eq!(safe.incarnation, 1);
+
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let dirty = book.recovery_token();
+        assert_eq!(dirty.incarnation, safe.incarnation.wrapping_add(1));
+        assert_ne!(dirty, safe);
+
+        book.mark_dirty(DirtyReason::ExternalMark);
+        assert_eq!(book.recovery_token(), dirty);
+        book.begin_resync("100").unwrap();
+        assert_eq!(book.recovery_token(), dirty);
+
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let returned_dirty = book.recovery_token();
+        assert_eq!(returned_dirty.incarnation, dirty.incarnation);
+        assert!(returned_dirty.revision > dirty.revision);
+
+        let mut pending = OrderBook::from_book_snapshot(&initial);
+        assert!(matches!(
+            pending.apply_price_change_checked(&change(
+                "110",
+                "0.4",
+                "11",
+                Side::Buy,
+                Some("pending-final-hash"),
+            )),
+            ApplyOutcome::Applied {
+                verified: false,
+                ..
+            }
+        ));
+        assert_eq!(pending.sync_state().kind(), SyncStateKind::Pending);
+        let pending_token = pending.recovery_token();
+        pending.mark_dirty(DirtyReason::ExternalMark);
+        assert_eq!(
+            pending.recovery_token().incarnation,
+            pending_token.incarnation.wrapping_add(1)
+        );
+    }
+
+    #[test]
+    fn recovery_token_revises_for_every_buffer_and_metadata_fence_change() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("100").unwrap();
+        let incarnation = book.recovery_token().incarnation;
+
+        let delta = change("110", "0.3", "12", Side::Buy, Some("delta-hash"));
+        let before_delta = book.recovery_token();
+        let _ = book.apply_price_change_checked(&delta);
+        assert_ne!(book.recovery_token(), before_delta);
+
+        let before_duplicate_delta = book.recovery_token();
+        let _ = book.apply_price_change_checked(&delta);
+        assert_ne!(book.recovery_token(), before_duplicate_delta);
+
+        let before_trade = book.recovery_token();
+        assert!(book.observe_last_trade_price(&last_trade_event("0.6", "111")));
+        assert_ne!(book.recovery_token(), before_trade);
+
+        let tick = TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "112".to_owned(),
+        };
+        let before_tick = book.recovery_token();
+        assert!(!book.apply_tick_size_change(&tick));
+        assert_ne!(book.recovery_token(), before_tick);
+
+        let unchanged_tick = book.recovery_token();
+        assert!(!book.apply_tick_size_change(&tick));
+        assert_eq!(book.recovery_token(), unchanged_tick);
+        assert_eq!(book.recovery_token().incarnation, incarnation);
+    }
+
+    #[test]
+    fn recovery_token_revises_for_proof_invalidation_failed_merge_and_completion() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let incarnation = book.recovery_token().incarnation;
+
+        let before_invalidation = book.recovery_token();
+        book.invalidate_resync_replay_proof();
+        assert_ne!(book.recovery_token(), before_invalidation);
+        let invalidated = book.recovery_token();
+        book.invalidate_resync_replay_proof();
+        assert_eq!(book.recovery_token(), invalidated);
+
+        book.begin_resync("100").unwrap();
+        assert_eq!(book.recovery_token(), invalidated);
+        let mut bad = signed_snapshot("150", vec![level("0.4", "40")], vec![level("0.6", "60")]);
+        bad.hash = "bad-hash".to_owned();
+        assert!(matches!(
+            book.complete_resync(&bad),
+            Ok(ApplyOutcome::Applied {
+                verified: false,
+                ..
+            })
+        ));
+        assert_eq!(book.resync_observed_watermark(), Some("150"));
+        assert_ne!(book.recovery_token(), invalidated);
+        assert_eq!(book.recovery_token().incarnation, incarnation);
+
+        book.begin_resync("150").unwrap();
+        let before_completion = book.recovery_token();
+        let recovered = signed_snapshot("160", vec![level("0.4", "40")], vec![level("0.6", "60")]);
+        assert!(matches!(
+            book.complete_resync(&recovered),
+            Ok(ApplyOutcome::Applied { verified: true, .. })
+        ));
+        assert!(book.sync_state().is_synced());
+        assert_ne!(book.recovery_token(), before_completion);
+        assert_eq!(book.recovery_token().incarnation, incarnation);
     }
 
     #[test]

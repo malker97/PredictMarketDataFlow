@@ -14,7 +14,8 @@ use pm_marketdata::{
     MetricsRegistry, NoopLatencyObserver, NoopRecordingHook, RedisEnqueueResult,
     RedisMaterializedViewClient, RedisPublisher, RedisPublisherHandle, RedisPublisherReport,
     RestAuditRecoveryChannels, RestAuditReport, RestAuditWorker, RestRequestPacer, ResyncRunReport,
-    ResyncWorker, RunnerError, RuntimeHealthSnapshot, TungsteniteTransport, WsCommand, WsRunError,
+    ResyncWorker, RunnerError, RuntimeHealthSnapshot, TargetRefreshReport, TargetRefreshWorker,
+    TungsteniteTransport, WsCommand, WsRunError, WsTargetSnapshotClient,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -48,6 +49,7 @@ enum StopReason {
     DiscoveryEnded,
     WebSocketEnded,
     ResyncEnded,
+    TargetRefreshEnded,
     RestAuditEnded,
     PublisherEnded,
 }
@@ -176,12 +178,19 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
         config.resync_worker_config().rate_limit,
     )?);
     let (resync_sender, _resync_receiver) = mpsc::unbounded_channel();
-    let (ws_command_sender, _ws_command_receiver) = mpsc::channel(1);
+    let (target_refresh_sender, _target_refresh_receiver) = mpsc::channel(1);
+    let target_ws = config.market_ws_config();
+    let _target_refresh = TargetRefreshWorker::new(
+        WsTargetSnapshotClient::new(target_ws.endpoint, target_ws.subscription),
+        books.clone(),
+        connection_state.clone(),
+    )
+    .with_metrics(metrics.clone());
     let _audit = RestAuditWorker::new(
         clob.clone(),
         books.clone(),
         connection_state.clone(),
-        RestAuditRecoveryChannels::new(resync_sender, ws_command_sender.clone()),
+        RestAuditRecoveryChannels::new(resync_sender, target_refresh_sender.clone()),
         NoopRecordingHook,
         rest_pacer.clone(),
         config.rest_audit_config(),
@@ -194,7 +203,7 @@ async fn check_config(config: &DaemonConfig, offline: bool) -> Result<(), BoxErr
         NoopRecordingHook,
         config.resync_worker_config(),
     )?
-    .with_ws_command_sender(ws_command_sender)
+    .with_target_refresh_sender(target_refresh_sender)
     .with_rest_pacer(rest_pacer)
     .with_metrics(metrics);
     if let Some(redis_url) = &config.redis_url {
@@ -291,6 +300,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     let shared_books = ws_client.protocol().shared_books();
     let shared_connection_state = ws_client.protocol().shared_connection_state();
     let (ws_command_sender, mut ws_command_receiver) = mpsc::channel(32);
+    let (target_refresh_sender, target_refresh_receiver) = mpsc::channel(32);
 
     let (mut publisher_handle, mut publisher_task) = match redis_client {
         Some(client) => {
@@ -319,6 +329,16 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             .protocol_mut()
             .set_redis_publisher(publisher.clone());
     }
+    let target_ws = config.market_ws_config();
+    let mut target_refresh_worker = TargetRefreshWorker::new(
+        WsTargetSnapshotClient::new(target_ws.endpoint, target_ws.subscription),
+        shared_books.clone(),
+        shared_connection_state.clone(),
+    )
+    .with_metrics(metrics.clone());
+    if let Some(publisher) = publisher_handle.as_ref() {
+        target_refresh_worker = target_refresh_worker.with_redis_publisher(publisher.clone());
+    }
 
     let mut resync_worker = match ResyncWorker::new(
         clob.clone(),
@@ -328,7 +348,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         config.resync_worker_config(),
     ) {
         Ok(worker) => worker
-            .with_ws_command_sender(ws_command_sender.clone())
+            .with_target_refresh_sender(target_refresh_sender.clone())
             .with_rest_pacer(rest_pacer.clone())
             .with_metrics(metrics.clone()),
         Err(error) => {
@@ -352,8 +372,8 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     let mut rest_audit = match RestAuditWorker::new(
         clob,
         shared_books.clone(),
-        shared_connection_state,
-        RestAuditRecoveryChannels::new(resync_sender.clone(), ws_command_sender.clone()),
+        shared_connection_state.clone(),
+        RestAuditRecoveryChannels::new(resync_sender.clone(), target_refresh_sender.clone()),
         recorder.clone(),
         rest_pacer,
         config.rest_audit_config(),
@@ -392,6 +412,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         metrics_shutdown_receiver,
     ));
     let resync_task = tokio::spawn(resync_worker.run(resync_receiver));
+    let mut target_refresh_task = tokio::spawn(target_refresh_worker.run(target_refresh_receiver));
     let (rest_audit_shutdown_sender, rest_audit_shutdown_receiver) = watch::channel(false);
     let mut rest_audit_task = tokio::spawn(rest_audit.run(rest_audit_shutdown_receiver));
     let mut ws_task = tokio::spawn(async move { ws_client.run(&mut ws_command_receiver).await });
@@ -417,6 +438,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     let mut discovery_outcome = None;
     let mut ws_outcome = None;
     let mut rest_audit_outcome = None;
+    let mut target_refresh_outcome = None;
     let mut signal_error = None;
 
     let stop_reason = loop {
@@ -441,6 +463,10 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             result = &mut rest_audit_task => {
                 rest_audit_outcome = Some(result);
                 break StopReason::RestAuditEnded;
+            }
+            result = &mut target_refresh_task => {
+                target_refresh_outcome = Some(result);
+                break StopReason::TargetRefreshEnded;
             }
             update = discovery_updates.recv() => {
                 match update {
@@ -474,6 +500,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
                 }
                 if rest_audit_task.is_finished() {
                     break StopReason::RestAuditEnded;
+                }
+                if target_refresh_task.is_finished() {
+                    break StopReason::TargetRefreshEnded;
                 }
                 if publisher_task
                     .as_ref()
@@ -520,7 +549,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         &mut errors,
     );
 
-    // 2. Stop the auditor first so it cannot queue recovery or reconnect during shutdown.
+    // 2. Stop the auditor first so it cannot queue REST or target refresh during shutdown.
     let _ = rest_audit_shutdown_sender.send(true);
     if rest_audit_outcome.is_none() {
         rest_audit_outcome = Some(rest_audit_task.await);
@@ -562,6 +591,22 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         Err(error) => errors.push(format!("resync worker task failed: {error}")),
     }
 
+    // 5. No producer remains; close and drain isolated target-refresh sessions.
+    drop(target_refresh_sender);
+    if target_refresh_outcome.is_none() {
+        target_refresh_outcome = Some(target_refresh_task.await);
+    }
+    match target_refresh_outcome {
+        Some(Ok(report)) => {
+            if stop_reason == StopReason::TargetRefreshEnded {
+                errors.push("target refresh worker ended before shutdown".to_owned());
+            }
+            log_target_refresh_report(&report, config.source.as_str());
+        }
+        Some(Err(error)) => errors.push(format!("target refresh task failed: {error}")),
+        None => errors.push("target refresh task produced no join outcome".to_owned()),
+    }
+
     // Stop the metrics logger after data-plane tasks so its final counters remain complete.
     let _ = metrics_shutdown_sender.send(true);
     if let Err(error) = metrics_task.await {
@@ -578,7 +623,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         publisher_handle.as_ref(),
     );
 
-    // 5. Every recorder clone is now gone; await both the writer task and its final flush.
+    // 6. Every recorder clone is now gone; await both the writer task and its final flush.
     match recorder_writer.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => errors.push(format!(
@@ -587,7 +632,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         Err(error) => errors.push(format!("recorder writer task failed: {error}")),
     }
 
-    // 6. Dropping the last publisher handle closes its channel; join its final drain/report.
+    // 7. Dropping the last publisher handle closes its channel; join its final drain/report.
     drop(publisher_handle.take());
     if let Some(task) = publisher_task.take() {
         match task.await {
@@ -722,12 +767,30 @@ fn log_resync_report(report: &ResyncRunReport, source: &str) {
         verification_failures = report.verification_failures,
         recording_failures = report.recording_failures,
         resync_requeued_after_exhaustion = report.resync_requeued_after_exhaustion,
-        ambiguous_reconnect_requested = report.ambiguous_reconnect_requested,
-        ambiguous_reconnect_delivery_failed = report.ambiguous_reconnect_delivery_failed,
-        replay_hash_reconnect_requested = report.replay_hash_reconnect_requested,
-        replay_hash_reconnect_delivery_failed = report.replay_hash_reconnect_delivery_failed,
+        ambiguous_target_refresh_requested = report.ambiguous_target_refresh_requested,
+        ambiguous_target_refresh_delivery_failed = report.ambiguous_target_refresh_delivery_failed,
+        replay_hash_target_refresh_requested = report.replay_hash_target_refresh_requested,
+        replay_hash_target_refresh_delivery_failed =
+            report.replay_hash_target_refresh_delivery_failed,
+        snapshot_rollback_target_refresh_requested =
+            report.snapshot_rollback_target_refresh_requested,
+        snapshot_rollback_target_refresh_delivery_failed =
+            report.snapshot_rollback_target_refresh_delivery_failed,
         outcomes = report.outcomes.len(),
         "resync worker drained"
+    );
+}
+
+fn log_target_refresh_report(report: &TargetRefreshReport, source: &str) {
+    tracing::info!(
+        component = "target_refresh",
+        source,
+        event_type = "shutdown_report",
+        requests_received = report.requests_received,
+        succeeded = report.succeeded,
+        stale = report.stale,
+        delivery_failed = report.delivery_failed,
+        "isolated target refresh worker drained"
     );
 }
 

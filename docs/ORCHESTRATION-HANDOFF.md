@@ -35,32 +35,28 @@
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
 T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
-T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b26d8a7`。
-T2.3f `2593609` 已在小时巡检 RCA 后完成本地修复，VM 尚未部署。T2.3f 后 workspace 260 Rust
-tests、Node 10 tests、continuity fixtures 与离线门禁全绿，同一录制
-回放 `39912/34/3822/0` 不变。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
+T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b26d8a7`、
+T2.3f `2593609`、T2.3g `本提交`。T2.3f/T2.3g 均已完成本地修复，VM 尚未部署；T2.3g 删除
+自动全局 reconnect producer，使用隔离 target WS、四类 typed cause 与 RecoveryToken 双重 CAS。
+全仓 offline build/test/clippy/fmt 与同一录制回放 `39912/34/3822/0` 全绿。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
 cache 仍为 500ms，并已随 T3.5e 发布。
 T2.3d 已在 VM 只切换 marketdata data-plane；dynamic catalog 随到期 rollover，16:00 UTC 为
 14 markets / 28 assets、28/28 Synced，16:10 UTC 退役到期项后为 12/24、24/24 Synced；schema-v2
 gate、全 API、真实页面、warmup 与正式首 10 rounds 均通过。T3.2d continuity proof 已绑定当前
 release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
 
-1. **T2.3g target-scoped fresh snapshot** — 生产已证明 T2.3d generation-wide reconnect 会把
-   单 asset 恢复扩散成 quiet assets 的持续 SnapshotRollback；旧 snapshot 有真实深度缺失，禁止
-   放宽 rollback。先按 `docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md` 把 T2.3d/T2.3f
-   escalation 以及 REST audit 的自动全局 reconnect 改成不打断其他 books 的统一 target refresh；
-   同时纳入 14:00 UTC 已复现的 same-generation live HashMismatch 后 homogeneous
-   `SnapshotRollbackStall`，用 rounds + elapsed/floor/generation typed gate 排除短暂 REST lag，并
-   完成全套离线门禁与回放。
-2. **T3.1e reference-fork 验收语义裁决** — 当前窗口在 22:17:44 UTC 捕获唯一一次
+1. **T3.1e reference-fork 验收语义裁决** — 当前窗口在 22:17:44 UTC 捕获唯一一次
    same-timestamp `DRIFT + MISMATCH`；raw 证明 WS=`610` 与 REST=`620` 各自 hash 自洽、REST
    状态不可由任何 WS batch prefix 重建，下一轮又收敛，因此是上游 reference split-brain 而非
    本地 mirror defect。当前 raw fail-closed 计数正确且窗口已永久 FAIL；由用户决定保持 raw-only
    strict，或按 `docs/tasks/T3.1e-upstream-same-timestamp-reference-fork.md` 设计独立、append-only、
    可审计的 retrospective reconciliation。禁止 blanket downgrade 或 validator hotfix。
-3. **T2.3f/T2.3g 协调 VM 发布 + strict soak 重开** — T2.3f 本地窄修复已全绿，但会增加
-   reconnect 来源，因此不得单独发布。生产发布、restart、proof/baseline 重建必须先取得用户明确
-   确认；不得跨 marketdata invocation 续算。
+2. **T2.3i resync request versioning 裁决** — T2.3g 审查发现 asset dedupe 保留首个 trigger，
+   跨 WS/REST-audit producer 的更新 recovery episode 可能缺正确 rollback-stall evidence。禁止无
+   token 的 last-arrival replacement；按 `docs/tasks/T2.3i-resync-request-versioning.md` 决定是否在
+   协调发布前实现。
+3. **T2.3f/T2.3g 协调 VM 发布 + strict soak 重开** — 两项本地修复均全绿。生产发布、restart、
+   proof/baseline 重建必须先取得用户明确确认；不得跨 marketdata invocation 续算。
 4. **T3.2c 跑满新 24h soak** — 当前旧 binary 窗口已因累计唯一一条 upstream reference-fork
    DRIFT 永久 FAIL，且不能证明 T2.3f/T2.3g。发布及 T3.1e 口径裁决后
    从新的 START/RUN/proof/baseline 起跑，最终执行 86,400 秒 duration、cadence、raw/summary、

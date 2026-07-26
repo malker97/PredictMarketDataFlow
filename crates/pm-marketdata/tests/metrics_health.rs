@@ -118,6 +118,26 @@ fn lock_free_latency_ring_reports_correct_nearest_rank_percentiles_and_json() {
     assert_eq!(value["latency"]["decode_to_apply"]["p99_us"], 99);
     assert_eq!(value["websocket"]["last_trade_price_ignored"], 0);
     assert!(value["websocket"].get("last_trade_price_events").is_none());
+    assert_eq!(value["resync"]["ambiguous_reconnect_requested"], 0);
+    assert_eq!(value["resync"]["ambiguous_reconnect_delivery_failed"], 0);
+    assert_eq!(value["resync"]["replay_hash_reconnect_requested"], 0);
+    assert_eq!(value["resync"]["replay_hash_reconnect_delivery_failed"], 0);
+    assert_eq!(
+        value["resync"]["target_refresh"]["ambiguous_resync_cutoff"]["requested"],
+        0
+    );
+    assert_eq!(
+        value["resync"]["target_refresh"]["verified_replay_hash_mismatch"]["succeeded"],
+        0
+    );
+    assert_eq!(
+        value["resync"]["target_refresh"]["persistent_rest_mismatch"]["delivery_failed"],
+        0
+    );
+    assert_eq!(
+        value["resync"]["target_refresh"]["snapshot_rollback_stall"]["stale"],
+        0
+    );
 
     let bounded = MetricsRegistry::new(MetricsConfig {
         latency_window_capacity: 5,

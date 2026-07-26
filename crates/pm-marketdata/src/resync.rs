@@ -1,6 +1,6 @@
 //! Bounded REST order-book recovery for T2.2 resync requests.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,7 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
-use pm_orderbook::{ApplyOutcome, ApplyRejection, DirtyReason, SyncState, SyncStateKind};
+use pm_orderbook::{
+    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
+    SyncStateKind,
+};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
@@ -17,9 +20,11 @@ use tokio::time::{sleep, sleep_until, Instant};
 
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
+use crate::target_refresh::DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN;
 use crate::ws::{
     NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet, SharedConnectionState,
-    WsCommand,
+    TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
+    SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS, SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS,
 };
 
 /// Public CLOB API origin used by [`ClobRestClient`] by default.
@@ -331,14 +336,18 @@ pub struct ResyncRunReport {
     pub requests_deduplicated: u64,
     /// Exhausted bounded rounds placed back into the delayed queue.
     pub resync_requeued_after_exhaustion: u64,
-    /// Eligible ambiguous-cutoff rounds that successfully requested a fresh WS session.
-    pub ambiguous_reconnect_requested: u64,
-    /// Eligible reconnect commands rejected by the bounded WS command channel.
-    pub ambiguous_reconnect_delivery_failed: u64,
-    /// Verified-snapshot replay hash failures that requested a fresh WS session.
-    pub replay_hash_reconnect_requested: u64,
-    /// Eligible replay-hash reconnect commands rejected by the bounded WS channel.
-    pub replay_hash_reconnect_delivery_failed: u64,
+    /// Eligible ambiguous-cutoff rounds that queued a target-scoped fresh snapshot.
+    pub ambiguous_target_refresh_requested: u64,
+    /// Eligible ambiguous target commands rejected by the bounded target-refresh channel.
+    pub ambiguous_target_refresh_delivery_failed: u64,
+    /// Verified-snapshot replay hash failures that queued a target-scoped fresh snapshot.
+    pub replay_hash_target_refresh_requested: u64,
+    /// Eligible replay-hash target commands rejected by the bounded target-refresh channel.
+    pub replay_hash_target_refresh_delivery_failed: u64,
+    /// Homogeneous rollback stalls that queued a target-scoped fresh snapshot.
+    pub snapshot_rollback_target_refresh_requested: u64,
+    /// Eligible rollback-stall commands rejected by the bounded target-refresh channel.
+    pub snapshot_rollback_target_refresh_delivery_failed: u64,
     /// Actual REST calls, including retries.
     pub rest_attempts: u64,
     /// REST transport, status, or decode failures.
@@ -365,6 +374,14 @@ struct AssetRunResult {
 struct PendingRequest {
     request: ResyncRequest,
     exhausted_rounds: u32,
+    rollback_stall: Option<RollbackStallEvidence>,
+}
+
+#[derive(Clone, Debug)]
+struct RollbackStallEvidence {
+    candidate: ExhaustionReconnectCandidate,
+    first_seen: Instant,
+    homogeneous_rounds: u32,
 }
 
 #[derive(Debug)]
@@ -426,7 +443,7 @@ struct WorkerContext<C, R> {
     client: Arc<C>,
     books: SharedBookSet,
     connection_state: SharedConnectionState,
-    ws_command_sender: Option<mpsc::Sender<WsCommand>>,
+    target_refresh_sender: Option<mpsc::Sender<TargetRefreshRequest>>,
     recording: R,
     config: ResyncWorkerConfig,
     pacer: Arc<RestRequestPacer>,
@@ -443,7 +460,7 @@ where
             client: Arc::clone(&self.client),
             books: self.books.clone(),
             connection_state: self.connection_state.clone(),
-            ws_command_sender: self.ws_command_sender.clone(),
+            target_refresh_sender: self.target_refresh_sender.clone(),
             recording: self.recording.clone(),
             config: self.config.clone(),
             pacer: Arc::clone(&self.pacer),
@@ -492,7 +509,7 @@ where
                 client: Arc::new(client),
                 books,
                 connection_state,
-                ws_command_sender: None,
+                target_refresh_sender: None,
                 recording,
                 config,
                 pacer: Arc::new(RestRequestPacer::from_spacing(spacing)),
@@ -502,10 +519,13 @@ where
         })
     }
 
-    /// Installs the running WS client's bounded command channel for T2.3d liveness escalation.
+    /// Installs the isolated target-refresh coordinator's bounded request channel.
     #[must_use]
-    pub fn with_ws_command_sender(mut self, sender: mpsc::Sender<WsCommand>) -> Self {
-        self.context.ws_command_sender = Some(sender);
+    pub fn with_target_refresh_sender(
+        mut self,
+        sender: mpsc::Sender<TargetRefreshRequest>,
+    ) -> Self {
+        self.context.target_refresh_sender = Some(sender);
         self
     }
 
@@ -545,7 +565,7 @@ where
         let mut tracked_assets = BTreeSet::new();
         let mut jobs = FuturesUnordered::<Job>::new();
         let mut delayed_requeues = FuturesUnordered::<DelayedRequeue>::new();
-        let mut reconnect_requested_generation = None;
+        let mut target_refresh_started = BTreeMap::<String, (u64, Instant)>::new();
 
         loop {
             while jobs.len() < self.context.config.max_concurrency {
@@ -582,6 +602,7 @@ where
                                 pending.push_back(PendingRequest {
                                     request,
                                     exhausted_rounds: 0,
+                                    rollback_stall: None,
                                 });
                             } else {
                                 report.requests_deduplicated =
@@ -608,7 +629,7 @@ where
                         result,
                     } = completed;
                     let asset_id = result.outcome.asset_id().to_owned();
-                    let reconnect_candidate = result.reconnect_candidate;
+                    let reconnect_candidate = result.reconnect_candidate.clone();
                     let exhausted_error = match &result.outcome {
                         ResyncAssetOutcome::Exhausted { last_error, .. } => {
                             Some(last_error.clone())
@@ -628,45 +649,64 @@ where
 
                     if let Some(last_error) = exhausted_error {
                         if channel_open {
+                            let refresh_candidate = tracked_request
+                                .eligible_target_refresh(reconnect_candidate, Instant::now());
                             match self.context.try_escalate_exhaustion(
                                 &tracked_request.request,
-                                reconnect_candidate,
-                                &mut reconnect_requested_generation,
+                                refresh_candidate,
+                                &mut target_refresh_started,
                             ) {
                                 ReconnectEscalation::NotEligible => {}
                                 ReconnectEscalation::Requested { cause } => match cause {
                                     ExhaustionReconnectCause::AmbiguousCutoff => {
-                                        report.ambiguous_reconnect_requested = report
-                                            .ambiguous_reconnect_requested
+                                        report.ambiguous_target_refresh_requested = report
+                                            .ambiguous_target_refresh_requested
                                             .saturating_add(1);
                                         self.context.metrics.increment(
-                                            Counter::ResyncAmbiguousReconnectRequested,
+                                            Counter::ResyncAmbiguousTargetRefreshRequested,
                                         );
                                     }
                                     ExhaustionReconnectCause::VerifiedReplayHashMismatch => {
-                                        report.replay_hash_reconnect_requested = report
-                                            .replay_hash_reconnect_requested
+                                        report.replay_hash_target_refresh_requested = report
+                                            .replay_hash_target_refresh_requested
                                             .saturating_add(1);
                                         self.context.metrics.increment(
-                                            Counter::ResyncReplayHashReconnectRequested,
+                                            Counter::ResyncReplayHashTargetRefreshRequested,
+                                        );
+                                    }
+                                    ExhaustionReconnectCause::SnapshotRollbackStall => {
+                                        report.snapshot_rollback_target_refresh_requested = report
+                                            .snapshot_rollback_target_refresh_requested
+                                            .saturating_add(1);
+                                        self.context.metrics.increment(
+                                            Counter::ResyncRollbackTargetRefreshRequested,
                                         );
                                     }
                                 },
                                 ReconnectEscalation::DeliveryFailed { cause } => match cause {
                                     ExhaustionReconnectCause::AmbiguousCutoff => {
-                                        report.ambiguous_reconnect_delivery_failed = report
-                                            .ambiguous_reconnect_delivery_failed
+                                        report.ambiguous_target_refresh_delivery_failed = report
+                                            .ambiguous_target_refresh_delivery_failed
                                             .saturating_add(1);
                                         self.context.metrics.increment(
-                                            Counter::ResyncAmbiguousReconnectDeliveryFailed,
+                                            Counter::ResyncAmbiguousTargetRefreshDeliveryFailed,
                                         );
                                     }
                                     ExhaustionReconnectCause::VerifiedReplayHashMismatch => {
-                                        report.replay_hash_reconnect_delivery_failed = report
-                                            .replay_hash_reconnect_delivery_failed
+                                        report.replay_hash_target_refresh_delivery_failed = report
+                                            .replay_hash_target_refresh_delivery_failed
                                             .saturating_add(1);
                                         self.context.metrics.increment(
-                                            Counter::ResyncReplayHashReconnectDeliveryFailed,
+                                            Counter::ResyncReplayHashTargetRefreshDeliveryFailed,
+                                        );
+                                    }
+                                    ExhaustionReconnectCause::SnapshotRollbackStall => {
+                                        report.snapshot_rollback_target_refresh_delivery_failed =
+                                            report
+                                                .snapshot_rollback_target_refresh_delivery_failed
+                                                .saturating_add(1);
+                                        self.context.metrics.increment(
+                                            Counter::ResyncRollbackTargetRefreshDeliveryFailed,
                                         );
                                     }
                                 },
@@ -902,16 +942,13 @@ where
                 CompleteAttempt::Failed {
                     error,
                     snapshot_rollback,
-                    reconnect_cause,
+                    reconnect_candidate: attempt_candidate,
                 } => {
-                    if let Some(cause) = reconnect_cause {
-                        let candidate = ExhaustionReconnectCandidate {
-                            cause,
-                            generation: connection_generation,
-                        };
-                        match reconnect_candidate {
+                    if let Some(candidate) = attempt_candidate {
+                        let candidate = *candidate;
+                        match reconnect_candidate.as_ref() {
                             None => reconnect_candidate = Some(candidate),
-                            Some(existing) if existing == candidate => {}
+                            Some(existing) if existing == &candidate => {}
                             Some(_) => every_attempt_was_reconnect_candidate = false,
                         }
                     } else {
@@ -1065,39 +1102,6 @@ where
                     "T1.3 complete_resync did not verify snapshot: outcome={outcome:?}, state={:?}",
                     book.sync_state()
                 );
-                let reconnect_cause = if matches!(
-                    book.sync_state(),
-                    SyncState::Dirty {
-                        reason: DirtyReason::AmbiguousResyncCutoff { .. },
-                        ..
-                    }
-                ) {
-                    Some(ExhaustionReconnectCause::AmbiguousCutoff)
-                } else {
-                    let counters_after = book.counters();
-                    let success_delta = counters_after
-                        .hash_verifications_succeeded
-                        .saturating_sub(counters_before.hash_verifications_succeeded);
-                    let failure_delta = counters_after
-                        .hash_verifications_failed
-                        .saturating_sub(counters_before.hash_verifications_failed);
-                    (matches!(
-                        outcome,
-                        ApplyOutcome::Applied {
-                            verified: false,
-                            ..
-                        }
-                    ) && success_delta >= 1
-                        && failure_delta == 1
-                        && matches!(
-                            book.sync_state(),
-                            SyncState::Dirty {
-                                reason: DirtyReason::HashMismatch { .. },
-                                ..
-                            }
-                        ))
-                    .then_some(ExhaustionReconnectCause::VerifiedReplayHashMismatch)
-                };
                 let snapshot_rollback = matches!(
                     outcome,
                     ApplyOutcome::Rejected {
@@ -1111,10 +1115,98 @@ where
                         ..
                     }
                 );
+                let observed_watermark = book.resync_observed_watermark().map(str::to_owned);
+                let reconnect_candidate = match book.sync_state() {
+                    SyncState::Dirty {
+                        reason:
+                            DirtyReason::AmbiguousResyncCutoff {
+                                snapshot_timestamp,
+                                snapshot_hash,
+                            },
+                        ..
+                    } => observed_watermark.map(|timestamp| ExhaustionReconnectCandidate {
+                        cause: ExhaustionReconnectCause::AmbiguousCutoff,
+                        generation: connection_generation,
+                        refresh_cause: TargetRefreshCause::AmbiguousResyncCutoff {
+                            snapshot_timestamp: snapshot_timestamp.clone(),
+                            snapshot_hash: snapshot_hash.clone(),
+                        },
+                        floor: TargetRefreshFloor::ObservedWatermark { timestamp },
+                    }),
+                    SyncState::Dirty {
+                        reason: DirtyReason::HashMismatch { expected, actual },
+                        ..
+                    } => {
+                        let counters_after = book.counters();
+                        let success_delta = counters_after
+                            .hash_verifications_succeeded
+                            .saturating_sub(counters_before.hash_verifications_succeeded);
+                        let failure_delta = counters_after
+                            .hash_verifications_failed
+                            .saturating_sub(counters_before.hash_verifications_failed);
+                        (matches!(
+                            outcome,
+                            ApplyOutcome::Applied {
+                                verified: false,
+                                ..
+                            }
+                        ) && success_delta >= 1
+                            && failure_delta == 1)
+                            .then(|| {
+                                observed_watermark.map(|timestamp| ExhaustionReconnectCandidate {
+                                    cause: ExhaustionReconnectCause::VerifiedReplayHashMismatch,
+                                    generation: connection_generation,
+                                    refresh_cause: TargetRefreshCause::VerifiedReplayHashMismatch {
+                                        expected: expected.clone(),
+                                        actual: actual.clone(),
+                                    },
+                                    floor: TargetRefreshFloor::ObservedWatermark { timestamp },
+                                })
+                            })
+                            .flatten()
+                    }
+                    SyncState::Dirty {
+                        reason: DirtyReason::SnapshotRollback { .. },
+                        ..
+                    } if matches!(
+                        outcome,
+                        ApplyOutcome::Rejected {
+                            reason: ApplyRejection::SnapshotRollback
+                        }
+                    ) && request.connection_generation == connection_generation
+                        && generate_orderbook_summary_hash(snapshot)
+                            .is_ok_and(|computed| computed == snapshot.hash) =>
+                    {
+                        request
+                            .trigger
+                            .same_generation_live_integrity_fault()
+                            .cloned()
+                            .zip(observed_watermark)
+                            .map(
+                                |(original_trigger, timestamp)| ExhaustionReconnectCandidate {
+                                    cause: ExhaustionReconnectCause::SnapshotRollbackStall,
+                                    generation: connection_generation,
+                                    refresh_cause: TargetRefreshCause::SnapshotRollbackStall {
+                                        original_trigger,
+                                        observed_watermark: timestamp.clone(),
+                                        rest_timestamp: snapshot.timestamp.clone(),
+                                        rest_hash: snapshot.hash.clone(),
+                                        homogeneous_rounds: 1,
+                                        elapsed_ms: 0,
+                                    },
+                                    floor: TargetRefreshFloor::ObservedWatermark { timestamp },
+                                },
+                            )
+                    }
+                    SyncState::Synced { .. }
+                    | SyncState::Pending { .. }
+                    | SyncState::Resyncing { .. }
+                    | SyncState::Dirty { .. } => None,
+                };
                 CompleteAttempt::Failed {
                     error,
                     snapshot_rollback,
-                    reconnect_cause,
+                    reconnect_candidate: reconnect_candidate.map(Box::new),
                 }
             }
             Err(error) => {
@@ -1122,7 +1214,7 @@ where
                 CompleteAttempt::Failed {
                     error: format!("complete_resync transition failed: {error}"),
                     snapshot_rollback: false,
-                    reconnect_cause: None,
+                    reconnect_candidate: None,
                 }
             }
         };
@@ -1295,18 +1387,29 @@ where
         &self,
         request: &ResyncRequest,
         candidate: Option<ExhaustionReconnectCandidate>,
-        reconnect_requested_generation: &mut Option<u64>,
+        target_refresh_started: &mut BTreeMap<String, (u64, Instant)>,
     ) -> ReconnectEscalation {
         let Some(candidate) = candidate else {
             return ReconnectEscalation::NotEligible;
         };
-        let Some(ws_command_sender) = &self.ws_command_sender else {
+        let Some(target_refresh_sender) = &self.target_refresh_sender else {
             return ReconnectEscalation::NotEligible;
         };
         let connection = self.connection_state.read();
+        let now = Instant::now();
+        target_refresh_started.retain(|_, (_, started)| {
+            now.duration_since(*started) < DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN
+        });
+        let in_cooldown =
+            target_refresh_started
+                .get(&request.asset_id)
+                .is_some_and(|(generation, started)| {
+                    *generation == connection.generation
+                        && now.duration_since(*started) < DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN
+                });
         if !connection.permits_recovery()
             || connection.generation != candidate.generation
-            || *reconnect_requested_generation == Some(connection.generation)
+            || in_cooldown
         {
             return ReconnectEscalation::NotEligible;
         }
@@ -1314,33 +1417,55 @@ where
         let Some(book) = books.get(&request.asset_id) else {
             return ReconnectEscalation::NotEligible;
         };
-        if book.market() != request.market
-            || !candidate.cause.matches_dirty_state(book.sync_state())
-        {
+        if book.market() != request.market || !candidate.matches_book(book) {
             return ReconnectEscalation::NotEligible;
         }
+        let command = TargetRefreshRequest {
+            asset_id: request.asset_id.clone(),
+            market: request.market.clone(),
+            connection_generation: connection.generation,
+            cause: candidate.refresh_cause.clone(),
+            floor: candidate.floor.clone(),
+            recovery_token: book.recovery_token(),
+        };
 
-        match ws_command_sender.try_send(WsCommand::ForceReconnect) {
+        match target_refresh_sender.try_send(command) {
             Ok(()) => {
-                *reconnect_requested_generation = Some(connection.generation);
+                target_refresh_started
+                    .insert(request.asset_id.clone(), (connection.generation, now));
                 match candidate.cause {
                     ExhaustionReconnectCause::AmbiguousCutoff => tracing::warn!(
                         component = "resync",
                         source = "clob_rest",
-                        event_type = "ambiguous_resync_reconnect_requested",
+                        event_type = "ambiguous_resync_target_refresh_requested",
                         asset_id = %request.asset_id,
                         market = %request.market,
                         connection_generation = connection.generation,
-                        "ambiguous REST cutoff exhausted a bounded round; requested a fresh WS session"
+                        cause_detail = ?candidate.refresh_cause,
+                        floor_timestamp = candidate.floor.timestamp(),
+                        "ambiguous REST cutoff exhausted a bounded round; requested one target fresh dump"
                     ),
                     ExhaustionReconnectCause::VerifiedReplayHashMismatch => tracing::warn!(
                         component = "resync",
                         source = "clob_rest",
-                        event_type = "replay_hash_resync_reconnect_requested",
+                        event_type = "replay_hash_resync_target_refresh_requested",
                         asset_id = %request.asset_id,
                         market = %request.market,
                         connection_generation = connection.generation,
-                        "verified REST snapshot followed by replay hash mismatch exhausted a bounded round; requested a fresh WS session"
+                        cause_detail = ?candidate.refresh_cause,
+                        floor_timestamp = candidate.floor.timestamp(),
+                        "verified REST snapshot followed by replay hash mismatch requested one target fresh dump"
+                    ),
+                    ExhaustionReconnectCause::SnapshotRollbackStall => tracing::warn!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "snapshot_rollback_stall_target_refresh_requested",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        connection_generation = connection.generation,
+                        cause_detail = ?candidate.refresh_cause,
+                        floor_timestamp = candidate.floor.timestamp(),
+                        "homogeneous same-generation snapshot rollback stall requested one target fresh dump"
                     ),
                 }
                 ReconnectEscalation::Requested {
@@ -1352,22 +1477,35 @@ where
                     ExhaustionReconnectCause::AmbiguousCutoff => tracing::error!(
                         component = "resync",
                         source = "clob_rest",
-                        event_type = "ambiguous_resync_reconnect_delivery_failed",
+                        event_type = "ambiguous_resync_target_refresh_delivery_failed",
                         asset_id = %request.asset_id,
                         market = %request.market,
                         connection_generation = connection.generation,
+                        cause_detail = ?candidate.refresh_cause,
                         error = %error,
-                        "ambiguous REST cutoff remains dirty and the WS reconnect command was not delivered"
+                        "ambiguous REST cutoff remains dirty and the target refresh command was not delivered"
                     ),
                     ExhaustionReconnectCause::VerifiedReplayHashMismatch => tracing::error!(
                         component = "resync",
                         source = "clob_rest",
-                        event_type = "replay_hash_resync_reconnect_delivery_failed",
+                        event_type = "replay_hash_resync_target_refresh_delivery_failed",
                         asset_id = %request.asset_id,
                         market = %request.market,
                         connection_generation = connection.generation,
+                        cause_detail = ?candidate.refresh_cause,
                         error = %error,
-                        "verified snapshot replay hash mismatch remains dirty and the WS reconnect command was not delivered"
+                        "verified snapshot replay hash mismatch remains dirty and the target refresh command was not delivered"
+                    ),
+                    ExhaustionReconnectCause::SnapshotRollbackStall => tracing::error!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "snapshot_rollback_stall_target_refresh_delivery_failed",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        connection_generation = connection.generation,
+                        cause_detail = ?candidate.refresh_cause,
+                        error = %error,
+                        "snapshot rollback stall remains dirty and the target refresh command was not delivered"
                     ),
                 }
                 ReconnectEscalation::DeliveryFailed {
@@ -1407,7 +1545,7 @@ enum CompleteAttempt {
     Failed {
         error: String,
         snapshot_rollback: bool,
-        reconnect_cause: Option<ExhaustionReconnectCause>,
+        reconnect_candidate: Option<Box<ExhaustionReconnectCandidate>>,
     },
 }
 
@@ -1415,33 +1553,123 @@ enum CompleteAttempt {
 enum ExhaustionReconnectCause {
     AmbiguousCutoff,
     VerifiedReplayHashMismatch,
+    SnapshotRollbackStall,
 }
 
-impl ExhaustionReconnectCause {
-    fn matches_dirty_state(self, state: &SyncState) -> bool {
-        matches!(
-            (self, state),
-            (
-                Self::AmbiguousCutoff,
-                SyncState::Dirty {
-                    reason: DirtyReason::AmbiguousResyncCutoff { .. },
-                    ..
-                }
-            ) | (
-                Self::VerifiedReplayHashMismatch,
-                SyncState::Dirty {
-                    reason: DirtyReason::HashMismatch { .. },
-                    ..
-                }
-            )
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ExhaustionReconnectCandidate {
     cause: ExhaustionReconnectCause,
     generation: u64,
+    refresh_cause: TargetRefreshCause,
+    floor: TargetRefreshFloor,
+}
+
+impl ExhaustionReconnectCandidate {
+    fn matches_book(&self, book: &pm_orderbook::OrderBook) -> bool {
+        let floor_matches = match &self.floor {
+            TargetRefreshFloor::ObservedWatermark { timestamp } => {
+                book.resync_observed_watermark() == Some(timestamp.as_str())
+            }
+            TargetRefreshFloor::VerifiedRoot { timestamp, hash } => {
+                book.timestamp() == Some(timestamp.as_str())
+                    && book.calculate_hash().as_deref() == Ok(hash.as_str())
+            }
+        };
+        floor_matches
+            && match (&self.refresh_cause, book.sync_state()) {
+                (
+                    TargetRefreshCause::AmbiguousResyncCutoff {
+                        snapshot_timestamp,
+                        snapshot_hash,
+                    },
+                    SyncState::Dirty {
+                        reason:
+                            DirtyReason::AmbiguousResyncCutoff {
+                                snapshot_timestamp: current_timestamp,
+                                snapshot_hash: current_hash,
+                            },
+                        ..
+                    },
+                ) => snapshot_timestamp == current_timestamp && snapshot_hash == current_hash,
+                (
+                    TargetRefreshCause::VerifiedReplayHashMismatch { expected, actual },
+                    SyncState::Dirty {
+                        reason:
+                            DirtyReason::HashMismatch {
+                                expected: current_expected,
+                                actual: current_actual,
+                            },
+                        ..
+                    },
+                ) => expected == current_expected && actual == current_actual,
+                (
+                    TargetRefreshCause::SnapshotRollbackStall {
+                        observed_watermark,
+                        homogeneous_rounds,
+                        elapsed_ms,
+                        ..
+                    },
+                    SyncState::Dirty {
+                        reason: DirtyReason::SnapshotRollback { .. },
+                        ..
+                    },
+                ) => {
+                    observed_watermark == self.floor.timestamp()
+                        && *homogeneous_rounds >= SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS
+                        && *elapsed_ms >= SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS
+                }
+                (TargetRefreshCause::PersistentRestMismatch { .. }, _)
+                | (TargetRefreshCause::AmbiguousResyncCutoff { .. }, _)
+                | (TargetRefreshCause::VerifiedReplayHashMismatch { .. }, _)
+                | (TargetRefreshCause::SnapshotRollbackStall { .. }, _) => false,
+            }
+    }
+}
+
+impl PendingRequest {
+    fn eligible_target_refresh(
+        &mut self,
+        candidate: Option<ExhaustionReconnectCandidate>,
+        now: Instant,
+    ) -> Option<ExhaustionReconnectCandidate> {
+        let Some(mut candidate) = candidate else {
+            self.rollback_stall = None;
+            return None;
+        };
+        if candidate.cause != ExhaustionReconnectCause::SnapshotRollbackStall {
+            self.rollback_stall = None;
+            return Some(candidate);
+        }
+
+        let evidence = match self.rollback_stall.as_mut() {
+            Some(evidence) if evidence.candidate == candidate => {
+                evidence.homogeneous_rounds = evidence.homogeneous_rounds.saturating_add(1);
+                evidence
+            }
+            _ => self.rollback_stall.insert(RollbackStallEvidence {
+                candidate: candidate.clone(),
+                first_seen: now,
+                homogeneous_rounds: 1,
+            }),
+        };
+        let elapsed_ms =
+            u64::try_from(now.duration_since(evidence.first_seen).as_millis()).unwrap_or(u64::MAX);
+        if evidence.homogeneous_rounds < SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS
+            || elapsed_ms < SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS
+        {
+            return None;
+        }
+        if let TargetRefreshCause::SnapshotRollbackStall {
+            homogeneous_rounds,
+            elapsed_ms: cause_elapsed_ms,
+            ..
+        } = &mut candidate.refresh_cause
+        {
+            *homogeneous_rounds = evidence.homogeneous_rounds;
+            *cause_elapsed_ms = elapsed_ms;
+        }
+        Some(candidate)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1480,6 +1708,42 @@ fn receive_timestamp_us() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ws::ResyncTrigger;
+
+    fn rollback_pending() -> (PendingRequest, ExhaustionReconnectCandidate) {
+        let original_trigger = DirtyReason::HashMismatch {
+            expected: "expected".to_owned(),
+            actual: "actual".to_owned(),
+        };
+        let candidate = ExhaustionReconnectCandidate {
+            cause: ExhaustionReconnectCause::SnapshotRollbackStall,
+            generation: 1,
+            refresh_cause: TargetRefreshCause::SnapshotRollbackStall {
+                original_trigger: original_trigger.clone(),
+                observed_watermark: "1023".to_owned(),
+                rest_timestamp: "1022".to_owned(),
+                rest_hash: "rest-hash".to_owned(),
+                homogeneous_rounds: 1,
+                elapsed_ms: 0,
+            },
+            floor: TargetRefreshFloor::ObservedWatermark {
+                timestamp: "1023".to_owned(),
+            },
+        };
+        (
+            PendingRequest {
+                request: ResyncRequest {
+                    asset_id: "asset".to_owned(),
+                    market: "market".to_owned(),
+                    trigger: ResyncTrigger::IntegrityFault(original_trigger),
+                    connection_generation: 1,
+                },
+                exhausted_rounds: 0,
+                rollback_stall: None,
+            },
+            candidate,
+        )
+    }
 
     #[test]
     fn exhausted_round_backoff_starts_at_five_seconds_and_caps_at_five_minutes() {
@@ -1491,5 +1755,31 @@ mod tests {
             exhaustion_retry_delay(u32::MAX),
             Duration::from_secs(5 * 60)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rollback_stall_requires_round_count_and_elapsed_window_independently() {
+        let (mut only_two_rounds, candidate) = rollback_pending();
+        let first_seen = Instant::now();
+        assert!(only_two_rounds
+            .eligible_target_refresh(Some(candidate.clone()), first_seen)
+            .is_none());
+        tokio::time::advance(Duration::from_secs(16)).await;
+        assert!(only_two_rounds
+            .eligible_target_refresh(Some(candidate.clone()), Instant::now())
+            .is_none());
+
+        let (mut only_fourteen_seconds, candidate) = rollback_pending();
+        assert!(only_fourteen_seconds
+            .eligible_target_refresh(Some(candidate.clone()), Instant::now())
+            .is_none());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert!(only_fourteen_seconds
+            .eligible_target_refresh(Some(candidate.clone()), Instant::now())
+            .is_none());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert!(only_fourteen_seconds
+            .eligible_target_refresh(Some(candidate), Instant::now())
+            .is_none());
     }
 }

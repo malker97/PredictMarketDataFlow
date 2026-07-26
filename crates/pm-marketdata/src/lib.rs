@@ -11,6 +11,7 @@ pub mod redis;
 pub mod rest_audit;
 pub mod resync;
 pub mod runner;
+pub mod target_refresh;
 pub mod ws;
 
 pub use config::{DaemonConfig, DaemonConfigError, CONFIG_PATH_ENV};
@@ -25,6 +26,7 @@ pub use metrics::{
     LatencyHistogramSnapshot, LatencyMetricsSnapshot, LatencyStage, MetricsConfig,
     MetricsConfigError, MetricsHandle, MetricsRegistry, MetricsSnapshot, OrderBookMetrics,
     RecorderMetrics, RestAuditMetrics, ResyncMetrics, RuntimeHealthSnapshot, SloThresholds,
+    TargetRefreshCauseMetrics, TargetRefreshMetrics,
 };
 pub use observability::{
     init_tracing, init_tracing_from_env, LogFormat, LOG_FORMAT_ENV, TRACING_FIELD_CONVENTIONS,
@@ -48,6 +50,11 @@ pub use resync::{
     ResyncWorker, ResyncWorkerConfig, DEFAULT_CLOB_REST_BASE_URL,
 };
 pub use runner::{DiscoveryRunner, DiscoveryUpdate, RunnerError};
+pub use target_refresh::{
+    TargetRefreshError, TargetRefreshReport, TargetRefreshWorker, TargetSnapshotClient,
+    WsTargetSnapshotClient, DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN, DEFAULT_TARGET_REFRESH_DEADLINE,
+    DEFAULT_TARGET_REFRESH_MAX_CONCURRENCY, DEFAULT_TARGET_REFRESH_START_SPACING,
+};
 pub use ws::{
     initial_subscription_message, subscription_update_message, AsyncJsonlRecorder, BookSet,
     BookSetError, BookSetUpdate, ConnectionBackoff, ConnectionHealth, ConnectionSession,
@@ -55,6 +62,8 @@ pub use ws::{
     LatencyObserver, MarketWsClient, MarketWsConfig, MarketWsProtocol, NoopLatencyObserver,
     NoopRecordingHook, OutboundMessage, ProtocolCounters, RecordingHook, RecordingHookError,
     ResyncRequest, ResyncTrigger, SharedBookSet, SharedConnectionState, SubscriptionMessageError,
-    SubscriptionOperation, SubscriptionOptions, TransportError, TungsteniteTransport, WsCommand,
+    SubscriptionOperation, SubscriptionOptions, TargetRefreshCause, TargetRefreshCauseKind,
+    TargetRefreshFloor, TargetRefreshRequest, TransportError, TungsteniteTransport, WsCommand,
     WsRunError, WsTransport, DEFAULT_MARKET_WS_ENDPOINT, DEFAULT_RECORDING_ROTATION_BYTES,
+    SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS, SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS,
 };
