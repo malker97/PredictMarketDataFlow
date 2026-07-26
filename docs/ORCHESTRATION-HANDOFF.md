@@ -37,42 +37,24 @@ T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b
 T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
 T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b26d8a7`、
 T2.3f `2593609`、T2.3g `a0d3bdb`、T1.4c `94170aa`、T3.1e `680469f`、T2.3i `688eabc`、
-T2.3j `本提交`。T2.3f/T2.3g/T3.1e/T2.3i 均已完成本地实现；首次 `688eabc` VM canary 因
-T2.3i same-incarnation admission liveness 回归被拒绝，T2.3j 已完成本地修复。T2.3g 删除
+T2.3j `e6868ca`、T3.5g `本提交`。首次 `688eabc` VM canary 因 T2.3i same-incarnation admission
+liveness 回归被拒绝；T2.3j 修复后的 `e6868ca` 组合 short canary 已接受。T2.3g 删除
 自动全局 reconnect producer，使用隔离 target WS、四类 typed cause 与 RecoveryToken 双重 CAS。
 全仓 offline build/test/clippy/fmt 与同一录制回放 `39912/34/3822/0` 全绿。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
 cache 仍为 500ms，并已随 T3.5e 发布。
 旧 T2.3d data-plane 与 T3.2c 窗口已归档至
-`~/soak/pre-t31e-t23i-20260726T090200Z/`。首次 `688eabc` 组合 canary 因 T2.3i admission 回归
-被拒绝；当前没有正式 START/RUN/proof，validator 与 health/verdict timers 保持停止，dashboard 与
-Redis continuity 未改变。
+`~/soak/pre-t31e-t23i-20260726T090200Z/`。当前 `e6868ca` marketdata 为 24/24 Synced、WS stable、
+NRestarts=0；10-round warmup 已全绿并归档。当前没有正式 START/RUN/proof，validator 与
+health/verdict timers 保持停止，dashboard 与 Redis continuity 未改变。
 
-1. **T2.3j 已完成本地修复、待精确提交重建与 canary** — `688eabc` 首次 canary 在 producer
-   capture 后、worker admission 前由 Dirty buffer 推进同 incarnation revision，导致合法 request 被
-   判 stale 且不再重发，最终 12/12 orphan Dirty。修复仅放宽 same-market/generation/incarnation
-   admission 并采用 live evidence；completion exact CAS 和跨 lineage fail-closed 不变。全仓 offline
-   四门禁与 `39912/34/3822/0` 回放全绿。
-2. **T3.1e-B 已完成本地实现、首次 evidence canary 未接受** — 保留原始 same-timestamp `DRIFT + MISMATCH` 与 raw
-   strict FAIL，另以 append-only schema-v2 candidate/reconciliation/summary 追加独立 retrospective
-   结论。primary Redis double-read、producer ingress fence、streaming raw/journal replay、stable-prefix
-   manifest、tracker/soak fail-closed 校验与独立 evidence root 权限模型均已完成；旧/缺字段/篡改
-   proof 不会获益。全仓 offline 四门禁、continuity 正负例与 `39912/34/3822/0` 回放全绿。
-3. **T2.3i 已完成本地实现、需与 T2.3j 一起接受** — `market + generation + RecoveryToken` 版本身份覆盖
-   queued/active/delayed coalescing；新 authority 可终止旧 round 后续 retry、唤醒 delayed，duplicate
-   不重置 backoff，旧 token/generation fail closed，channel close 保证 drain。全仓 offline 四门禁与
-   `39912/34/3822/0` 回放全绿。
-4. **T2.3f/T2.3g/T3.1e/T2.3i/T2.3j 协调 VM canary** — 用户已授权本轮部署；首次
-   `688eabc` canary 已拒绝，validator/timers 保持停止，dashboard/Redis continuity 未改变。须从
-   T2.3j 精确提交在 VM 原生重建，只切换 marketdata，确认全 catalog Synced 后跑 10 个 validator
-   rounds；不得把失败 canary 或旧 invocation 续算为正式窗口。
-5. **T2.3h / evidence 容量处置** — reference evidence 现场约 9–14 GB/day，root 仅余约 7.5 GiB；
+1. **T2.3h / evidence 容量处置** — reference evidence 现场约 9–14 GB/day，root 仅余约 6.25 GiB；
    允许短 canary，但正式 24h 前必须扩盘或取得用户授权完成 restart-safe retention/归档，禁止直接
    删除旧 recordings/evidence prefix。
-6. **T3.2c 跑满新 24h soak** — 旧窗口已因累计唯一一条 upstream reference-fork
+2. **T3.2c 跑满新 24h soak** — 旧窗口已因累计唯一一条 upstream reference-fork
    DRIFT 永久 FAIL，并归档于 `~/soak/pre-t31e-t23i-20260726T090200Z/`。发布验收与容量处置后
    从新的 START/RUN/proof/baseline 起跑，最终执行 86,400 秒 duration、cadence、raw/summary、
    process/journal、WS、recorder/Redis、continuity 与 strict coverage 终验。
-7. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
+3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 
@@ -88,9 +70,9 @@ Redis continuity 未改变。
 - **T2.2b daily-temperature capacity** — 3,366 assets 现场不稳定，保持停止，另做容量阶梯
   与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
 - **T2.3h recording retention / disk guard** — recorder 当前只分段、不清理；16:00 UTC 现场
-  recordings 13.53 GB、root 余 11.05 GB，最近一小时折算约 5.4 GB/day。连续 segment 编号是
-  restart 契约，禁止用通用脚本直接删除旧 prefix。卡已记录 restart-safe retention、磁盘告警和
-  部署约束；VM 清理/部署仍需用户明确确认。卡：
+  的旧读数已被 T3.5g 更新：root 余约 6.25 GiB，reference evidence 当前约 9–14 GB/day。连续
+  prefix 是 restart/append-only proof 契约，禁止用通用脚本直接删除。卡已记录 restart-safe
+  retention、磁盘告警和部署约束；扩盘、清理或 retention 部署仍需用户明确确认。卡：
   `docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
 ## 部署到 VM（soak 用）
@@ -113,9 +95,9 @@ ssh zhengmao@192.168.50.110 \
    catalog API/浏览器验收。v1 consumer 会忽略 derived proof deadline，因此禁止 v1/v2 混跑。
 4. validator 先跑不带 START/RUN sidecar 的 warmup；归档 warmup 后从空输出原子写 START，启动
    validator，以首条 JSON 的 run_id 绑定 MainPID，再恢复 timers。
-5. soak 须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口
-   失效。T3.2d 已实现并部署，当前 proof 为 `~/soak/SOAK-MARKETDATA-PROOF.json`，滚动 verdict/
-   health 会校验 process/release/journal continuity；具体证据见
+5. 正式 soak 须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口
+   失效。T3.2d 已实现，正式起跑时必须新建 `~/soak/SOAK-MARKETDATA-PROOF.json`，滚动 verdict/
+   health 校验 process/release/journal continuity；当前 short canary 刻意没有该 proof。具体契约见
    `docs/tasks/T3.2d-marketdata-continuity-proof.md`。
 
 systemd unit 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；开机自启需操作员显式 `systemctl add-wants`。
