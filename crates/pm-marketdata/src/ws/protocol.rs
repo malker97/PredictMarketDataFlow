@@ -421,6 +421,8 @@ pub struct ResyncRequest {
     pub trigger: ResyncTrigger,
     /// Connection generation in which the original fault was observed.
     pub connection_generation: u64,
+    /// Exact recovery episode and evidence revision captured with the live book mutation.
+    pub recovery_token: RecoveryToken,
 }
 
 /// Stable metric/log classification for one target-scoped fresh-snapshot request.
@@ -893,10 +895,17 @@ impl MarketWsProtocol {
                         let reason = newly_dirty_reason(book, before);
                         metrics.record_orderbook_delta(&counters_before, book.counters());
                         let state_after = ReferenceBookState::capture(book);
-                        Some((state_before, state_after, reason))
+                        let resync_request = reason.clone().map(|reason| ResyncRequest {
+                            asset_id: asset_id.clone(),
+                            market: book.market().to_owned(),
+                            trigger: ResyncTrigger::IntegrityFault(reason),
+                            connection_generation,
+                            recovery_token: book.recovery_token(),
+                        });
+                        Some((state_before, state_after, reason, resync_request))
                     }
                 };
-                let Some((state_before, state_after, reason)) = transition else {
+                let Some((state_before, state_after, reason, resync_request)) = transition else {
                     continue;
                 };
                 let disposition = if reason.is_some() {
@@ -918,14 +927,14 @@ impl MarketWsProtocol {
                         barrier_reason: reason.as_ref().map(|_| "quiet_finalize_failed".to_owned()),
                     },
                 );
-                finalized.push((asset_id, reason));
+                finalized.push((asset_id, resync_request));
             }
             finalized
         };
 
-        for (asset_id, reason) in &finalized {
-            if let Some(reason) = reason {
-                self.enqueue_resync_asset(asset_id, ResyncTrigger::IntegrityFault(reason.clone()));
+        for (asset_id, resync_request) in &finalized {
+            if let Some(request) = resync_request {
+                self.enqueue_resync_request(request.clone());
             }
             self.notify_asset(asset_id, RedisPublishChange::BookChanged);
         }
@@ -995,18 +1004,25 @@ impl MarketWsProtocol {
     /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
         self.increment_counter(Counter::WsDisconnects);
-        self.connection_state.on_disconnected();
+        let connection_generation = self.connection_state.on_disconnected().generation;
         self.fresh_session_snapshot_assets.clear();
-        let affected = self
-            .books
-            .write()
-            .mark_all_dirty_after_continuity_gap_with_reference(
+        let (affected, resync_requests) = {
+            let mut books = self.books.write();
+            let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::Disconnected,
                 ReferenceMutationSource::WsContinuityBarrier,
                 "main_ws_disconnected",
             );
+            let requests = capture_resync_requests(
+                &books,
+                &affected,
+                ResyncTrigger::Disconnected,
+                connection_generation,
+            );
+            (affected, requests)
+        };
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
-        self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
+        self.enqueue_resync_requests(resync_requests);
         self.connection.on_failure(now)
     }
 
@@ -1064,16 +1080,24 @@ impl MarketWsProtocol {
     pub fn handle_json_parse_failure(&mut self, raw: &str) -> FrameReport {
         self.begin_frame_publications();
         let parse_failures = self.increment_counter(Counter::WsParseFailures);
-        let affected = self
-            .books
-            .write()
-            .mark_all_dirty_after_continuity_gap_with_reference(
+        let connection_generation = self.resync_connection_generation();
+        let (affected, resync_requests) = {
+            let mut books = self.books.write();
+            let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
                 "json_parse_failure",
             );
+            let requests = capture_resync_requests(
+                &books,
+                &affected,
+                ResyncTrigger::MalformedEvent(None),
+                connection_generation,
+            );
+            (affected, requests)
+        };
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
-        self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
+        self.enqueue_resync_requests(resync_requests);
         if self.should_sample(parse_failures) {
             tracing::warn!(
                 component = "market_ws",
@@ -1155,23 +1179,32 @@ impl MarketWsProtocol {
         })
     }
 
+    fn resync_connection_generation(&self) -> u64 {
+        self.active_reference_frame.as_ref().map_or_else(
+            || self.connection_state.snapshot().generation,
+            |frame| frame.connection_generation,
+        )
+    }
+
     /// Marks all books dirty for a non-decodable binary or unsupported transport message.
     pub fn handle_unsupported_transport_message(&mut self, label: &str) -> FrameReport {
         self.begin_frame_publications();
         let unsupported = self.increment_counter(Counter::WsUnsupportedTransportMessages);
-        let affected = self
-            .books
-            .write()
-            .mark_all_dirty_after_continuity_gap_with_reference(
+        let connection_generation = self.resync_connection_generation();
+        let trigger = ResyncTrigger::UnknownEvent(label.to_owned());
+        let (affected, resync_requests) = {
+            let mut books = self.books.write();
+            let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
                 "unsupported_transport_message",
             );
+            let requests =
+                capture_resync_requests(&books, &affected, trigger, connection_generation);
+            (affected, requests)
+        };
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
-        self.enqueue_resync_assets(
-            affected.clone(),
-            ResyncTrigger::UnknownEvent(label.to_owned()),
-        );
+        self.enqueue_resync_requests(resync_requests);
         if self.should_sample(unsupported) {
             tracing::warn!(
                 component = "market_ws",
@@ -1232,11 +1265,12 @@ impl MarketWsProtocol {
                 let parse_failures = self.increment_counter(Counter::WsParseFailures);
                 let targets = target_assets(&value);
                 self.count_unmapped_targets(event_type_name, &targets);
-                let affected = self.mark_targets_dirty(&value, DirtyReason::ExternalMark);
-                self.enqueue_resync_assets(
-                    affected.clone(),
+                let (affected, resync_requests) = self.mark_targets_dirty(
+                    &value,
+                    DirtyReason::ExternalMark,
                     ResyncTrigger::MalformedEvent(Some(event_type_name.to_owned())),
                 );
+                self.enqueue_resync_requests(resync_requests);
                 if self.should_sample(parse_failures) {
                     tracing::warn!(
                         component = "market_ws",
@@ -1266,10 +1300,11 @@ impl MarketWsProtocol {
                     return;
                 }
 
+                let connection_generation = self.resync_connection_generation();
                 let context = self.reference_context(0);
-                let (applied, dirty_reason) = {
+                let (applied, resync_request) = {
                     let mut books = self.books.write();
-                    let (applied, dirty_reason, state_before, state_after) = {
+                    let (applied, dirty_reason, state_before, state_after, resync_request) = {
                         let book = books
                             .get_mut(&asset_id)
                             .expect("mapping was checked immediately above");
@@ -1281,7 +1316,20 @@ impl MarketWsProtocol {
                         self.metrics
                             .record_orderbook_delta(&counters_before, book.counters());
                         let state_after = ReferenceBookState::capture(book);
-                        (applied, dirty_reason, state_before, state_after)
+                        let resync_request = dirty_reason.clone().map(|reason| ResyncRequest {
+                            asset_id: asset_id.clone(),
+                            market: book.market().to_owned(),
+                            trigger: ResyncTrigger::IntegrityFault(reason),
+                            connection_generation,
+                            recovery_token: book.recovery_token(),
+                        });
+                        (
+                            applied,
+                            dirty_reason,
+                            state_before,
+                            state_after,
+                            resync_request,
+                        )
                     };
                     let disposition = if dirty_reason.is_some() {
                         ReferenceDisposition::Barrier
@@ -1306,7 +1354,7 @@ impl MarketWsProtocol {
                                 .map(|_| "tick_size_integrity_fault".to_owned()),
                         },
                     );
-                    (applied, dirty_reason)
+                    (applied, resync_request)
                 };
                 if applied {
                     self.increment_counter(Counter::WsAppliedBookUpdates);
@@ -1314,8 +1362,8 @@ impl MarketWsProtocol {
                 } else {
                     self.increment_counter(Counter::WsRejectedBookUpdates);
                 }
-                if let Some(reason) = dirty_reason {
-                    self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
+                if let Some(request) = resync_request {
+                    self.enqueue_resync_request(request);
                 }
                 self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
                 dispositions.push(EventDisposition::TickSizeChange { asset_id, applied });
@@ -1341,11 +1389,12 @@ impl MarketWsProtocol {
             }
             MarketEvent::MarketResolved(event) => {
                 self.increment_counter(Counter::WsMarketResolvedEvents);
+                let connection_generation = self.resync_connection_generation();
                 let mut targets = event.assets_ids;
                 if targets.is_empty() {
                     targets = self.books.read().assets_for_market(&event.market);
                 }
-                let (affected, missing) = {
+                let (affected, missing, resync_requests) = {
                     let mut books = self.books.write();
                     let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                         &targets,
@@ -1358,13 +1407,19 @@ impl MarketWsProtocol {
                         .filter(|asset_id| books.get(asset_id).is_none())
                         .cloned()
                         .collect::<Vec<_>>();
-                    (affected, missing)
+                    let requests = capture_resync_requests(
+                        &books,
+                        &affected,
+                        ResyncTrigger::MarketResolved,
+                        connection_generation,
+                    );
+                    (affected, missing, requests)
                 };
                 for asset_id in missing {
                     self.record_mapping_miss("market_resolved", Some(asset_id), dispositions);
                 }
                 self.notify_assets(&affected, RedisPublishChange::StateChanged);
-                self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MarketResolved);
+                self.enqueue_resync_requests(resync_requests);
                 dispositions.push(EventDisposition::MarketResolved {
                     affected_assets: affected,
                 });
@@ -1384,13 +1439,14 @@ impl MarketWsProtocol {
         }
 
         let fresh_session_snapshot = self.fresh_session_snapshot_assets.remove(&asset_id);
+        let connection_generation = self.resync_connection_generation();
         let context = self.reference_context(0);
         let has_raw_context = context.is_some();
         let isolated_root = context.as_ref().and_then(|_| {
             let isolated = OrderBook::from_book_snapshot(&snapshot);
             isolated.verified_view().is_ok().then_some(isolated)
         });
-        let (outcome, dirty_reason, transition_error) = {
+        let (outcome, transition_error, resync_request) = {
             let mut books = self.books.write();
             let (
                 outcome,
@@ -1400,6 +1456,7 @@ impl MarketWsProtocol {
                 state_after,
                 recovery_snapshot,
                 root_replay_equivalent,
+                resync_request,
             ) = {
                 let book = books
                     .get_mut(&asset_id)
@@ -1438,6 +1495,13 @@ impl MarketWsProtocol {
                 let root_replay_equivalent = isolated_root
                     .as_ref()
                     .is_some_and(|isolated| isolated.reference_replay_equivalent(book));
+                let resync_request = result.1.clone().map(|reason| ResyncRequest {
+                    asset_id: asset_id.clone(),
+                    market: book.market().to_owned(),
+                    trigger: ResyncTrigger::IntegrityFault(reason),
+                    connection_generation,
+                    recovery_token: book.recovery_token(),
+                });
                 (
                     result.0,
                     result.1,
@@ -1446,6 +1510,7 @@ impl MarketWsProtocol {
                     state_after,
                     recovery_snapshot,
                     root_replay_equivalent,
+                    resync_request,
                 )
             };
             let verified_root = context.is_some()
@@ -1484,11 +1549,11 @@ impl MarketWsProtocol {
                     barrier_reason: root_barrier_reason,
                 },
             );
-            (outcome, dirty_reason, transition_error)
+            (outcome, transition_error, resync_request)
         };
 
-        if let Some(reason) = dirty_reason {
-            self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
+        if let Some(request) = resync_request {
+            self.enqueue_resync_request(request);
         }
         self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
         if let Some(detail) = transition_error {
@@ -1508,6 +1573,7 @@ impl MarketWsProtocol {
         dispositions: &mut Vec<EventDisposition>,
     ) {
         self.increment_counter(Counter::WsPriceChangeEvents);
+        let connection_generation = self.resync_connection_generation();
         let target_assets = event
             .price_changes
             .iter()
@@ -1516,20 +1582,24 @@ impl MarketWsProtocol {
 
         if target_assets.is_empty() {
             self.increment_counter(Counter::WsParseFailures);
-            let affected = {
+            let (affected, resync_requests) = {
                 let mut books = self.books.write();
                 let assets = books.assets_for_market(&event.market);
-                books.mark_assets_dirty_after_continuity_gap_with_reference(
+                let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                     assets,
                     DirtyReason::ExternalMark,
                     ReferenceMutationSource::WsContinuityBarrier,
                     "empty_price_change",
-                )
+                );
+                let requests = capture_resync_requests(
+                    &books,
+                    &affected,
+                    ResyncTrigger::MalformedEvent(Some("price_change".to_owned())),
+                    connection_generation,
+                );
+                (affected, requests)
             };
-            self.enqueue_resync_assets(
-                affected.clone(),
-                ResyncTrigger::MalformedEvent(Some("price_change".to_owned())),
-            );
+            self.enqueue_resync_requests(resync_requests);
             dispositions.push(EventDisposition::ParseFailed {
                 event_type: Some("price_change".to_owned()),
                 affected_assets: affected,
@@ -1543,9 +1613,9 @@ impl MarketWsProtocol {
             }
 
             let context = self.reference_context(u32::try_from(asset_ordinal).unwrap_or(u32::MAX));
-            let (outcome, dirty_reason) = {
+            let (outcome, resync_request) = {
                 let mut books = self.books.write();
-                let (outcome, dirty_reason, state_before, state_after) = {
+                let (outcome, dirty_reason, state_before, state_after, resync_request) = {
                     let book = books
                         .get_mut(&asset_id)
                         .expect("mapping was checked immediately above");
@@ -1557,7 +1627,20 @@ impl MarketWsProtocol {
                     self.metrics
                         .record_orderbook_delta(&counters_before, book.counters());
                     let state_after = ReferenceBookState::capture(book);
-                    (outcome, dirty_reason, state_before, state_after)
+                    let resync_request = dirty_reason.clone().map(|reason| ResyncRequest {
+                        asset_id: asset_id.clone(),
+                        market: book.market().to_owned(),
+                        trigger: ResyncTrigger::IntegrityFault(reason),
+                        connection_generation,
+                        recovery_token: book.recovery_token(),
+                    });
+                    (
+                        outcome,
+                        dirty_reason,
+                        state_before,
+                        state_after,
+                        resync_request,
+                    )
                 };
                 let disposition = if dirty_reason.is_some() {
                     ReferenceDisposition::Barrier
@@ -1586,10 +1669,10 @@ impl MarketWsProtocol {
                             .map(|_| "price_change_integrity_fault".to_owned()),
                     },
                 );
-                (outcome, dirty_reason)
+                (outcome, resync_request)
             };
-            if let Some(reason) = dirty_reason {
-                self.enqueue_resync_asset(&asset_id, ResyncTrigger::IntegrityFault(reason));
+            if let Some(request) = resync_request {
+                self.enqueue_resync_request(request);
             }
             self.notify_asset(&asset_id, RedisPublishChange::BookChanged);
             self.record_apply_outcome(&outcome);
@@ -1694,19 +1777,26 @@ impl MarketWsProtocol {
         }
 
         let mapping_mismatches = self.increment_counter(Counter::WsMappingMismatches);
-        self.books
-            .write()
-            .mark_assets_dirty_after_continuity_gap_with_reference(
+        let connection_generation = self.resync_connection_generation();
+        let resync_request = {
+            let mut books = self.books.write();
+            books.mark_assets_dirty_after_continuity_gap_with_reference(
                 [asset_id],
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
                 "asset_market_mapping_mismatch",
             );
+            capture_resync_request(
+                &books,
+                asset_id,
+                ResyncTrigger::MalformedEvent(Some(event_type.to_owned())),
+                connection_generation,
+            )
+        };
         self.notify_asset(asset_id, RedisPublishChange::StateChanged);
-        self.enqueue_resync_asset(
-            asset_id,
-            ResyncTrigger::MalformedEvent(Some(event_type.to_owned())),
-        );
+        if let Some(request) = resync_request {
+            self.enqueue_resync_request(request);
+        }
         if self.should_sample(mapping_mismatches) {
             tracing::warn!(
                 component = "market_ws",
@@ -1776,8 +1866,12 @@ impl MarketWsProtocol {
             .unwrap_or_else(|| "<missing-event-type>".to_owned());
         let targets = target_assets(&value);
         self.count_unmapped_targets(&label, &targets);
-        let affected = self.mark_targets_dirty(&value, DirtyReason::ExternalMark);
-        self.enqueue_resync_assets(affected.clone(), ResyncTrigger::UnknownEvent(label.clone()));
+        let (affected, resync_requests) = self.mark_targets_dirty(
+            &value,
+            DirtyReason::ExternalMark,
+            ResyncTrigger::UnknownEvent(label.clone()),
+        );
+        self.enqueue_resync_requests(resync_requests);
         if self.should_sample(unknown_events) {
             tracing::warn!(
                 component = "market_ws",
@@ -1794,24 +1888,33 @@ impl MarketWsProtocol {
         });
     }
 
-    fn mark_targets_dirty(&mut self, value: &Value, reason: DirtyReason) -> Vec<String> {
+    fn mark_targets_dirty(
+        &mut self,
+        value: &Value,
+        reason: DirtyReason,
+        trigger: ResyncTrigger,
+    ) -> (Vec<String>, Vec<ResyncRequest>) {
+        let connection_generation = self.resync_connection_generation();
         let mut targets = target_assets(value);
         if targets.is_empty() {
             if let Some(market) = value.get("market").and_then(Value::as_str) {
                 targets.extend(self.books.read().assets_for_market(market));
             }
         }
-        let affected = self
-            .books
-            .write()
-            .mark_assets_dirty_after_continuity_gap_with_reference(
+        let (affected, resync_requests) = {
+            let mut books = self.books.write();
+            let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                 targets,
                 reason,
                 ReferenceMutationSource::WsContinuityBarrier,
                 "unknown_or_malformed_event",
             );
+            let requests =
+                capture_resync_requests(&books, &affected, trigger, connection_generation);
+            (affected, requests)
+        };
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
-        affected
+        (affected, resync_requests)
     }
 
     fn count_unmapped_targets(&mut self, event_type: &str, targets: &BTreeSet<String>) {
@@ -1840,35 +1943,29 @@ impl MarketWsProtocol {
         }
     }
 
-    fn enqueue_resync_assets<I>(&mut self, asset_ids: I, trigger: ResyncTrigger)
+    fn enqueue_resync_requests<I>(&mut self, requests: I)
     where
-        I: IntoIterator<Item = String>,
+        I: IntoIterator<Item = ResyncRequest>,
     {
-        for asset_id in asset_ids {
-            self.enqueue_resync_asset(&asset_id, trigger.clone());
+        for request in requests {
+            self.enqueue_resync_request(request);
         }
     }
 
-    fn enqueue_resync_asset(&mut self, asset_id: &str, trigger: ResyncTrigger) {
-        if self.pending_resync_assets.contains(asset_id) {
+    fn enqueue_resync_request(&mut self, request: ResyncRequest) {
+        let asset_id = request.asset_id.clone();
+        if let Some(pending) = self
+            .resync_requests
+            .iter_mut()
+            .find(|pending| pending.asset_id == asset_id)
+        {
+            if !same_request_version(&request, pending) {
+                *pending = request;
+            }
             return;
         }
-        let market = self
-            .books
-            .read()
-            .get(asset_id)
-            .map(|book| book.market().to_owned());
-        let Some(market) = market else {
-            return;
-        };
-        self.pending_resync_assets.insert(asset_id.to_owned());
-        let connection_generation = self.connection_state.snapshot().generation;
-        self.resync_requests.push_back(ResyncRequest {
-            asset_id: asset_id.to_owned(),
-            market,
-            trigger,
-            connection_generation,
-        });
+        self.pending_resync_assets.insert(asset_id);
+        self.resync_requests.push_back(request);
     }
 
     fn notify_asset(&mut self, asset_id: &str, change: RedisPublishChange) {
@@ -1953,6 +2050,42 @@ fn newly_dirty_reason(
     (before != SyncStateKind::Dirty)
         .then(|| dirty_reason(book))
         .flatten()
+}
+
+fn same_request_version(left: &ResyncRequest, right: &ResyncRequest) -> bool {
+    left.market == right.market
+        && left.connection_generation == right.connection_generation
+        && left.recovery_token == right.recovery_token
+}
+
+fn capture_resync_request(
+    books: &BookSet,
+    asset_id: &str,
+    trigger: ResyncTrigger,
+    connection_generation: u64,
+) -> Option<ResyncRequest> {
+    let book = books.get(asset_id)?;
+    Some(ResyncRequest {
+        asset_id: asset_id.to_owned(),
+        market: book.market().to_owned(),
+        trigger,
+        connection_generation,
+        recovery_token: book.recovery_token(),
+    })
+}
+
+fn capture_resync_requests(
+    books: &BookSet,
+    asset_ids: &[String],
+    trigger: ResyncTrigger,
+    connection_generation: u64,
+) -> Vec<ResyncRequest> {
+    asset_ids
+        .iter()
+        .filter_map(|asset_id| {
+            capture_resync_request(books, asset_id, trigger.clone(), connection_generation)
+        })
+        .collect()
 }
 
 fn dirty_reason(book: &pm_orderbook::OrderBook) -> Option<DirtyReason> {
@@ -2050,5 +2183,26 @@ mod tests {
                 .same_generation_live_integrity_fault()
                 .is_none());
         }
+    }
+
+    #[test]
+    fn prechannel_version_identity_includes_market_even_when_token_collides() {
+        let token = RecoveryToken {
+            incarnation: 1,
+            revision: 0,
+        };
+        let old = ResyncRequest {
+            asset_id: "asset".to_owned(),
+            market: "retired-market".to_owned(),
+            trigger: ResyncTrigger::Disconnected,
+            connection_generation: 7,
+            recovery_token: token,
+        };
+        let current = ResyncRequest {
+            market: "current-market".to_owned(),
+            ..old.clone()
+        };
+
+        assert!(!same_request_version(&old, &current));
     }
 }

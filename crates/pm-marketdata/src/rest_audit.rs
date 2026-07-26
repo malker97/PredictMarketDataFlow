@@ -453,6 +453,7 @@ where
                 rest_hash: reference.hash.clone(),
             },
             connection_generation: capture.session.generation,
+            recovery_token,
         };
         let target_refresh_required = ordering == Ordering::Equal;
         let target_refresh_requested = if target_refresh_required {

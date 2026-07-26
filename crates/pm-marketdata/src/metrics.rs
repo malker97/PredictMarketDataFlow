@@ -167,6 +167,9 @@ pub(crate) enum Counter {
     RecorderWriterClosed,
     ResyncRequestsReceived,
     ResyncRequestsDeduplicated,
+    ResyncRequestsCoalescedNewer,
+    ResyncRequestsStale,
+    ResyncRoundsSuperseded,
     ResyncRestAttempts,
     ResyncRestFailures,
     ResyncVerificationFailures,
@@ -398,6 +401,9 @@ impl MetricsRegistry {
             resync: ResyncMetrics {
                 requests_received: counters.load(Counter::ResyncRequestsReceived),
                 requests_deduplicated: counters.load(Counter::ResyncRequestsDeduplicated),
+                requests_coalesced_newer: counters.load(Counter::ResyncRequestsCoalescedNewer),
+                requests_stale: counters.load(Counter::ResyncRequestsStale),
+                rounds_superseded: counters.load(Counter::ResyncRoundsSuperseded),
                 rest_attempts: counters.load(Counter::ResyncRestAttempts),
                 rest_failures: counters.load(Counter::ResyncRestFailures),
                 verification_failures: counters.load(Counter::ResyncVerificationFailures),
@@ -667,6 +673,12 @@ pub struct ResyncMetrics {
     pub requests_received: u64,
     /// Same-asset requests coalesced.
     pub requests_deduplicated: u64,
+    /// Requests that replaced an older queued, active, or delayed version.
+    pub requests_coalesced_newer: u64,
+    /// Incoming requests rejected because they no longer match live recovery authority.
+    pub requests_stale: u64,
+    /// Active bounded rounds stopped before retrying because a newer version arrived.
+    pub rounds_superseded: u64,
     /// REST calls including retries.
     pub rest_attempts: u64,
     /// REST transport/status/decode/mapping failures.

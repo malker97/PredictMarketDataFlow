@@ -36,7 +36,7 @@ T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
 T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
 T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b26d8a7`、
-T2.3f `2593609`、T2.3g `本提交`、T1.4c `94170aa`、T3.1e `本提交`。T2.3f/T2.3g 均已完成本地修复，VM 尚未部署；T2.3g 删除
+T2.3f `2593609`、T2.3g `a0d3bdb`、T1.4c `94170aa`、T3.1e `680469f`、T2.3i `本提交`。T2.3f/T2.3g/T3.1e/T2.3i 均已完成本地修复，VM 尚未部署；T2.3g 删除
 自动全局 reconnect producer，使用隔离 target WS、四类 typed cause 与 RecoveryToken 双重 CAS。
 全仓 offline build/test/clippy/fmt 与同一录制回放 `39912/34/3822/0` 全绿。T3.5d 的 10ms 只改变浏览器 recursive timer，服务端 comparison
 cache 仍为 500ms，并已随 T3.5e 发布。
@@ -50,12 +50,15 @@ release/process，新 strict 窗口从 `2026-07-25T00:41:13Z` 起算。
    结论。primary Redis double-read、producer ingress fence、streaming raw/journal replay、stable-prefix
    manifest、tracker/soak fail-closed 校验与独立 evidence root 权限模型均已完成；旧/缺字段/篡改
    proof 不会获益。全仓 offline 四门禁、continuity 正负例与 `39912/34/3822/0` 回放全绿。
-2. **T2.3i resync request versioning 实现/提交** — T2.3g 审查发现 asset dedupe 保留首个 trigger，
-   跨 WS/REST-audit producer 的更新 recovery episode 可能缺正确 rollback-stall evidence。禁止无
-   token 的 last-arrival replacement；按 `docs/tasks/T2.3i-resync-request-versioning.md` 决定是否在
-   用户已确认在协调发布前实现；当前工作树实现需在 T3.1e 独立提交后完成全仓验收与第二条 commit。
-3. **T2.3f/T2.3g 协调 VM 发布 + strict soak 重开** — 两项本地修复均全绿。生产发布、restart、
+2. **T2.3i 已完成本地实现、待协调发布** — `market + generation + RecoveryToken` 版本身份覆盖
+   queued/active/delayed coalescing；新 authority 可终止旧 round 后续 retry、唤醒 delayed，duplicate
+   不重置 backoff，旧 token/generation fail closed，channel close 保证 drain。全仓 offline 四门禁与
+   `39912/34/3822/0` 回放全绿。
+3. **T2.3f/T2.3g/T3.1e/T2.3i 协调 VM 发布 + canary** — 四项本地修复均全绿。生产发布、restart、
    proof/baseline 重建必须先取得用户明确确认；不得跨 marketdata invocation 续算。
+   T3.1e 新 evidence root 需要同步安装 sysusers/tmpfiles 与 RW/RO unit policy。当前 root 仅余约
+   7.9 GiB，而旧 crypto 24h raw 已约 10.25 GB；允许短 canary，但正式 24h 前必须扩盘或取得用户
+   授权完成 retention/归档，禁止直接删旧 recordings。
 4. **T3.2c 跑满新 24h soak** — 当前旧 binary 窗口已因累计唯一一条 upstream reference-fork
    DRIFT 永久 FAIL，且不能证明 T2.3f/T2.3g。发布及 T3.1e 口径裁决后
    从新的 START/RUN/proof/baseline 起跑，最终执行 86,400 秒 duration、cadence、raw/summary、

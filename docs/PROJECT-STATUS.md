@@ -84,9 +84,10 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3d | 4e1e48e | ambiguous resync 整轮耗尽后 generation-gated fresh-session reconnect |
 | T3.5f | b26d8a7 | T2.3d VM data-plane 发布、warmup 与 strict soak 重开 |
 | T2.3f | 2593609 | verified REST 后 buffered replay hash mismatch 的有界 fresh-session escalation |
-| T2.3g | 本提交 | 四类 cause 统一 target-scoped fresh snapshot；RecoveryToken 双重 CAS；移除自动全局 reconnect |
-| T1.4c | 本提交 | raw sidecar + lock-ordered causal journal + per-asset evidence/source gate（T3.1e-B 前置）|
-| T3.1e | 本提交 | append-only reference-fork reconciliation + ingress/filesystem proof + fail-closed soak acceptance v2 |
+| T2.3g | a0d3bdb | 四类 cause 统一 target-scoped fresh snapshot；RecoveryToken 双重 CAS；移除自动全局 reconnect |
+| T1.4c | 94170aa | raw sidecar + lock-ordered causal journal + per-asset evidence/source gate（T3.1e-B 前置）|
+| T3.1e | 680469f | append-only reference-fork reconciliation + ingress/filesystem proof + fail-closed soak acceptance v2 |
+| T2.3i | 本提交 | market+generation+RecoveryToken versioned resync coalescing；active/delayed supersession 与 no-spin drain |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -115,11 +116,13 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   target WS、四类 typed cause、`RecoveryToken` preflight/commit CAS、并发/spacing/deadline/cooldown
   边界完成本地修复；全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。VM 仍运行 T2.3d。
   卡：`docs/tasks/T2.3g-targeted-fresh-snapshot-recovery.md`。
-- **T2.3i 已建 resync-request versioning 卡、待裁决**：并行审查确认 asset-level dedupe 保留首个
-  request，缺少跨 WS/REST-audit producer 的 recovery-episode versioning；正常 recovery 仍 fail
-  closed，但更新 episode 可能拿不到正确 `SnapshotRollbackStall` 原始 trigger。无 token replacement
-  原型会绕过 backoff、延迟取消与 shutdown 语义，已完整撤回；不在 T2.3g 顺手扩大实现。协调 VM
-  发布前须决定是否先做。卡：`docs/tasks/T2.3i-resync-request-versioning.md`。
+- **T2.3i 本地实现与独立验收已完成、待协调发布**：resync request 以
+  `market + connection_generation + RecoveryToken` 绑定 recovery episode；queued/active/delayed
+  coalescing 只接受与 live authority 完全相符的新版本，exact duplicate 不重置 backoff/evidence，旧
+  token/generation/catalog mapping 均 stale。active 最多完成当前 REST 后停止旧 round，5/10/300 秒
+  delayed 可即时唤醒，channel close drain 已接收版本；same-inc revision 作为内部 continuation，不把
+  superseded round 误计 exhausted。全仓 offline 四门禁与 `39912/34/3822/0` 回放全绿。卡：
+  `docs/tasks/T2.3i-resync-request-versioning.md`。
 - **T3.1e-B 本地实现与独立验收已完成、待协调发布**：22:17:44 UTC 唯一 non-resync DRIFT
   证明为上游 WS/REST same-timestamp split-brain：WS/raw 可重建 ask `0.55=610` 且 advertised hash
   自洽，REST 独立自洽为 `620`，任何 raw prefix 都不能得到 `620`，下一轮重新收敛。当前 raw

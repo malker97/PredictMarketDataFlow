@@ -122,6 +122,9 @@ fn lock_free_latency_ring_reports_correct_nearest_rank_percentiles_and_json() {
     assert_eq!(value["resync"]["ambiguous_reconnect_delivery_failed"], 0);
     assert_eq!(value["resync"]["replay_hash_reconnect_requested"], 0);
     assert_eq!(value["resync"]["replay_hash_reconnect_delivery_failed"], 0);
+    assert_eq!(value["resync"]["requests_coalesced_newer"], 0);
+    assert_eq!(value["resync"]["requests_stale"], 0);
+    assert_eq!(value["resync"]["rounds_superseded"], 0);
     assert_eq!(
         value["resync"]["target_refresh"]["ambiguous_resync_cutoff"]["requested"],
         0

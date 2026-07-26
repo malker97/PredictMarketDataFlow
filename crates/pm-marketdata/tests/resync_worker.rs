@@ -15,8 +15,8 @@ use pm_marketdata::{
     MetricsRegistry, RecordingHook, RecordingHookError, ReferenceJournalHandle,
     ReferenceLineageStatus, RestBookClient, RestBookPayload, RestClientError, RestRateLimit,
     ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker, ResyncWorkerConfig,
-    RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState, TargetRefreshCause,
-    TargetRefreshFloor, TargetRefreshRequest,
+    RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState, SubscriptionDiff,
+    TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, RecoveryToken,
@@ -109,12 +109,27 @@ fn websocket_snapshot(snapshot: &OrderBookResponse) -> MarketEvent {
     })
 }
 
-fn request(asset_id: &str, market: &str) -> ResyncRequest {
+fn request(books: &SharedBookSet, asset_id: &str, market: &str) -> ResyncRequest {
+    request_for_generation(books, asset_id, market, 1)
+}
+
+fn request_for_generation(
+    books: &SharedBookSet,
+    asset_id: &str,
+    market: &str,
+    connection_generation: u64,
+) -> ResyncRequest {
+    let recovery_token = books
+        .read()
+        .get(asset_id)
+        .expect("request asset must remain mapped")
+        .recovery_token();
     ResyncRequest {
         asset_id: asset_id.to_owned(),
         market: market.to_owned(),
         trigger: ResyncTrigger::IntegrityFault(DirtyReason::ExternalMark),
-        connection_generation: 1,
+        connection_generation,
+        recovery_token,
     }
 }
 
@@ -275,6 +290,30 @@ fn connected_session() -> SharedConnectionState {
 
 fn response_queue(items: impl IntoIterator<Item = MockResponse>) -> VecDeque<MockResponse> {
     items.into_iter().collect()
+}
+
+fn buffer_recovery_revision(
+    books: &SharedBookSet,
+    asset_id: &str,
+    market: &str,
+    timestamp: &str,
+) -> RecoveryToken {
+    let mut books = books.write();
+    let book = books.get_mut(asset_id).expect("asset must remain mapped");
+    let _ = book.apply_price_change_checked(&PriceChangeEvent {
+        market: market.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: asset_id.to_owned(),
+            price: price("0.4"),
+            size: size("101"),
+            side: Side::Buy,
+            hash: None,
+            best_bid: Some(price("0.4")),
+            best_ask: Some(price("0.7")),
+        }],
+        timestamp: timestamp.to_owned(),
+    });
+    book.recovery_token()
 }
 
 fn prepare_stale_advertised_equal_cutoff(
@@ -475,7 +514,7 @@ async fn successful_resync_uses_t13_hash_path_and_records_rest_book() {
     .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
     sender
-        .send(request(asset_id, market))
+        .send(request(&books, asset_id, market))
         .expect("worker receiver must be open");
     drop(sender);
 
@@ -541,7 +580,7 @@ async fn self_contained_recorded_rest_resync_establishes_reference_root() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
@@ -604,7 +643,7 @@ async fn rest_status_and_decode_failures_retry_then_stop_dirty_at_the_bound() {
     )
     .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
@@ -650,7 +689,7 @@ async fn hash_failure_retries_and_never_fakes_a_clean_transition() {
     )
     .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
@@ -745,7 +784,7 @@ async fn new_asset_deltas_before_rest_recover_from_proof_carrying_buffer() {
     )
     .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
@@ -880,7 +919,7 @@ async fn failed_higher_snapshot_raises_the_retry_floor() {
     )
     .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
@@ -959,7 +998,7 @@ async fn equal_timestamp_old_snapshot_retries_until_hash_matches() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
@@ -1021,7 +1060,7 @@ async fn persistent_stale_snapshot_requeues_then_recovers_when_rest_catches_up()
     .expect("worker config must be valid")
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while observer.call_count() < 1 {
@@ -1167,6 +1206,7 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
             market: market.clone(),
             trigger: ResyncTrigger::IntegrityFault(original_fault.clone()),
             connection_generation: connection.snapshot().generation,
+            recovery_token: books.read().get(asset_id).unwrap().recovery_token(),
         })
         .unwrap();
     let run = tokio::spawn(worker.run(receiver));
@@ -1416,7 +1456,7 @@ async fn t23d_eligible_ambiguous_rounds_request_each_target_and_keep_requeue() {
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in targets {
-        sender.send(request(asset_id, market)).unwrap();
+        sender.send(request(&books, asset_id, market)).unwrap();
     }
     let run = tokio::spawn(worker.run(receiver));
 
@@ -1505,7 +1545,7 @@ async fn t23d_full_command_channel_does_not_latch_and_next_round_retries() {
         .unwrap();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connection,
         MemoryRecorder::default(),
         worker_config(1, 1),
@@ -1514,7 +1554,7 @@ async fn t23d_full_command_channel_does_not_latch_and_next_round_retries() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics
@@ -1598,7 +1638,7 @@ async fn closed_target_refresh_channel_stays_fail_closed_and_keeps_requeueing() 
     .with_target_refresh_sender(target_sender)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics
@@ -1670,7 +1710,7 @@ async fn t23d_new_connection_generation_reenables_target_refresh() {
     let metrics = MetricsRegistry::default();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connection.clone(),
         MemoryRecorder::default(),
         worker_config(1, 1),
@@ -1679,7 +1719,7 @@ async fn t23d_new_connection_generation_reenables_target_refresh() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics
@@ -1714,7 +1754,15 @@ async fn t23d_new_connection_generation_reenables_target_refresh() {
     connection.on_disconnected();
     connection.on_connected();
     connection.on_subscribe_success();
-    tokio::time::advance(Duration::from_secs(10)).await;
+    sender
+        .send(request_for_generation(
+            &books,
+            asset_id,
+            market,
+            connection.snapshot().generation,
+        ))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(1)).await;
     while metrics
         .snapshot()
         .resync
@@ -1758,7 +1806,7 @@ async fn t23d_same_generation_target_refresh_retries_after_cooldown() {
     let metrics = MetricsRegistry::default();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connected_session(),
         MemoryRecorder::default(),
         worker_config(1, 1),
@@ -1767,7 +1815,7 @@ async fn t23d_same_generation_target_refresh_retries_after_cooldown() {
     .with_target_refresh_sender(target_sender)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics
@@ -1859,7 +1907,7 @@ async fn t23d_transport_hash_and_rollback_rounds_do_not_target_refresh() {
     let metrics = MetricsRegistry::default();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connection,
         MemoryRecorder::default(),
         worker_config(3, 1),
@@ -1869,7 +1917,7 @@ async fn t23d_transport_hash_and_rollback_rounds_do_not_target_refresh() {
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in [transport, bad_hash, rollback] {
-        sender.send(request(asset_id, market)).unwrap();
+        sender.send(request(&books, asset_id, market)).unwrap();
     }
     let run = tokio::spawn(worker.run(receiver));
 
@@ -1950,7 +1998,7 @@ async fn t23d_round_crossing_connection_generations_is_not_eligible() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while observer.call_count() < 1 {
@@ -1968,12 +2016,11 @@ async fn t23d_round_crossing_connection_generations_is_not_eligible() {
     connection.on_disconnected();
     connection.on_connected();
     connection.on_subscribe_success();
+    drop(sender);
     tokio::time::advance(Duration::from_millis(500)).await;
-    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 1 {
-        tokio::task::yield_now().await;
-    }
+    let report = run.await.unwrap();
 
-    assert_eq!(observer.call_count(), 2);
+    assert_eq!(observer.call_count(), 1);
     assert!(ws_command_receiver.try_recv().is_err());
     assert_eq!(
         metrics
@@ -1984,8 +2031,6 @@ async fn t23d_round_crossing_connection_generations_is_not_eligible() {
             .requested,
         0
     );
-    drop(sender);
-    let report = run.await.unwrap();
     assert_eq!(report.ambiguous_target_refresh_requested, 0);
 }
 
@@ -2019,7 +2064,7 @@ async fn t23f_verified_replay_hash_round_targets_once_and_executes_delayed_reque
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics.snapshot().resync.resync_requeued_after_exhaustion == 0 {
@@ -2129,7 +2174,7 @@ async fn t23f_bad_rest_hash_mixed_into_round_prevents_target_refresh() {
     let metrics = MetricsRegistry::default();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connection,
         MemoryRecorder::default(),
         worker_config(1, 3),
@@ -2138,7 +2183,7 @@ async fn t23f_bad_rest_hash_mixed_into_round_prevents_target_refresh() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics.snapshot().resync.resync_requeued_after_exhaustion == 0 {
@@ -2203,7 +2248,7 @@ async fn t23f_mixed_ambiguous_and_replay_hash_attempts_prevent_target_refresh() 
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics.snapshot().resync.resync_requeued_after_exhaustion == 0 {
@@ -2263,7 +2308,7 @@ async fn t23f_full_command_channel_does_not_latch_replay_hash_target_refresh() {
         .unwrap();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connection,
         MemoryRecorder::default(),
         worker_config(1, 1),
@@ -2272,7 +2317,7 @@ async fn t23f_full_command_channel_does_not_latch_replay_hash_target_refresh() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics
@@ -2352,7 +2397,7 @@ async fn t23f_different_assets_do_not_share_one_generation_latch() {
     let metrics = MetricsRegistry::default();
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
-        books,
+        books.clone(),
         connection,
         MemoryRecorder::default(),
         worker_config(1, 1),
@@ -2361,9 +2406,11 @@ async fn t23f_different_assets_do_not_share_one_generation_latch() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(&ambiguous.0, &ambiguous.1)).unwrap();
     sender
-        .send(request(&replay_hash.0, &replay_hash.1))
+        .send(request(&books, &ambiguous.0, &ambiguous.1))
+        .unwrap();
+    sender
+        .send(request(&books, &replay_hash.0, &replay_hash.1))
         .unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
@@ -2422,7 +2469,7 @@ async fn t23f_replay_hash_round_crossing_generations_is_not_eligible() {
     let metrics = MetricsRegistry::default();
     let worker = ResyncWorker::new(
         client,
-        books,
+        books.clone(),
         connection.clone(),
         MemoryRecorder::default(),
         worker_config(1, 2),
@@ -2431,7 +2478,7 @@ async fn t23f_replay_hash_round_crossing_generations_is_not_eligible() {
     .with_target_refresh_sender(ws_commands)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics.snapshot().resync.verification_failures < 1 {
@@ -2440,12 +2487,11 @@ async fn t23f_replay_hash_round_crossing_generations_is_not_eligible() {
     connection.on_disconnected();
     connection.on_connected();
     connection.on_subscribe_success();
+    drop(sender);
     tokio::time::advance(Duration::from_millis(100)).await;
-    while metrics.snapshot().resync.resync_requeued_after_exhaustion == 0 {
-        tokio::task::yield_now().await;
-    }
+    let report = run.await.unwrap();
 
-    assert_eq!(observer.call_count(), 2);
+    assert_eq!(observer.call_count(), 1);
     assert!(ws_command_receiver.try_recv().is_err());
     assert_eq!(
         metrics
@@ -2456,8 +2502,6 @@ async fn t23f_replay_hash_round_crossing_generations_is_not_eligible() {
             .requested,
         0
     );
-    drop(sender);
-    let report = run.await.unwrap();
     assert_eq!(report.replay_hash_target_refresh_requested, 0);
 }
 
@@ -2481,15 +2525,15 @@ async fn queued_and_inflight_assets_are_deduplicated_under_the_concurrency_cap()
     let max_active = Arc::clone(&client.max_active);
     let worker = ResyncWorker::new_assuming_connected(
         client,
-        books,
+        books.clone(),
         MemoryRecorder::default(),
         worker_config(2, 1),
     )
     .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in &mappings {
-        sender.send(request(asset_id, market)).unwrap();
-        sender.send(request(asset_id, market)).unwrap();
+        sender.send(request(&books, asset_id, market)).unwrap();
+        sender.send(request(&books, asset_id, market)).unwrap();
     }
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
@@ -2511,6 +2555,282 @@ async fn queued_and_inflight_assets_are_deduplicated_under_the_concurrency_cap()
         .outcomes
         .iter()
         .all(|outcome| matches!(outcome, ResyncAssetOutcome::Synced { .. })));
+}
+
+#[tokio::test]
+async fn active_newer_version_stops_old_round_before_retry_and_uses_current_request() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(signed_snapshot(market, asset_id, "100", "0.3")),
+            RestBookPayload::from_snapshot(signed_snapshot(market, asset_id, "300", "0.5")),
+        ]),
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 3),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(&books, asset_id, market)).unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while observer.active.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    buffer_recovery_revision(&books, asset_id, market, "250");
+    let mut newer = request(&books, asset_id, market);
+    newer.trigger = ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch {
+        expected: "new-episode-expected".to_owned(),
+        actual: "new-episode-actual".to_owned(),
+    });
+    sender.send(newer).unwrap();
+    drop(sender);
+    gate.add_permits(2);
+
+    let report = run.await.unwrap();
+    assert_eq!(observer.call_count(), 2);
+    assert_eq!(report.requests_coalesced_newer, 1);
+    assert_eq!(report.rounds_superseded, 1);
+    assert_eq!(report.outcomes.len(), 1);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 1, .. }]
+    ));
+}
+
+#[tokio::test]
+async fn transport_failure_adopts_buffered_same_incarnation_revision_before_retry() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            Err(RestClientError::Transport("first-attempt".to_owned())),
+            RestBookPayload::from_snapshot(signed_snapshot(market, asset_id, "300", "0.5")),
+        ]),
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
+    let observer = client.clone();
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 2),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(&books, asset_id, market)).unwrap();
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    while observer.active.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    buffer_recovery_revision(&books, asset_id, market, "250");
+    gate.add_permits(2);
+
+    let report = run.await.unwrap();
+    assert_eq!(observer.call_count(), 2);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 2, .. }]
+    ));
+    assert!(books.read().get(asset_id).unwrap().sync_state().is_synced());
+}
+
+#[tokio::test(start_paused = true)]
+async fn newer_version_wakes_delayed_five_ten_and_three_hundred_seconds_then_drains_on_close() {
+    let delays = [5_u64, 10, 20, 40, 80, 160, 300];
+    for target_rounds in [1_usize, 2, 7] {
+        let (books, mappings) = shared_books(1);
+        let (asset_id, market) = &mappings[0];
+        let old_request = request(&books, asset_id, market);
+        let mut queue = (0..target_rounds)
+            .map(|round| Err(RestClientError::Transport(format!("round-{round}"))))
+            .collect::<Vec<_>>();
+        queue.push(RestBookPayload::from_snapshot(signed_snapshot(
+            market, asset_id, "1000", "0.5",
+        )));
+        let mut responses = BTreeMap::new();
+        responses.insert(asset_id.clone(), response_queue(queue));
+        let client = MockRestClient::new(responses);
+        let observer = client.clone();
+        let metrics = MetricsRegistry::default();
+        let worker = ResyncWorker::new_assuming_connected(
+            client,
+            books.clone(),
+            MemoryRecorder::default(),
+            worker_config(1, 1),
+        )
+        .unwrap()
+        .with_metrics(metrics.handle());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        sender.send(old_request.clone()).unwrap();
+        let run = tokio::spawn(worker.run(receiver));
+
+        for completed_rounds in 1..=target_rounds {
+            while metrics.snapshot().resync.resync_requeued_after_exhaustion
+                < completed_rounds as u64
+            {
+                tokio::task::yield_now().await;
+            }
+            if completed_rounds < target_rounds {
+                tokio::time::advance(Duration::from_secs(delays[completed_rounds - 1])).await;
+                while observer.call_count() < completed_rounds + 1 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        let before_wake = Instant::now();
+        buffer_recovery_revision(
+            &books,
+            asset_id,
+            market,
+            &format!("{}", target_rounds + 100),
+        );
+        let mut newer = request(&books, asset_id, market);
+        newer.trigger =
+            ResyncTrigger::UnknownEvent(format!("delayed-{}s", delays[target_rounds - 1]));
+        sender.send(newer).unwrap();
+        sender.send(old_request).unwrap();
+        drop(sender);
+
+        let report = run.await.unwrap();
+        assert_eq!(observer.call_count(), target_rounds + 1);
+        assert!(
+            observer
+                .call_times()
+                .last()
+                .unwrap()
+                .duration_since(before_wake)
+                < Duration::from_secs(1)
+        );
+        assert_eq!(report.requests_coalesced_newer, 1);
+        assert_eq!(report.requests_stale, 1);
+        assert!(books.read().get(asset_id).unwrap().sync_state().is_synced());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exact_duplicate_preserves_five_then_ten_second_exhaustion_cadence() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([
+            Err(RestClientError::Transport("first".to_owned())),
+            Err(RestClientError::Transport("second".to_owned())),
+            RestBookPayload::from_snapshot(signed_snapshot(market, asset_id, "100", "0.5")),
+        ]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let metrics = MetricsRegistry::default();
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap()
+    .with_metrics(metrics.handle());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(&books, asset_id, market)).unwrap();
+    let run = tokio::spawn(worker.run(receiver));
+
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 1 {
+        tokio::task::yield_now().await;
+    }
+    let mut duplicate = request(&books, asset_id, market);
+    duplicate.trigger = ResyncTrigger::UnknownEvent("same-token-duplicate".to_owned());
+    sender.send(duplicate).unwrap();
+    tokio::time::advance(Duration::from_millis(4_999)).await;
+    assert_eq!(observer.call_count(), 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    while metrics.snapshot().resync.resync_requeued_after_exhaustion < 2 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    assert_eq!(observer.call_count(), 2);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    while !books.read().get(asset_id).unwrap().sync_state().is_synced() {
+        tokio::task::yield_now().await;
+    }
+    drop(sender);
+    let report = run.await.unwrap();
+
+    assert_eq!(report.requests_deduplicated, 1);
+    assert_eq!(report.requests_coalesced_newer, 0);
+    let calls = observer.call_times();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].duration_since(calls[0]) >= Duration::from_secs(5));
+    assert!(calls[2].duration_since(calls[1]) >= Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn retired_and_readded_asset_rejects_old_high_token_before_current_request() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, condition_id) = &mappings[0];
+    let old_request = request(&books, asset_id, condition_id);
+    let original = market(0);
+    books
+        .write()
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![original.clone()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    books
+        .write()
+        .apply_subscription_diff(&SubscriptionDiff {
+            added: vec![original],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    let current_request = request(&books, asset_id, condition_id);
+    assert_ne!(old_request.recovery_token, current_request.recovery_token);
+
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+            condition_id,
+            asset_id,
+            "100",
+            "0.5",
+        ))]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(old_request).unwrap();
+    sender.send(current_request).unwrap();
+    drop(sender);
+    let report = worker.run(receiver).await;
+
+    assert_eq!(report.requests_stale, 1);
+    assert_eq!(observer.call_count(), 1);
+    assert!(books.read().get(asset_id).unwrap().sync_state().is_synced());
 }
 
 #[tokio::test(start_paused = true)]
@@ -2536,12 +2856,16 @@ async fn global_rate_limiter_evenly_paces_request_starts() {
         },
         ..worker_config(4, 1)
     };
-    let worker =
-        ResyncWorker::new_assuming_connected(client, books, MemoryRecorder::default(), config)
-            .expect("worker config must be valid");
+    let worker = ResyncWorker::new_assuming_connected(
+        client,
+        books.clone(),
+        MemoryRecorder::default(),
+        config,
+    )
+    .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
     for (asset_id, market) in &mappings {
-        sender.send(request(asset_id, market)).unwrap();
+        sender.send(request(&books, asset_id, market)).unwrap();
     }
     drop(sender);
 
@@ -2582,7 +2906,10 @@ async fn ws_increment_during_inflight_resync_is_buffered_and_replayed() {
     let mut responses = BTreeMap::new();
     responses.insert(
         asset_id.clone(),
-        response_queue([RestBookPayload::from_snapshot(recovery.clone())]),
+        response_queue([
+            RestBookPayload::from_snapshot(recovery.clone()),
+            RestBookPayload::from_snapshot(recovery.clone()),
+        ]),
     );
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
@@ -2592,8 +2919,7 @@ async fn ws_increment_during_inflight_resync_is_buffered_and_replayed() {
         ResyncWorker::new_assuming_connected(client, books.clone(), recorder, worker_config(1, 1))
             .expect("worker config must be valid");
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
-    drop(sender);
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -2652,8 +2978,11 @@ async fn ws_increment_during_inflight_resync_is_buffered_and_replayed() {
         1
     );
 
-    gate.add_permits(1);
+    drop(sender);
+    gate.add_permits(2);
     let report = run.await.expect("worker task must not panic");
+    assert_eq!(report.rounds_superseded, 1);
+    assert_eq!(report.rest_attempts, 2);
     assert!(matches!(
         report.outcomes.as_slice(),
         [ResyncAssetOutcome::Synced { attempts: 1, .. }]
@@ -2707,7 +3036,7 @@ async fn ws_snapshot_and_verified_delta_supersede_inflight_rest_response() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -2816,7 +3145,7 @@ async fn ws_recovery_makes_inflight_rest_error_obsolete_without_exhaustion() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -2896,7 +3225,7 @@ async fn pending_ws_batch_supersedes_inflight_rest_without_being_dirtied() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -2996,7 +3325,7 @@ async fn pending_ws_batch_makes_inflight_mapping_failure_obsolete() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -3088,20 +3417,60 @@ async fn disconnected_connection_gate_never_starts_rest_or_restores_synced() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
 
     let report = worker.run(receiver).await;
 
     assert_eq!(observer.call_count(), 0);
-    assert!(matches!(
-        report.outcomes.as_slice(),
-        [ResyncAssetOutcome::Exhausted { attempts: 1, .. }]
-    ));
+    assert_eq!(report.requests_stale, 1);
+    assert!(report.outcomes.is_empty());
     assert_ne!(
         books.read().get(asset_id).unwrap().sync_state().kind(),
         SyncStateKind::Synced
     );
+}
+
+#[tokio::test]
+async fn stale_generation_request_is_terminal_and_worker_drains_without_spinning() {
+    let (books, mappings) = shared_books(1);
+    let (asset_id, market) = &mappings[0];
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(signed_snapshot(
+            market, asset_id, "100", "0.4",
+        ))]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let connection = connected_session();
+    let stale_request =
+        request_for_generation(&books, asset_id, market, connection.snapshot().generation);
+    connection.on_disconnected();
+    connection.on_connected();
+    connection.on_subscribe_success();
+
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        connection,
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(stale_request).unwrap();
+    drop(sender);
+
+    let report = tokio::time::timeout(Duration::from_secs(1), worker.run(receiver))
+        .await
+        .expect("a stale terminal request must not requeue or spin");
+
+    assert_eq!(observer.call_count(), 0);
+    assert_eq!(report.requests_stale, 1);
+    assert_eq!(report.resync_requeued_after_exhaustion, 0);
+    assert!(report.outcomes.is_empty());
 }
 
 #[tokio::test]
@@ -3128,7 +3497,7 @@ async fn rest_response_from_an_old_connection_generation_is_never_installed() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -3144,8 +3513,9 @@ async fn rest_response_from_an_old_connection_generation_is_never_installed() {
     assert_eq!(observer.call_count(), 1);
     assert!(matches!(
         report.outcomes.as_slice(),
-        [ResyncAssetOutcome::Exhausted { attempts: 1, .. }]
+        [ResyncAssetOutcome::StaleRequest { .. }]
     ));
+    assert_eq!(report.resync_requeued_after_exhaustion, 0);
     assert_ne!(
         books.read().get(asset_id).unwrap().sync_state().kind(),
         SyncStateKind::Synced
@@ -3178,8 +3548,7 @@ async fn recovery_retries_on_the_new_generation_after_rejecting_old_response() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
-    drop(sender);
+    sender.send(request(&books, asset_id, market)).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -3192,13 +3561,24 @@ async fn recovery_retries_on_the_new_generation_after_rejecting_old_response() {
     connection.on_disconnected();
     connection.on_connected();
     connection.on_subscribe_success();
+    sender
+        .send(request_for_generation(
+            &books,
+            asset_id,
+            market,
+            connection.snapshot().generation,
+        ))
+        .unwrap();
+    drop(sender);
     gate.add_permits(2);
     let report = run.await.unwrap();
 
     assert_eq!(observer.call_count(), 2);
+    assert_eq!(report.requests_coalesced_newer, 1);
+    assert_eq!(report.rounds_superseded, 1);
     assert!(matches!(
         report.outcomes.as_slice(),
-        [ResyncAssetOutcome::Synced { attempts: 2, .. }]
+        [ResyncAssetOutcome::Synced { attempts: 1, .. }]
     ));
     let guard = books.read();
     let book = guard.get(asset_id).unwrap();
@@ -3246,7 +3626,7 @@ async fn new_fault_supersedes_inflight_rest_and_retries_from_current_fence() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -3364,7 +3744,10 @@ async fn incomplete_replay_batch_hands_off_pending_without_false_mismatch() {
     let mut responses = BTreeMap::new();
     responses.insert(
         asset_id.clone(),
-        response_queue([RestBookPayload::from_snapshot(recovery)]),
+        response_queue([
+            RestBookPayload::from_snapshot(recovery.clone()),
+            RestBookPayload::from_snapshot(recovery),
+        ]),
     );
     let gate = Arc::new(Semaphore::new(0));
     let client = MockRestClient::new(responses).with_gate(Arc::clone(&gate));
@@ -3377,7 +3760,7 @@ async fn incomplete_replay_batch_hands_off_pending_without_false_mismatch() {
     )
     .unwrap();
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender.send(request(asset_id, market)).unwrap();
+    sender.send(request(&books, asset_id, market)).unwrap();
     drop(sender);
     let run = tokio::spawn(worker.run(receiver));
 
@@ -3390,9 +3773,11 @@ async fn incomplete_replay_batch_hands_off_pending_without_false_mismatch() {
         Duration::from_secs(30),
     );
     let _ = protocol.handle_json_value(serde_json::to_value(frame("0.45", "999")).unwrap());
-    gate.add_permits(1);
+    gate.add_permits(2);
     let report = run.await.unwrap();
 
+    assert_eq!(report.rounds_superseded, 1);
+    assert_eq!(report.resync_requeued_after_exhaustion, 0);
     assert!(matches!(
         report.outcomes.as_slice(),
         [ResyncAssetOutcome::PendingHandoff { attempts: 1, .. }]

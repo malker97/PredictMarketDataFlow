@@ -1,6 +1,6 @@
 //! Bounded REST order-book recovery for T2.2 resync requests.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,12 +11,12 @@ use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, OrderBook,
-    SyncState, SyncStateKind,
+    RecoveryToken, SyncState, SyncStateKind,
 };
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{mpsc, Mutex};
-use tokio::time::{sleep, sleep_until, Instant};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::time::{sleep_until, Instant};
 
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
@@ -318,19 +318,6 @@ pub enum ResyncAssetOutcome {
     },
 }
 
-impl ResyncAssetOutcome {
-    fn asset_id(&self) -> &str {
-        match self {
-            Self::Synced { asset_id, .. }
-            | Self::PendingHandoff { asset_id, .. }
-            | Self::AlreadySynced { asset_id }
-            | Self::MissingAsset { asset_id }
-            | Self::StaleRequest { asset_id }
-            | Self::Exhausted { asset_id, .. } => asset_id,
-        }
-    }
-}
-
 /// Aggregate evidence returned after the request channel closes and all jobs drain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResyncRunReport {
@@ -338,6 +325,12 @@ pub struct ResyncRunReport {
     pub requests_received: u64,
     /// Same-asset items coalesced while an item was queued or active.
     pub requests_deduplicated: u64,
+    /// Queued, active, or delayed requests replaced by an authoritative newer version.
+    pub requests_coalesced_newer: u64,
+    /// Incoming requests that no longer match the live recovery authority.
+    pub requests_stale: u64,
+    /// Active bounded rounds stopped because a newer request version arrived.
+    pub rounds_superseded: u64,
     /// Exhausted bounded rounds placed back into the delayed queue.
     pub resync_requeued_after_exhaustion: u64,
     /// Eligible ambiguous-cutoff rounds that queued a target-scoped fresh snapshot.
@@ -372,13 +365,54 @@ struct AssetRunResult {
     rest_failures: u64,
     verification_failures: u64,
     recording_failures: u64,
+    recovery_token: RecoveryToken,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PendingRequest {
     request: ResyncRequest,
     exhausted_rounds: u32,
     rollback_stall: Option<RollbackStallEvidence>,
+}
+
+impl PendingRequest {
+    fn new(request: ResyncRequest) -> Self {
+        Self {
+            request,
+            exhausted_rounds: 0,
+            rollback_stall: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestVersion {
+    market: String,
+    connection_generation: u64,
+    recovery_token: RecoveryToken,
+}
+
+impl RequestVersion {
+    fn of(request: &ResyncRequest) -> Self {
+        Self {
+            market: request.market.clone(),
+            connection_generation: request.connection_generation,
+            recovery_token: request.recovery_token,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveRequest {
+    pending: PendingRequest,
+    replacement: Option<PendingRequest>,
+    supersession: watch::Sender<Option<RequestVersion>>,
+}
+
+#[derive(Debug)]
+struct DelayedRequest {
+    pending: PendingRequest,
+    ready_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -390,12 +424,116 @@ struct RollbackStallEvidence {
 
 #[derive(Debug)]
 struct CompletedRound {
-    pending: PendingRequest,
+    asset_id: String,
+    version: RequestVersion,
     result: AssetRunResult,
+    supersession: RoundSupersession,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundSupersession {
+    None,
+    External,
+    Internal { recovery_token: RecoveryToken },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestDisposition {
+    Queued,
+    Duplicate,
+    CoalescedNewer,
+    Stale,
+}
+
+fn coalesce_request(
+    request: ResyncRequest,
+    current_authority: bool,
+    pending: &mut VecDeque<PendingRequest>,
+    active: &mut BTreeMap<String, ActiveRequest>,
+    delayed: &mut BTreeMap<String, DelayedRequest>,
+) -> RequestDisposition {
+    let asset_id = request.asset_id.clone();
+    let incoming = RequestVersion::of(&request);
+
+    if let Some(queued) = pending
+        .iter_mut()
+        .find(|queued| queued.request.asset_id == asset_id)
+    {
+        return if incoming == RequestVersion::of(&queued.request) {
+            RequestDisposition::Duplicate
+        } else if !current_authority {
+            RequestDisposition::Stale
+        } else {
+            *queued = PendingRequest::new(request);
+            RequestDisposition::CoalescedNewer
+        };
+    }
+
+    if let Some(active_request) = active.get_mut(&asset_id) {
+        let latest = active_request
+            .replacement
+            .as_ref()
+            .unwrap_or(&active_request.pending);
+        return if incoming == RequestVersion::of(&latest.request) {
+            RequestDisposition::Duplicate
+        } else if !current_authority {
+            RequestDisposition::Stale
+        } else {
+            active_request.replacement = Some(PendingRequest::new(request));
+            let _ = active_request.supersession.send(Some(incoming));
+            RequestDisposition::CoalescedNewer
+        };
+    }
+
+    if let Some(delayed_request) = delayed.get(&asset_id) {
+        return if incoming == RequestVersion::of(&delayed_request.pending.request) {
+            RequestDisposition::Duplicate
+        } else if !current_authority {
+            RequestDisposition::Stale
+        } else {
+            delayed.remove(&asset_id);
+            pending.push_back(PendingRequest::new(request));
+            RequestDisposition::CoalescedNewer
+        };
+    }
+
+    if !current_authority {
+        return RequestDisposition::Stale;
+    }
+    pending.push_back(PendingRequest::new(request));
+    RequestDisposition::Queued
+}
+
+fn request_was_superseded(superseded_by: &watch::Receiver<Option<RequestVersion>>) -> bool {
+    superseded_by.borrow().is_some()
+}
+
+async fn wait_for_retry_or_supersession(
+    retry_after: Duration,
+    superseded_by: &mut watch::Receiver<Option<RequestVersion>>,
+) -> bool {
+    if request_was_superseded(superseded_by) {
+        return true;
+    }
+    let deadline = Instant::now() + retry_after;
+    loop {
+        tokio::select! {
+            _ = sleep_until(deadline) => return request_was_superseded(superseded_by),
+            changed = superseded_by.changed() => {
+                if changed.is_err() {
+                    sleep_until(deadline).await;
+                    return false;
+                }
+                if request_was_superseded(superseded_by) {
+                    return true;
+                }
+            }
+        }
+    }
 }
 
 impl ResyncRunReport {
-    fn record(&mut self, result: AssetRunResult) {
+    fn record_work(&mut self, result: &AssetRunResult) {
         self.rest_attempts = self.rest_attempts.saturating_add(result.rest_attempts);
         self.rest_failures = self.rest_failures.saturating_add(result.rest_failures);
         self.verification_failures = self
@@ -404,6 +542,10 @@ impl ResyncRunReport {
         self.recording_failures = self
             .recording_failures
             .saturating_add(result.recording_failures);
+    }
+
+    fn record(&mut self, result: AssetRunResult) {
+        self.record_work(&result);
         self.outcomes.push(result.outcome);
     }
 }
@@ -561,14 +703,13 @@ where
         R: 'static,
     {
         type Job = Pin<Box<dyn Future<Output = CompletedRound> + Send>>;
-        type DelayedRequeue = Pin<Box<dyn Future<Output = PendingRequest> + Send>>;
 
         let mut report = ResyncRunReport::default();
         let mut channel_open = true;
         let mut pending = VecDeque::<PendingRequest>::new();
-        let mut tracked_assets = BTreeSet::new();
+        let mut active = BTreeMap::<String, ActiveRequest>::new();
         let mut jobs = FuturesUnordered::<Job>::new();
-        let mut delayed_requeues = FuturesUnordered::<DelayedRequeue>::new();
+        let mut delayed = BTreeMap::<String, DelayedRequest>::new();
         let mut target_refresh_started = BTreeMap::<String, (u64, Instant)>::new();
 
         loop {
@@ -576,24 +717,39 @@ where
                 let Some(pending_request) = pending.pop_front() else {
                     break;
                 };
+                let asset_id = pending_request.request.asset_id.clone();
+                let version = RequestVersion::of(&pending_request.request);
+                let (supersession, superseded_by) = watch::channel(None);
                 let context = self.context.clone();
-                jobs.push(Box::pin(async move {
-                    let result = context
-                        .process_request(pending_request.request.clone())
-                        .await;
-                    CompletedRound {
+                let request = pending_request.request.clone();
+                active.insert(
+                    asset_id.clone(),
+                    ActiveRequest {
                         pending: pending_request,
+                        replacement: None,
+                        supersession,
+                    },
+                );
+                jobs.push(Box::pin(async move {
+                    let (result, supersession) =
+                        context.process_request(request, superseded_by).await;
+                    CompletedRound {
+                        asset_id,
+                        version,
                         result,
+                        supersession,
                     }
                 }));
             }
 
-            if !channel_open && pending.is_empty() && jobs.is_empty() && delayed_requeues.is_empty()
-            {
+            if !channel_open && pending.is_empty() && jobs.is_empty() && delayed.is_empty() {
                 break;
             }
 
+            let next_delayed = delayed.values().map(|entry| entry.ready_at).min();
+
             tokio::select! {
+                biased;
                 request = requests.recv(), if channel_open => {
                     match request {
                         Some(request) => {
@@ -602,37 +758,90 @@ where
                             self.context
                                 .metrics
                                 .increment(Counter::ResyncRequestsReceived);
-                            if tracked_assets.insert(request.asset_id.clone()) {
-                                pending.push_back(PendingRequest {
-                                    request,
-                                    exhausted_rounds: 0,
-                                    rollback_stall: None,
-                                });
-                            } else {
-                                report.requests_deduplicated =
-                                    report.requests_deduplicated.saturating_add(1);
-                                self.context
-                                    .metrics
-                                    .increment(Counter::ResyncRequestsDeduplicated);
+                            let current_authority =
+                                self.context.request_matches_current_authority(&request);
+                            match coalesce_request(
+                                request,
+                                current_authority,
+                                &mut pending,
+                                &mut active,
+                                &mut delayed,
+                            ) {
+                                RequestDisposition::Queued => {}
+                                RequestDisposition::Duplicate => {
+                                    report.requests_deduplicated =
+                                        report.requests_deduplicated.saturating_add(1);
+                                    self.context
+                                        .metrics
+                                        .increment(Counter::ResyncRequestsDeduplicated);
+                                }
+                                RequestDisposition::CoalescedNewer => {
+                                    report.requests_coalesced_newer =
+                                        report.requests_coalesced_newer.saturating_add(1);
+                                    self.context
+                                        .metrics
+                                        .increment(Counter::ResyncRequestsCoalescedNewer);
+                                }
+                                RequestDisposition::Stale => {
+                                    report.requests_stale = report.requests_stale.saturating_add(1);
+                                    self.context
+                                        .metrics
+                                        .increment(Counter::ResyncRequestsStale);
+                                }
                             }
                         }
                         None => {
                             channel_open = false;
-                            delayed_requeues = FuturesUnordered::new();
+                            for (_, delayed_request) in std::mem::take(&mut delayed) {
+                                pending.push_back(delayed_request.pending);
+                            }
                         }
                     }
                 }
-                Some(pending_request) = delayed_requeues.next(),
-                    if !delayed_requeues.is_empty() =>
-                {
-                    pending.push_back(pending_request);
+                _ = async {
+                    match next_delayed {
+                        Some(deadline) => sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if !delayed.is_empty() => {
+                    let now = Instant::now();
+                    let ready_assets = delayed
+                        .iter()
+                        .filter(|(_, entry)| entry.ready_at <= now)
+                        .map(|(asset_id, _)| asset_id.clone())
+                        .collect::<Vec<_>>();
+                    for asset_id in ready_assets {
+                        if let Some(delayed_request) = delayed.remove(&asset_id) {
+                            pending.push_back(delayed_request.pending);
+                        }
+                    }
                 }
                 Some(completed) = jobs.next(), if !jobs.is_empty() => {
                     let CompletedRound {
-                        pending: mut tracked_request,
+                        asset_id,
+                        version,
                         result,
+                        supersession,
                     } = completed;
-                    let asset_id = result.outcome.asset_id().to_owned();
+                    let Some(mut active_request) = active.remove(&asset_id) else {
+                        continue;
+                    };
+                    if RequestVersion::of(&active_request.pending.request) != version {
+                        continue;
+                    }
+
+                    if let Some(replacement) = active_request.replacement.take() {
+                        report.record_work(&result);
+                        report.rounds_superseded = report.rounds_superseded.saturating_add(1);
+                        self.context
+                            .metrics
+                            .increment(Counter::ResyncRoundsSuperseded);
+                        pending.push_back(replacement);
+                        continue;
+                    }
+
+                    let mut tracked_request = active_request.pending;
+                    tracked_request.request.recovery_token = result.recovery_token;
                     let reconnect_candidate = result.reconnect_candidate.clone();
                     let exhausted_error = match &result.outcome {
                         ResyncAssetOutcome::Exhausted { last_error, .. } => {
@@ -644,6 +853,27 @@ where
                         | ResyncAssetOutcome::MissingAsset { .. }
                         | ResyncAssetOutcome::StaleRequest { .. } => None,
                     };
+                    match supersession {
+                        RoundSupersession::None => {}
+                        RoundSupersession::External => {
+                            report.record_work(&result);
+                            report.rounds_superseded = report.rounds_superseded.saturating_add(1);
+                            self.context
+                                .metrics
+                                .increment(Counter::ResyncRoundsSuperseded);
+                            continue;
+                        }
+                        RoundSupersession::Internal { recovery_token } => {
+                            report.record_work(&result);
+                            report.rounds_superseded = report.rounds_superseded.saturating_add(1);
+                            self.context
+                                .metrics
+                                .increment(Counter::ResyncRoundsSuperseded);
+                            tracked_request.request.recovery_token = recovery_token;
+                            pending.push_back(tracked_request);
+                            continue;
+                        }
+                    }
                     let rerun_for_current_state = exhausted_error.is_none()
                         && self
                             .context
@@ -731,17 +961,16 @@ where
                                 retry_after,
                                 &last_error,
                             );
-                            delayed_requeues.push(Box::pin(async move {
-                                sleep(retry_after).await;
-                                tracked_request
-                            }));
-                        } else {
-                            tracked_assets.remove(&asset_id);
+                            delayed.insert(
+                                asset_id,
+                                DelayedRequest {
+                                    pending: tracked_request,
+                                    ready_at: Instant::now() + retry_after,
+                                },
+                            );
                         }
                     } else if rerun_for_current_state {
                         pending.push_back(tracked_request);
-                    } else {
-                        tracked_assets.remove(&asset_id);
                     }
                 }
             }
@@ -756,7 +985,30 @@ where
     C: RestBookClient,
     R: RecordingHook + Clone + Sync,
 {
-    async fn process_request(&self, request: ResyncRequest) -> AssetRunResult {
+    fn request_matches_current_authority(&self, request: &ResyncRequest) -> bool {
+        let connection = self.connection_state.read();
+        if !connection.permits_recovery() || connection.generation != request.connection_generation
+        {
+            return false;
+        }
+        self.books
+            .read()
+            .get(&request.asset_id)
+            .is_some_and(|book| {
+                book.market() == request.market
+                    && book.recovery_token() == request.recovery_token
+                    && matches!(
+                        book.sync_state().kind(),
+                        SyncStateKind::Dirty | SyncStateKind::Resyncing
+                    )
+            })
+    }
+
+    async fn process_request(
+        &self,
+        mut request: ResyncRequest,
+        mut superseded_by: watch::Receiver<Option<RequestVersion>>,
+    ) -> (AssetRunResult, RoundSupersession) {
         let mut result = AssetRunResult {
             outcome: ResyncAssetOutcome::Exhausted {
                 asset_id: request.asset_id.clone(),
@@ -768,72 +1020,82 @@ where
             rest_failures: 0,
             verification_failures: 0,
             recording_failures: 0,
+            recovery_token: request.recovery_token,
         };
         let mut last_error = String::new();
         let mut every_attempt_was_reconnect_candidate = true;
         let mut reconnect_candidate = None;
 
         for attempt in 1..=self.config.max_attempts {
-            let connection_generation = match self.begin_attempt(&request) {
+            if request_was_superseded(&superseded_by) {
+                return (result, RoundSupersession::External);
+            }
+            if !self.refresh_same_episode_revision(&mut request) {
+                result.outcome = ResyncAssetOutcome::StaleRequest {
+                    asset_id: request.asset_id,
+                };
+                return (result, RoundSupersession::None);
+            }
+            result.recovery_token = request.recovery_token;
+            let (connection_generation, recovery_token) = match self.begin_attempt(&request) {
                 BeginAttempt::Ready {
                     connection_generation,
-                } => connection_generation,
+                    recovery_token,
+                } => (connection_generation, recovery_token),
                 BeginAttempt::AlreadySynced => {
                     result.outcome = ResyncAssetOutcome::AlreadySynced {
                         asset_id: request.asset_id,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 BeginAttempt::PendingHandoff => {
                     result.outcome = ResyncAssetOutcome::PendingHandoff {
                         asset_id: request.asset_id,
                         attempts: attempt.saturating_sub(1),
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 BeginAttempt::MissingAsset => {
                     result.outcome = ResyncAssetOutcome::MissingAsset {
                         asset_id: request.asset_id,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 BeginAttempt::StaleRequest => {
                     result.outcome = ResyncAssetOutcome::StaleRequest {
                         asset_id: request.asset_id,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 BeginAttempt::ConnectionUnavailable { error } => {
-                    every_attempt_was_reconnect_candidate = false;
-                    last_error = error;
-                    let retry_after = self.retry_after(attempt, false);
-                    self.log_retry(&request, attempt, retry_after, &last_error);
-                    if let Some(retry_after) = retry_after {
-                        sleep(retry_after).await;
-                    }
-                    continue;
+                    tracing::warn!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "resync_request_stale",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        error,
+                        "REST recovery request lost its connection authority"
+                    );
+                    result.outcome = ResyncAssetOutcome::StaleRequest {
+                        asset_id: request.asset_id,
+                    };
+                    return (result, RoundSupersession::None);
                 }
             };
 
             self.pacer.acquire().await;
+            if request_was_superseded(&superseded_by) {
+                return (result, RoundSupersession::External);
+            }
             let session_after_pacing = self.connection_state.snapshot();
             if !session_after_pacing.permits_recovery()
                 || session_after_pacing.generation != connection_generation
             {
-                every_attempt_was_reconnect_candidate = false;
-                last_error = format!(
-                    "REST recovery became obsolete while pacing: started={} current={} connected={} subscribed={}",
-                    connection_generation,
-                    session_after_pacing.generation,
-                    session_after_pacing.connected,
-                    session_after_pacing.subscribed
-                );
-                let retry_after = self.retry_after(attempt, true);
-                self.log_retry(&request, attempt, retry_after, &last_error);
-                if let Some(retry_after) = retry_after {
-                    sleep(retry_after).await;
-                }
-                continue;
+                result.outcome = ResyncAssetOutcome::StaleRequest {
+                    asset_id: request.asset_id,
+                };
+                return (result, RoundSupersession::None);
             }
             result.rest_attempts = result.rest_attempts.saturating_add(1);
             self.metrics.increment(Counter::ResyncRestAttempts);
@@ -848,18 +1110,32 @@ where
                     result.rest_failures = result.rest_failures.saturating_add(1);
                     self.metrics.increment(Counter::ResyncRestFailures);
                     last_error = error.to_string();
+                    if request_was_superseded(&superseded_by) {
+                        return (result, RoundSupersession::External);
+                    }
                     if let Some(outcome) =
                         self.terminal_outcome_for_current_state(&request, attempt)
                     {
                         result.outcome = outcome;
-                        return result;
+                        return (result, RoundSupersession::None);
                     }
-                    self.ensure_dirty(&request);
+                    match self.ensure_dirty(&request, attempt) {
+                        Ok(recovery_token) => {
+                            request.recovery_token = recovery_token;
+                            result.recovery_token = recovery_token;
+                        }
+                        Err(outcome) => {
+                            result.outcome = outcome;
+                            return (result, RoundSupersession::None);
+                        }
+                    }
                     let retry_after = self.retry_after(attempt, false);
                     self.log_retry(&request, attempt, retry_after, &last_error);
                     drop(ingress);
                     if let Some(retry_after) = retry_after {
-                        sleep(retry_after).await;
+                        if wait_for_retry_or_supersession(retry_after, &mut superseded_by).await {
+                            return (result, RoundSupersession::External);
+                        }
                     }
                     continue;
                 }
@@ -895,6 +1171,10 @@ where
                 }
             };
 
+            if request_was_superseded(&superseded_by) {
+                return (result, RoundSupersession::External);
+            }
+
             if snapshot.asset_id != request.asset_id || snapshot.market != request.market {
                 every_attempt_was_reconnect_candidate = false;
                 result.rest_failures = result.rest_failures.saturating_add(1);
@@ -905,14 +1185,25 @@ where
                 );
                 if let Some(outcome) = self.terminal_outcome_for_current_state(&request, attempt) {
                     result.outcome = outcome;
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
-                self.ensure_dirty(&request);
+                match self.ensure_dirty(&request, attempt) {
+                    Ok(recovery_token) => {
+                        request.recovery_token = recovery_token;
+                        result.recovery_token = recovery_token;
+                    }
+                    Err(outcome) => {
+                        result.outcome = outcome;
+                        return (result, RoundSupersession::None);
+                    }
+                }
                 let retry_after = self.retry_after(attempt, false);
                 self.log_retry(&request, attempt, retry_after, &last_error);
                 drop(ingress);
                 if let Some(retry_after) = retry_after {
-                    sleep(retry_after).await;
+                    if wait_for_retry_or_supersession(retry_after, &mut superseded_by).await {
+                        return (result, RoundSupersession::External);
+                    }
                 }
                 continue;
             }
@@ -921,47 +1212,74 @@ where
                 raw,
                 connection_generation,
             });
-            match self.complete_attempt(&request, &snapshot, connection_generation, context) {
+            match self.complete_attempt(
+                &request,
+                &snapshot,
+                connection_generation,
+                recovery_token,
+                context,
+            ) {
                 CompleteAttempt::Synced => {
                     result.outcome = ResyncAssetOutcome::Synced {
                         asset_id: request.asset_id,
                         attempts: attempt,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 CompleteAttempt::PendingHandoff => {
                     result.outcome = ResyncAssetOutcome::PendingHandoff {
                         asset_id: request.asset_id,
                         attempts: attempt,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 CompleteAttempt::AlreadySynced => {
                     result.outcome = ResyncAssetOutcome::AlreadySynced {
                         asset_id: request.asset_id,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 CompleteAttempt::MissingAsset => {
                     result.outcome = ResyncAssetOutcome::MissingAsset {
                         asset_id: request.asset_id,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
                 CompleteAttempt::StaleRequest => {
                     result.outcome = ResyncAssetOutcome::StaleRequest {
                         asset_id: request.asset_id,
                     };
-                    return result;
+                    return (result, RoundSupersession::None);
                 }
-                CompleteAttempt::Superseded { error } => {
+                CompleteAttempt::Superseded {
+                    error,
+                    continuation_token,
+                } => {
                     every_attempt_was_reconnect_candidate = false;
                     last_error = error;
+                    if request_was_superseded(&superseded_by) {
+                        return (result, RoundSupersession::External);
+                    }
+                    let Some(recovery_token) = continuation_token else {
+                        result.outcome = self
+                            .terminal_outcome_for_current_state(&request, attempt)
+                            .unwrap_or(ResyncAssetOutcome::StaleRequest {
+                                asset_id: request.asset_id,
+                            });
+                        return (result, RoundSupersession::None);
+                    };
+                    if attempt == self.config.max_attempts {
+                        return (result, RoundSupersession::Internal { recovery_token });
+                    }
+                    request.recovery_token = recovery_token;
+                    result.recovery_token = recovery_token;
                     let retry_after = self.retry_after(attempt, true);
                     self.log_retry(&request, attempt, retry_after, &last_error);
                     drop(ingress);
                     if let Some(retry_after) = retry_after {
-                        sleep(retry_after).await;
+                        if wait_for_retry_or_supersession(retry_after, &mut superseded_by).await {
+                            return (result, RoundSupersession::External);
+                        }
                     }
                 }
                 CompleteAttempt::Failed {
@@ -982,20 +1300,40 @@ where
                     result.verification_failures = result.verification_failures.saturating_add(1);
                     self.metrics.increment(Counter::ResyncVerificationFailures);
                     last_error = error;
-                    self.ensure_dirty(&request);
+                    match self.ensure_dirty(&request, attempt) {
+                        Ok(recovery_token) => {
+                            request.recovery_token = recovery_token;
+                            result.recovery_token = recovery_token;
+                        }
+                        Err(outcome) => {
+                            result.outcome = outcome;
+                            return (result, RoundSupersession::None);
+                        }
+                    }
                     let retry_after = self.retry_after(attempt, snapshot_rollback);
                     self.log_retry(&request, attempt, retry_after, &last_error);
                     drop(ingress);
                     if let Some(retry_after) = retry_after {
-                        sleep(retry_after).await;
+                        if wait_for_retry_or_supersession(retry_after, &mut superseded_by).await {
+                            return (result, RoundSupersession::External);
+                        }
                     }
                 }
             }
         }
 
-        if let Some(outcome) = self.finish_exhausted_round(&request, self.config.max_attempts) {
-            result.outcome = outcome;
-            return result;
+        if request_was_superseded(&superseded_by) {
+            return (result, RoundSupersession::External);
+        }
+        match self.finish_exhausted_round(&request, self.config.max_attempts) {
+            Ok(recovery_token) => {
+                request.recovery_token = recovery_token;
+                result.recovery_token = recovery_token;
+            }
+            Err(outcome) => {
+                result.outcome = outcome;
+                return (result, RoundSupersession::None);
+            }
         }
         result.reconnect_candidate = every_attempt_was_reconnect_candidate
             .then_some(reconnect_candidate)
@@ -1015,7 +1353,7 @@ where
             attempts: self.config.max_attempts,
             last_error,
         };
-        result
+        (result, RoundSupersession::None)
     }
 
     fn begin_attempt(&self, request: &ResyncRequest) -> BeginAttempt {
@@ -1028,6 +1366,9 @@ where
                 ),
             };
         }
+        if connection.generation != request.connection_generation {
+            return BeginAttempt::StaleRequest;
+        }
         let connection_generation = connection.generation;
         let mut books = self.books.write();
         let (result, state_before, state_after) = {
@@ -1037,37 +1378,39 @@ where
             if book.market() != request.market {
                 return BeginAttempt::StaleRequest;
             }
+            if book.recovery_token() != request.recovery_token {
+                return BeginAttempt::StaleRequest;
+            }
             let state_before = ReferenceBookState::capture(book);
             match book.sync_state().kind() {
                 SyncStateKind::Synced => return BeginAttempt::AlreadySynced,
                 SyncStateKind::Pending => return BeginAttempt::PendingHandoff,
                 SyncStateKind::Dirty => {}
-                SyncStateKind::Resyncing => {
-                    // T2.2 normally emits requests only after marking Dirty. Recover conservatively
-                    // from a stale in-progress state so this worker still executes the full loop.
-                    book.mark_dirty(DirtyReason::ExternalMark);
-                }
+                SyncStateKind::Resyncing => {}
             }
-            let epoch = book
-                .resync_observed_watermark()
-                .or_else(|| book.timestamp())
-                .unwrap_or_default()
-                .to_owned();
-            if let Err(error) = book.begin_resync(epoch) {
-                book.mark_dirty(DirtyReason::ExternalMark);
-                tracing::warn!(
-                    component = "resync",
-                    source = "clob_rest",
-                    event_type = "begin_resync_failed",
-                    asset_id = %request.asset_id,
-                    market = %request.market,
-                    error = %error,
-                    "failed to begin REST book resync"
-                );
+            if book.sync_state().kind() == SyncStateKind::Dirty {
+                let epoch = book
+                    .resync_observed_watermark()
+                    .or_else(|| book.timestamp())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Err(error) = book.begin_resync(epoch) {
+                    book.mark_dirty(DirtyReason::ExternalMark);
+                    tracing::warn!(
+                        component = "resync",
+                        source = "clob_rest",
+                        event_type = "begin_resync_failed",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        error = %error,
+                        "failed to begin REST book resync"
+                    );
+                }
             }
             let result = if book.sync_state().kind() == SyncStateKind::Resyncing {
                 BeginAttempt::Ready {
                     connection_generation,
+                    recovery_token: book.recovery_token(),
                 }
             } else {
                 BeginAttempt::StaleRequest
@@ -1087,11 +1430,36 @@ where
         result
     }
 
+    fn refresh_same_episode_revision(&self, request: &mut ResyncRequest) -> bool {
+        let connection = self.connection_state.read();
+        if !connection.permits_recovery() || connection.generation != request.connection_generation
+        {
+            return false;
+        }
+        let books = self.books.read();
+        let Some(book) = books.get(&request.asset_id) else {
+            return false;
+        };
+        let current = book.recovery_token();
+        if book.market() != request.market
+            || current.incarnation != request.recovery_token.incarnation
+            || !matches!(
+                book.sync_state().kind(),
+                SyncStateKind::Dirty | SyncStateKind::Resyncing
+            )
+        {
+            return false;
+        }
+        request.recovery_token = current;
+        true
+    }
+
     fn complete_attempt(
         &self,
         request: &ResyncRequest,
         snapshot: &OrderBookResponse,
         connection_generation: u64,
+        recovery_token: RecoveryToken,
         context: Option<RestCausalContext>,
     ) -> CompleteAttempt {
         let isolated_root = OrderBook::from_book_snapshot(snapshot);
@@ -1106,6 +1474,7 @@ where
                     connection.connected,
                     connection.subscribed
                 ),
+                continuation_token: None,
             };
         }
         let mut books = self.books.write();
@@ -1114,6 +1483,21 @@ where
         };
         if book.market() != request.market {
             return CompleteAttempt::StaleRequest;
+        }
+        if book.recovery_token() != recovery_token {
+            let current = book.recovery_token();
+            return CompleteAttempt::Superseded {
+                error: format!(
+                    "in-flight REST response crossed recovery evidence: started={recovery_token:?} current={:?}",
+                    book.recovery_token()
+                ),
+                continuation_token: (current.incarnation == recovery_token.incarnation
+                    && matches!(
+                        book.sync_state().kind(),
+                        SyncStateKind::Dirty | SyncStateKind::Resyncing
+                    ))
+                .then_some(current),
+            };
         }
         match book.sync_state().kind() {
             SyncStateKind::Synced => return CompleteAttempt::AlreadySynced,
@@ -1124,6 +1508,7 @@ where
                         "in-flight REST response was superseded by a newer fault: state={:?}",
                         book.sync_state()
                     ),
+                    continuation_token: None,
                 }
             }
             SyncStateKind::Resyncing => {}
@@ -1302,16 +1687,7 @@ where
     }
 
     fn request_still_needs_resync(&self, request: &ResyncRequest) -> bool {
-        self.books
-            .read()
-            .get(&request.asset_id)
-            .is_some_and(|book| {
-                book.market() == request.market
-                    && matches!(
-                        book.sync_state().kind(),
-                        SyncStateKind::Dirty | SyncStateKind::Resyncing
-                    )
-            })
+        self.request_matches_current_authority(request)
     }
 
     fn terminal_outcome_for_current_state(
@@ -1346,80 +1722,76 @@ where
         &self,
         request: &ResyncRequest,
         attempts: u32,
-    ) -> Option<ResyncAssetOutcome> {
+    ) -> Result<RecoveryToken, ResyncAssetOutcome> {
+        self.mark_dirty_for_current_episode(request, attempts, "rest_resync_round_exhausted")
+    }
+
+    fn ensure_dirty(
+        &self,
+        request: &ResyncRequest,
+        attempts: u32,
+    ) -> Result<RecoveryToken, ResyncAssetOutcome> {
+        self.mark_dirty_for_current_episode(request, attempts, "rest_resync_ensure_dirty")
+    }
+
+    fn mark_dirty_for_current_episode(
+        &self,
+        request: &ResyncRequest,
+        attempts: u32,
+        barrier_reason: &'static str,
+    ) -> Result<RecoveryToken, ResyncAssetOutcome> {
+        let connection = self.connection_state.read();
+        if !connection.permits_recovery() || connection.generation != request.connection_generation
+        {
+            return Err(ResyncAssetOutcome::StaleRequest {
+                asset_id: request.asset_id.clone(),
+            });
+        }
         let mut books = self.books.write();
         let Some(book) = books.get_mut(&request.asset_id) else {
-            return Some(ResyncAssetOutcome::MissingAsset {
+            return Err(ResyncAssetOutcome::MissingAsset {
                 asset_id: request.asset_id.clone(),
             });
         };
         if book.market() != request.market {
-            return Some(ResyncAssetOutcome::StaleRequest {
+            return Err(ResyncAssetOutcome::StaleRequest {
                 asset_id: request.asset_id.clone(),
             });
         }
-        let mut reference_transition = None;
-        let outcome = match book.sync_state().kind() {
-            SyncStateKind::Synced => Some(ResyncAssetOutcome::AlreadySynced {
-                asset_id: request.asset_id.clone(),
-            }),
-            SyncStateKind::Pending => Some(ResyncAssetOutcome::PendingHandoff {
-                asset_id: request.asset_id.clone(),
-                attempts,
-            }),
-            SyncStateKind::Dirty | SyncStateKind::Resyncing => {
-                let before = ReferenceBookState::capture(book);
-                book.mark_dirty(DirtyReason::ExternalMark);
-                reference_transition = Some((before, ReferenceBookState::capture(book)));
-                None
+        match book.sync_state().kind() {
+            SyncStateKind::Synced => {
+                return Err(ResyncAssetOutcome::AlreadySynced {
+                    asset_id: request.asset_id.clone(),
+                });
             }
-        };
-        if let Some((before, after)) = reference_transition {
-            books.record_reference_barrier(
-                &request.asset_id,
-                ReferenceMutationSource::RestResync,
-                before,
-                after,
-                "rest_resync_round_exhausted",
-            );
-        }
-        drop(books);
-        if outcome.is_none() {
-            self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
-        }
-        outcome
-    }
-
-    fn ensure_dirty(&self, request: &ResyncRequest) {
-        let mut books = self.books.write();
-        let mut publish = false;
-        let mut reference_transition = None;
-        if let Some(book) = books.get_mut(&request.asset_id) {
-            if book.market() == request.market
-                && matches!(
-                    book.sync_state().kind(),
-                    SyncStateKind::Dirty | SyncStateKind::Resyncing
-                )
-            {
-                let before = ReferenceBookState::capture(book);
-                book.mark_dirty(DirtyReason::ExternalMark);
-                reference_transition = Some((before, ReferenceBookState::capture(book)));
-                publish = true;
+            SyncStateKind::Pending => {
+                return Err(ResyncAssetOutcome::PendingHandoff {
+                    asset_id: request.asset_id.clone(),
+                    attempts,
+                });
             }
+            SyncStateKind::Dirty | SyncStateKind::Resyncing => {}
         }
-        if let Some((before, after)) = reference_transition {
-            books.record_reference_barrier(
-                &request.asset_id,
-                ReferenceMutationSource::RestResync,
-                before,
-                after,
-                "rest_resync_ensure_dirty",
-            );
+        let current = book.recovery_token();
+        if current.incarnation != request.recovery_token.incarnation {
+            return Err(ResyncAssetOutcome::StaleRequest {
+                asset_id: request.asset_id.clone(),
+            });
         }
+        let before = ReferenceBookState::capture(book);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        let recovery_token = book.recovery_token();
+        let after = ReferenceBookState::capture(book);
+        books.record_reference_barrier(
+            &request.asset_id,
+            ReferenceMutationSource::RestResync,
+            before,
+            after,
+            barrier_reason,
+        );
         drop(books);
-        if publish {
-            self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
-        }
+        self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
+        Ok(recovery_token)
     }
 
     fn retry_delay(&self, failed_attempt: u32) -> Duration {
@@ -1624,12 +1996,17 @@ where
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BeginAttempt {
-    Ready { connection_generation: u64 },
+    Ready {
+        connection_generation: u64,
+        recovery_token: RecoveryToken,
+    },
     AlreadySynced,
     PendingHandoff,
     MissingAsset,
     StaleRequest,
-    ConnectionUnavailable { error: String },
+    ConnectionUnavailable {
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1641,6 +2018,7 @@ enum CompleteAttempt {
     StaleRequest,
     Superseded {
         error: String,
+        continuation_token: Option<RecoveryToken>,
     },
     Failed {
         error: String,
@@ -1837,12 +2215,158 @@ mod tests {
                     market: "market".to_owned(),
                     trigger: ResyncTrigger::IntegrityFault(original_trigger),
                     connection_generation: 1,
+                    recovery_token: RecoveryToken::default(),
                 },
                 exhausted_rounds: 0,
                 rollback_stall: None,
             },
             candidate,
         )
+    }
+
+    #[test]
+    fn live_authority_replaces_active_trigger_even_when_numeric_token_wraps() {
+        let old = ResyncRequest {
+            asset_id: "asset".to_owned(),
+            market: "market".to_owned(),
+            trigger: ResyncTrigger::Disconnected,
+            connection_generation: 7,
+            recovery_token: RecoveryToken {
+                incarnation: u64::MAX,
+                revision: u64::MAX,
+            },
+        };
+        let current = ResyncRequest {
+            asset_id: "asset".to_owned(),
+            market: "market".to_owned(),
+            trigger: ResyncTrigger::UnknownEvent("current-trigger".to_owned()),
+            connection_generation: 7,
+            recovery_token: RecoveryToken::default(),
+        };
+        let (supersession, mut superseded_by) = watch::channel(None);
+        let mut active = BTreeMap::from([(
+            "asset".to_owned(),
+            ActiveRequest {
+                pending: PendingRequest::new(old),
+                replacement: None,
+                supersession,
+            },
+        )]);
+
+        assert_eq!(
+            coalesce_request(
+                current,
+                true,
+                &mut VecDeque::new(),
+                &mut active,
+                &mut BTreeMap::new(),
+            ),
+            RequestDisposition::CoalescedNewer
+        );
+        assert!(matches!(
+            active["asset"].replacement.as_ref().map(|entry| &entry.request.trigger),
+            Some(ResyncTrigger::UnknownEvent(label)) if label == "current-trigger"
+        ));
+        assert!(superseded_by.has_changed().unwrap());
+        assert!(superseded_by.borrow_and_update().is_some());
+    }
+
+    #[test]
+    fn live_authority_replaces_retired_market_even_when_token_collides() {
+        let token = RecoveryToken {
+            incarnation: 1,
+            revision: 0,
+        };
+        let old = ResyncRequest {
+            asset_id: "asset".to_owned(),
+            market: "retired-market".to_owned(),
+            trigger: ResyncTrigger::Disconnected,
+            connection_generation: 7,
+            recovery_token: token,
+        };
+        let current = ResyncRequest {
+            asset_id: "asset".to_owned(),
+            market: "current-market".to_owned(),
+            trigger: ResyncTrigger::UnknownEvent("current-trigger".to_owned()),
+            connection_generation: 7,
+            recovery_token: token,
+        };
+        let (supersession, _) = watch::channel(None);
+        let mut active = BTreeMap::from([(
+            "asset".to_owned(),
+            ActiveRequest {
+                pending: PendingRequest::new(old),
+                replacement: None,
+                supersession,
+            },
+        )]);
+
+        assert_eq!(
+            coalesce_request(
+                current,
+                true,
+                &mut VecDeque::new(),
+                &mut active,
+                &mut BTreeMap::new(),
+            ),
+            RequestDisposition::CoalescedNewer
+        );
+        assert_eq!(
+            active["asset"]
+                .replacement
+                .as_ref()
+                .map(|entry| entry.request.market.as_str()),
+            Some("current-market")
+        );
+    }
+
+    #[test]
+    fn exact_duplicate_keeps_delayed_backoff_and_rollback_evidence() {
+        let (mut tracked, candidate) = rollback_pending();
+        tracked.exhausted_rounds = 7;
+        tracked.rollback_stall = Some(RollbackStallEvidence {
+            candidate,
+            first_seen: Instant::now(),
+            homogeneous_rounds: 3,
+        });
+        let mut duplicate = tracked.request.clone();
+        duplicate.trigger = ResyncTrigger::UnknownEvent("duplicate-producer".to_owned());
+        let ready_at = Instant::now() + Duration::from_secs(300);
+        let mut delayed = BTreeMap::from([(
+            "asset".to_owned(),
+            DelayedRequest {
+                pending: tracked,
+                ready_at,
+            },
+        )]);
+        let mut pending = VecDeque::new();
+
+        assert_eq!(
+            coalesce_request(
+                duplicate,
+                false,
+                &mut pending,
+                &mut BTreeMap::new(),
+                &mut delayed,
+            ),
+            RequestDisposition::Duplicate
+        );
+        assert!(pending.is_empty());
+        let retained = &delayed["asset"];
+        assert_eq!(retained.ready_at, ready_at);
+        assert_eq!(retained.pending.exhausted_rounds, 7);
+        assert_eq!(
+            retained
+                .pending
+                .rollback_stall
+                .as_ref()
+                .map(|evidence| evidence.homogeneous_rounds),
+            Some(3)
+        );
+        assert!(matches!(
+            retained.pending.request.trigger,
+            ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch { .. })
+        ));
     }
 
     #[test]
