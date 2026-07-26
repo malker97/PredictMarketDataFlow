@@ -1,0 +1,715 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use pm_core::types::events::{
+    MarketEvent, MarketResolvedEvent, PriceChange, PriceChangeEvent, Side,
+};
+use pm_core::types::recording::{RecordingKind, RecordingLine};
+use pm_core::types::rest::OrderBookResponse;
+use pm_core::types::{BookLevel, LastTradePrice, Price, Size};
+use pm_orderbook::{generate_orderbook_summary_hash, OrderBook, SyncState};
+use pm_validator::{
+    reference_raw_sha1, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
+    RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent, ReconciliationFailureReason,
+    ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
+    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceGateState,
+    ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
+    ReferenceForkVerification, ReferenceForkVerificationInput, ReferenceIngressFence,
+    ReferenceJournalCheckpoint, ReferenceJournalRecord, ReferenceLineageDescriptor,
+    ReferenceLineageStatus, ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState,
+    RestCausalContext, SequentialScanCoverage, StablePrefixWitness, VerifiedWsHashEntry,
+    ViewSnapshotDocument, ViewSyncState, ViewTopDocument, WsCausalContext,
+};
+
+const ASSET: &str = "asset-a";
+const CONDITION: &str = "condition-a";
+const RUN: &str = "00112233445566778899aabbccddeeff";
+const GENERATION: u64 = 7;
+
+fn price(value: &str) -> Price {
+    value.parse().expect("valid price")
+}
+
+fn size(value: &str) -> Size {
+    value.parse().expect("valid size")
+}
+
+fn book(timestamp: &str, ask_size: &str) -> OrderBookResponse {
+    let mut book = OrderBookResponse {
+        market: CONDITION.to_owned(),
+        asset_id: ASSET.to_owned(),
+        timestamp: timestamp.to_owned(),
+        hash: String::new(),
+        bids: vec![BookLevel {
+            price: price("0.40"),
+            size: size("10"),
+        }],
+        asks: vec![BookLevel {
+            price: price("0.60"),
+            size: size(ask_size),
+        }],
+        min_order_size: size("1"),
+        tick_size: price("0.01"),
+        neg_risk: false,
+        last_trade_price: Some(LastTradePrice::from(price("0.50"))),
+    };
+    book.hash = generate_orderbook_summary_hash(&book).expect("hashable book");
+    book
+}
+
+fn change(timestamp: &str, ask_size: &str, hash: &str) -> PriceChangeEvent {
+    PriceChangeEvent {
+        market: CONDITION.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: ASSET.to_owned(),
+            price: price("0.60"),
+            size: size(ask_size),
+            side: Side::Sell,
+            hash: Some(hash.to_owned()),
+            best_bid: None,
+            best_ask: None,
+        }],
+        timestamp: timestamp.to_owned(),
+    }
+}
+
+fn state(book: &OrderBook) -> ReferenceBookState {
+    let (sync_state, last_verified_hash) = match book.sync_state() {
+        SyncState::Synced { last_verified_hash } => (
+            ReferenceSyncState::Synced {
+                last_verified_hash: last_verified_hash.clone(),
+            },
+            Some(last_verified_hash.clone()),
+        ),
+        SyncState::Pending {
+            timestamp,
+            expected_hash,
+            ..
+        } => (
+            ReferenceSyncState::Pending {
+                timestamp: timestamp.clone(),
+                expected_hash: expected_hash.clone(),
+            },
+            None,
+        ),
+        SyncState::Dirty { .. } | SyncState::Resyncing { .. } => {
+            panic!("fixture book must remain replayable")
+        }
+    };
+    let recovery = book.recovery_token();
+    ReferenceBookState {
+        sync_state,
+        timestamp: book.timestamp().map(str::to_owned),
+        calculated_hash: book.calculate_hash().ok(),
+        last_verified_hash,
+        recovery_incarnation: recovery.incarnation,
+        recovery_revision: recovery.revision,
+    }
+}
+
+fn stable_prefix(records: u64) -> StablePrefixWitness {
+    StablePrefixWitness {
+        first_device: 1,
+        first_inode: 2,
+        second_device: 1,
+        second_inode: 2,
+        captured_prefix_len: 100,
+        first_file_len: 100,
+        // A live writer may append while the verifier reads the already-captured prefix.
+        second_file_len: 140,
+        captured_prefix_records: records,
+        first_prefix_sha1: "a9993e364706816aba3e25717850c26c9cd0d89d".to_owned(),
+        second_prefix_sha1: "a9993e364706816aba3e25717850c26c9cd0d89d".to_owned(),
+    }
+}
+
+fn raw_line(
+    id: u64,
+    recv_ts_us: u64,
+    kind: RecordingKind,
+    payload: serde_json::Value,
+) -> (RawIndexRecord, RawPhysicalRecord) {
+    let encoded = serde_json::to_vec(&RecordingLine::new(recv_ts_us, kind, payload))
+        .expect("serialize raw line");
+    (
+        RawIndexRecord {
+            schema_version: 1,
+            run_id: RUN.to_owned(),
+            raw_record_id: id,
+            gap_epoch: 0,
+            segment: 0,
+            line: id,
+            raw_sha1: reference_raw_sha1(&encoded),
+        },
+        RawPhysicalRecord {
+            segment: 0,
+            line: id,
+            exact_json: encoded,
+        },
+    )
+}
+
+fn ws_context(raw_record_id: u64) -> ReferenceCausalContext {
+    ReferenceCausalContext::Ws(WsCausalContext {
+        raw: RawRecordingReceipt {
+            run_id: RUN.to_owned(),
+            raw_record_id,
+            gap_epoch: 0,
+        },
+        connection_generation: GENERATION,
+        frame_ordinal: raw_record_id,
+        event_ordinal: 0,
+        asset_ordinal: 0,
+    })
+}
+
+fn fixture(with_prefix: bool) -> ReferenceForkVerificationInput {
+    fixture_with_prefix_count(usize::from(with_prefix))
+}
+
+fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationInput {
+    let root_rest = book("100", "5");
+    let rest_fork = book("110", "7");
+    let ws_candidate = book("110", "6");
+    let converged_rest = book("120", "8");
+
+    let mut live = OrderBook::from_book_snapshot(&root_rest);
+    let root_state = state(&live);
+    let mut raw_payloads = vec![(
+        500_000,
+        RecordingKind::RestBook,
+        serde_json::to_value(&root_rest).expect("root json"),
+    )];
+    let mut transitions = Vec::new();
+    let mut previous = root_state.clone();
+    for ordinal in 0..prefix_count {
+        let prefix_book = book("110", &(7 + ordinal).to_string());
+        let prefix_event = change("110", &(7 + ordinal).to_string(), &prefix_book.hash);
+        let _ = live.apply_price_change_checked(&prefix_event);
+        let after = state(&live);
+        raw_payloads.push((
+            800_000,
+            RecordingKind::WsEvent,
+            serde_json::to_value(MarketEvent::PriceChange(prefix_event)).expect("prefix json"),
+        ));
+        transitions.push((previous, after.clone()));
+        previous = after;
+    }
+    let candidate_event = change("110", "6", &ws_candidate.hash);
+    let _ = live.apply_price_change_checked(&candidate_event);
+    let candidate_state = state(&live);
+    raw_payloads.push((
+        900_000,
+        RecordingKind::WsEvent,
+        serde_json::to_value(MarketEvent::PriceChange(candidate_event)).expect("candidate json"),
+    ));
+    transitions.push((previous, candidate_state.clone()));
+
+    let convergence_event = change("120", "8", &converged_rest.hash);
+    let _ = live.apply_price_change_checked(&convergence_event);
+    let convergence_state = state(&live);
+    raw_payloads.push((
+        1_900_000,
+        RecordingKind::WsEvent,
+        serde_json::to_value(MarketEvent::PriceChange(convergence_event))
+            .expect("convergence json"),
+    ));
+    transitions.push((candidate_state, convergence_state.clone()));
+
+    let count = u64::try_from(raw_payloads.len()).expect("small fixture");
+    let mut raw_index = Vec::new();
+    let mut raw_records = Vec::new();
+    for (ordinal, (recv_ts_us, kind, payload)) in raw_payloads.into_iter().enumerate() {
+        let id = u64::try_from(ordinal).expect("small fixture") + 1;
+        let (index, raw) = raw_line(id, recv_ts_us, kind, payload);
+        raw_index.push(index);
+        raw_records.push(raw);
+    }
+
+    let root_context = ReferenceCausalContext::Rest(RestCausalContext {
+        raw: RawRecordingReceipt {
+            run_id: RUN.to_owned(),
+            raw_record_id: 1,
+            gap_epoch: 0,
+        },
+        connection_generation: GENERATION,
+    });
+    let mut journal = vec![ReferenceJournalRecord {
+        schema_version: 1,
+        run_id: RUN.to_owned(),
+        causal_seq: 1,
+        asset_id: ASSET.to_owned(),
+        condition_id: CONDITION.to_owned(),
+        source: ReferenceMutationSource::RestResync,
+        disposition: ReferenceDisposition::VerifiedRoot,
+        connection_generation: Some(GENERATION),
+        context: Some(root_context),
+        before: root_state.clone(),
+        after: root_state.clone(),
+        barrier_reason: None,
+    }];
+    for (ordinal, (before, after)) in transitions.into_iter().enumerate() {
+        let id = u64::try_from(ordinal).expect("small fixture") + 2;
+        journal.push(ReferenceJournalRecord {
+            schema_version: 1,
+            run_id: RUN.to_owned(),
+            causal_seq: id,
+            asset_id: ASSET.to_owned(),
+            condition_id: CONDITION.to_owned(),
+            source: ReferenceMutationSource::WsPriceChange,
+            disposition: ReferenceDisposition::VerifiedMutation,
+            connection_generation: Some(GENERATION),
+            context: Some(ws_context(id)),
+            before,
+            after,
+            barrier_reason: None,
+        });
+    }
+
+    let published_at_ms = 2_500;
+    let view_version = 43;
+    let top = ViewTopDocument {
+        schema_version: 2,
+        view_version,
+        asset_id: ASSET.to_owned(),
+        condition_id: CONDITION.to_owned(),
+        timestamp: Some(converged_rest.timestamp.clone()),
+        published_at_ms,
+        sync_state: ViewSyncState::Synced,
+        sync_reason: None,
+        dirty_for_ms: None,
+        last_verified_hash: Some(converged_rest.hash.clone()),
+        best_bid: live.best_bid(),
+        best_ask: live.best_ask(),
+        spread: live.spread(),
+    };
+    let snapshot = ViewSnapshotDocument {
+        schema_version: 2,
+        view_version,
+        asset_id: ASSET.to_owned(),
+        condition_id: CONDITION.to_owned(),
+        timestamp: converged_rest.timestamp.clone(),
+        published_at_ms,
+        sync_state: ViewSyncState::Synced,
+        last_verified_hash: converged_rest.hash.clone(),
+        verified_ws_hash_chain: live
+            .verified_ws_hash_chain()
+            .iter()
+            .map(|entry| VerifiedWsHashEntry {
+                timestamp: entry.timestamp.clone(),
+                hash: entry.hash.clone(),
+                proof_created_at_ms: entry.proof_created_at_ms,
+                valid_until_ms: entry.valid_until_ms,
+            })
+            .collect(),
+        bids: live.bids_by_depth().collect(),
+        asks: live.asks_by_depth().collect(),
+    };
+    let recovery = live.recovery_token();
+    let evidence = ReferenceEvidenceDocument {
+        schema_version: 1,
+        view_version,
+        producer_instance_id: RUN.to_owned(),
+        asset_id: ASSET.to_owned(),
+        condition_id: CONDITION.to_owned(),
+        published_at_ms,
+        timestamp: converged_rest.timestamp.clone(),
+        last_verified_hash: converged_rest.hash.clone(),
+        recovery_token: ReferenceRecoveryToken {
+            incarnation: recovery.incarnation,
+            revision: recovery.revision,
+        },
+        global_invalidation_epoch: 3,
+        ingress_fence: ReferenceIngressFence {
+            started_at_ms: 2_500,
+            ingress_seq: count,
+        },
+        lineage: ReferenceLineageDescriptor {
+            status: ReferenceLineageStatus::Complete,
+            lineage_truncated: false,
+            run_id: RUN.to_owned(),
+            connection_generation: Some(GENERATION),
+            root_causal_seq: Some(1),
+            tail_causal_seq: Some(count),
+            root_raw_record_id: Some(1),
+            tail_raw_record_id: Some(count),
+            max_raw_record_id: Some(count),
+            raw_gap_epoch: Some(0),
+            root_state: Some(root_state),
+            tail_state: Some(convergence_state),
+        },
+        journal: ReferenceJournalCheckpoint {
+            run_id: RUN.to_owned(),
+            path: PathBuf::from("/evidence/source.reference-journal-v1.jsonl"),
+            accepted_causal_seq: count,
+            persisted_causal_seq: count,
+            writer_alive: true,
+            raw: RawRecordingCheckpoint {
+                run_id: RUN.to_owned(),
+                base_path: PathBuf::from("/evidence/source.jsonl"),
+                index_path: PathBuf::from("/evidence/source.jsonl.index.jsonl"),
+                accepted_record_id: count,
+                persisted_record_id: count,
+                ingress_started_seq: count,
+                ingress_completed_seq: count,
+                gap_epoch: 0,
+                writer_alive: true,
+            },
+        },
+    };
+    let asset = ReferenceAssetRead {
+        top: Some(top),
+        snapshot: Some(snapshot),
+        evidence: Some(evidence),
+    };
+    let gate = |published_at_ms| ReferenceEvidenceGate {
+        schema_version: 1,
+        source: "crypto-hourly".to_owned(),
+        producer_instance_id: RUN.to_owned(),
+        published_at_ms,
+        state: ReferenceEvidenceGateState::Ready,
+        global_invalidation_epoch: 3,
+        raw_gap_epoch: Some(0),
+        writers_healthy: Some(true),
+    };
+    ReferenceForkVerificationInput {
+        source: "crypto-hourly".to_owned(),
+        now_ms: 2_800,
+        gate_freshness_ms: 1_000,
+        gate_first: Some(gate(2_600)),
+        asset_first: asset.clone(),
+        scan: ReferenceEvidenceScan {
+            raw_index_prefix: stable_prefix(count),
+            journal_prefix: stable_prefix(count),
+            raw_segment_prefixes: BTreeMap::from([(0, stable_prefix(count))]),
+            raw_index_coverage: SequentialScanCoverage {
+                schema_version: 1,
+                run_id: RUN.to_owned(),
+                scanned_through: count,
+                sequence_complete: true,
+                retained_mapping_records: count,
+                retained_target_records: count - 1,
+            },
+            journal_coverage: SequentialScanCoverage {
+                schema_version: 1,
+                run_id: RUN.to_owned(),
+                scanned_through: count,
+                sequence_complete: true,
+                retained_mapping_records: 0,
+                retained_target_records: count,
+            },
+            raw_index,
+            raw_records,
+            target_raw_events: (2..=count)
+                .map(|raw_record_id| RawTargetEvent {
+                    raw_record_id,
+                    event_ordinal: 0,
+                })
+                .collect(),
+            journal,
+        },
+        asset_second: asset,
+        gate_second: Some(gate(2_700)),
+        observation: ReferenceForkObservation {
+            asset_id: ASSET.to_owned(),
+            condition_id: CONDITION.to_owned(),
+            checked_at_ms: 1_000,
+            ws_timestamp: ws_candidate.timestamp,
+            ws_hash: ws_candidate.hash,
+            view_version: view_version - 2,
+            rest_book: rest_fork,
+        },
+        convergence: ReferenceForkConvergence {
+            validation_event_id: "validator-run:convergence".to_owned(),
+            validation_sequence: 2,
+            validation_round: 2,
+            checked_at_ms: 2_000,
+            view_version: view_version - 1,
+            rest_book: converged_rest,
+        },
+    }
+}
+
+fn assert_unresolved(
+    input: &ReferenceForkVerificationInput,
+    expected: ReconciliationFailureReason,
+) {
+    match verify_reference_fork(input) {
+        ReferenceForkVerification::Unresolved { reasons } => {
+            assert!(reasons.contains(&expected), "reasons={reasons:?}");
+        }
+        ReferenceForkVerification::Reconciled(proof) => {
+            panic!("unexpected reconciliation: {proof:?}")
+        }
+    }
+}
+
+fn append_persisted_unjournaled_event(
+    input: &mut ReferenceForkVerificationInput,
+    event: MarketEvent,
+) {
+    let next_id = input
+        .scan
+        .raw_index_coverage
+        .scanned_through
+        .saturating_add(1);
+    let (index, raw) = raw_line(
+        next_id,
+        2_100_000,
+        RecordingKind::WsEvent,
+        serde_json::to_value(event).expect("unapplied target json"),
+    );
+    input.scan.raw_index.push(index);
+    input.scan.raw_records.push(raw);
+    input.scan.target_raw_events.push(RawTargetEvent {
+        raw_record_id: next_id,
+        event_ordinal: 0,
+    });
+    input.scan.raw_index_coverage.scanned_through = next_id;
+    input.scan.raw_index_coverage.retained_mapping_records += 1;
+    input.scan.raw_index_coverage.retained_target_records += 1;
+    input.scan.raw_index_prefix.captured_prefix_records = next_id;
+    input
+        .scan
+        .raw_segment_prefixes
+        .get_mut(&0)
+        .expect("segment")
+        .captured_prefix_records = next_id;
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        let raw = &mut asset.evidence.as_mut().expect("evidence").journal.raw;
+        raw.accepted_record_id = next_id;
+        raw.persisted_record_id = next_id;
+    }
+}
+
+#[test]
+fn sha1_matches_standard_vectors() {
+    assert_eq!(
+        reference_raw_sha1(b""),
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    );
+    assert_eq!(
+        reference_raw_sha1(b"abc"),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+}
+
+#[test]
+fn independently_replays_upstream_fork_and_higher_exact_convergence() {
+    let input = fixture(false);
+    let ReferenceForkVerification::Reconciled(proof) = verify_reference_fork(&input) else {
+        panic!("valid fork must reconcile");
+    };
+    assert_eq!(proof.root_causal_seq, 1);
+    assert_eq!(proof.candidate_causal_seq, 2);
+    assert_eq!(proof.convergence_causal_seq, 3);
+    assert_ne!(proof.ws_hash, proof.rest_hash);
+}
+
+#[test]
+fn append_after_captured_prefix_is_allowed() {
+    let mut input = fixture(false);
+    input.scan.raw_index_prefix.second_file_len = 10_000;
+    input.scan.journal_prefix.second_file_len = 20_000;
+    input
+        .scan
+        .raw_segment_prefixes
+        .get_mut(&0)
+        .expect("segment")
+        .second_file_len = 30_000;
+    assert!(matches!(
+        verify_reference_fork(&input),
+        ReferenceForkVerification::Reconciled(_)
+    ));
+}
+
+#[test]
+fn stable_prefix_rejects_truncate_replace_and_prefix_mutation() {
+    let mut truncated = fixture(false);
+    truncated.scan.journal_prefix.second_file_len = 99;
+    assert_unresolved(&truncated, ReconciliationFailureReason::StablePrefixChanged);
+
+    let mut replaced = fixture(false);
+    replaced.scan.raw_index_prefix.second_inode += 1;
+    assert_unresolved(&replaced, ReconciliationFailureReason::StablePrefixChanged);
+
+    let mut changed = fixture(false);
+    changed.scan.raw_index_prefix.second_prefix_sha1 =
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned();
+    assert_unresolved(&changed, ReconciliationFailureReason::StablePrefixChanged);
+}
+
+#[test]
+fn raw_event_without_causal_apply_is_unresolved() {
+    let mut input = fixture(false);
+    input.scan.target_raw_events.push(RawTargetEvent {
+        raw_record_id: 2,
+        event_ordinal: 1,
+    });
+    input.scan.raw_index_coverage.retained_target_records += 1;
+    assert_unresolved(&input, ReconciliationFailureReason::RawEventUnjournaled);
+}
+
+#[test]
+fn persisted_target_after_lineage_tail_is_unresolved() {
+    let mut input = fixture(false);
+    let event = change("121", "9", &book("121", "9").hash);
+    append_persisted_unjournaled_event(&mut input, MarketEvent::PriceChange(event));
+    assert_unresolved(&input, ReconciliationFailureReason::RawEventUnjournaled);
+}
+
+#[test]
+fn persisted_market_resolution_without_barrier_is_unresolved() {
+    let mut input = fixture(false);
+    append_persisted_unjournaled_event(
+        &mut input,
+        MarketEvent::MarketResolved(MarketResolvedEvent {
+            id: "resolved-1".to_owned(),
+            market: CONDITION.to_owned(),
+            assets_ids: vec![ASSET.to_owned()],
+            winning_asset_id: ASSET.to_owned(),
+            winning_outcome: "Yes".to_owned(),
+            event_message: None,
+            timestamp: "121".to_owned(),
+            tags: Vec::new(),
+        }),
+    );
+    assert_unresolved(&input, ReconciliationFailureReason::RawEventUnjournaled);
+}
+
+#[test]
+fn wrong_apply_state_is_unresolved() {
+    let mut input = fixture(false);
+    let wrong = "0000000000000000000000000000000000000000".to_owned();
+    input.scan.journal[1].after.calculated_hash = Some(wrong.clone());
+    input.scan.journal[1].after.last_verified_hash = Some(wrong.clone());
+    input.scan.journal[1].after.sync_state = ReferenceSyncState::Synced {
+        last_verified_hash: wrong.clone(),
+    };
+    input.scan.journal[2].before = input.scan.journal[1].after.clone();
+    assert_unresolved(&input, ReconciliationFailureReason::ReplayStateMismatch);
+}
+
+#[test]
+fn prior_verified_ws_prefix_is_not_an_upstream_fork() {
+    let input = fixture(true);
+    assert_unresolved(&input, ReconciliationFailureReason::IntraBatchPrefix);
+}
+
+#[test]
+fn evicted_verified_prefix_history_fails_closed() {
+    let input = fixture_with_prefix_count(65);
+    assert_unresolved(&input, ReconciliationFailureReason::PrefixEvidenceTruncated);
+}
+
+#[test]
+fn barrier_resync_or_generation_change_is_unresolved() {
+    let mut barrier = fixture(false);
+    barrier.scan.journal[1].disposition = ReferenceDisposition::Barrier;
+    barrier.scan.journal[1].barrier_reason = Some("rest_resync_begin".to_owned());
+    assert_unresolved(&barrier, ReconciliationFailureReason::JournalBarrier);
+
+    let mut generation = fixture(false);
+    generation.scan.journal[1].connection_generation = Some(GENERATION + 1);
+    assert_unresolved(
+        &generation,
+        ReconciliationFailureReason::JournalContinuityMismatch,
+    );
+
+    let mut recovery = fixture(false);
+    recovery.scan.journal[1].after.recovery_revision = recovery.scan.journal[1]
+        .after
+        .recovery_revision
+        .saturating_add(1);
+    recovery.scan.journal[2].before = recovery.scan.journal[1].after.clone();
+    assert_unresolved(
+        &recovery,
+        ReconciliationFailureReason::JournalContinuityMismatch,
+    );
+}
+
+#[test]
+fn recorder_gap_bad_hash_and_missing_evidence_fail_closed() {
+    let mut gap = fixture(false);
+    gap.scan.raw_index_coverage.sequence_complete = false;
+    assert_unresolved(&gap, ReconciliationFailureReason::RawIndexInvalid);
+
+    let mut bad_hash = fixture(false);
+    bad_hash.scan.raw_records[1].exact_json.push(b' ');
+    assert_unresolved(&bad_hash, ReconciliationFailureReason::RawDigestMismatch);
+
+    let mut missing = fixture(false);
+    missing.asset_first.evidence = None;
+    missing.asset_second.evidence = None;
+    assert_unresolved(&missing, ReconciliationFailureReason::MissingEvidence);
+}
+
+#[test]
+fn no_higher_exact_convergence_is_unresolved() {
+    let mut input = fixture(false);
+    input.convergence.rest_book = book("110", "6");
+    assert_unresolved(&input, ReconciliationFailureReason::ConvergenceNotHigher);
+}
+
+#[test]
+fn changed_gate_or_asset_double_read_is_unresolved() {
+    let mut gate = fixture(false);
+    gate.gate_second
+        .as_mut()
+        .expect("gate")
+        .global_invalidation_epoch += 1;
+    assert_unresolved(&gate, ReconciliationFailureReason::GateChanged);
+
+    let mut asset = fixture(false);
+    asset
+        .asset_second
+        .evidence
+        .as_mut()
+        .expect("evidence")
+        .view_version += 1;
+    assert_unresolved(&asset, ReconciliationFailureReason::AssetReadChanged);
+}
+
+#[test]
+fn ingress_fence_must_start_after_convergence_and_checkpoint_must_be_drained() {
+    let mut overlapping = fixture(false);
+    let convergence_checked_at_ms = overlapping.convergence.checked_at_ms;
+    for asset in [&mut overlapping.asset_first, &mut overlapping.asset_second] {
+        asset
+            .evidence
+            .as_mut()
+            .expect("evidence")
+            .ingress_fence
+            .started_at_ms = convergence_checked_at_ms;
+    }
+    assert_unresolved(&overlapping, ReconciliationFailureReason::GateTimeInvalid);
+
+    let mut raw_pending = fixture(false);
+    for asset in [&mut raw_pending.asset_first, &mut raw_pending.asset_second] {
+        asset
+            .evidence
+            .as_mut()
+            .expect("evidence")
+            .journal
+            .raw
+            .accepted_record_id += 1;
+    }
+    assert_unresolved(&raw_pending, ReconciliationFailureReason::CheckpointInvalid);
+
+    let mut journal_pending = fixture(false);
+    for asset in [
+        &mut journal_pending.asset_first,
+        &mut journal_pending.asset_second,
+    ] {
+        asset
+            .evidence
+            .as_mut()
+            .expect("evidence")
+            .journal
+            .accepted_causal_seq += 1;
+    }
+    assert_unresolved(
+        &journal_pending,
+        ReconciliationFailureReason::CheckpointInvalid,
+    );
+}

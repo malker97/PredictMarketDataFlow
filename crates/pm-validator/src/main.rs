@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::fs::OpenOptions;
@@ -8,12 +8,17 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_validator::{
-    ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter, MirrorValidator,
-    RedisViewReaderClient, ReportKind, SummaryReport, ValidatorConfig,
+    prove_reference_fork, ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter,
+    MirrorValidator, ReconciliationFailureReason, RedisViewReaderClient, ReferenceForkCandidate,
+    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkProofRequest,
+    ReferenceForkProofResult, ReferenceForkStatus, ReferenceForkTracker, ReferenceForkVerification,
+    ReportKind, SummaryReport, ValidationEvent, ValidationInspection, ValidatorConfig,
     DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, VIEW_SCHEMA_VERSION,
 };
 use redis::AsyncCommands;
 use serde::Deserialize;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio::time::{interval, interval_at, Instant, MissedTickBehavior};
 
@@ -38,6 +43,14 @@ Options:
   --race-window-ms N            Cross-source timestamp tolerance (default: 5000)
   --redis-timeout-ms N          Per Redis connect/MGET timeout (default: 2000)
   --rest-timeout-ms N           Per REST request timeout (default: 15000)
+  --reference-fork-output PATH  Enable append-only v2 reconciliation JSONL
+  --reference-evidence-dir PATH Allowlisted marketdata evidence root
+  --reference-evidence-freshness-ms N
+                                Maximum source-gate age (default: 90000)
+  --reference-fork-max-pending N
+                                Bounded proof queue capacity (default: 16)
+  --reference-fork-max-scan-bytes N
+                                Maximum bytes read by one proof (default: 34359738368)
   --once                        Run exactly one round, then emit the final report
   -h, --help                    Show this help
 
@@ -47,8 +60,66 @@ Environment fallbacks:
   PM_VALIDATOR_EXCHANGE_FRESHNESS_MS, PM_VALIDATOR_PUBLICATION_FRESHNESS_MS,
   PM_VALIDATOR_FRESHNESS_MS (deprecated compatibility fallback),
   PM_VALIDATOR_RACE_WINDOW_MS,
-  PM_VALIDATOR_REDIS_TIMEOUT_MS, PM_VALIDATOR_REST_TIMEOUT_MS
+  PM_VALIDATOR_REDIS_TIMEOUT_MS, PM_VALIDATOR_REST_TIMEOUT_MS,
+  PM_VALIDATOR_REFERENCE_FORK_OUTPUT, PM_VALIDATOR_REFERENCE_EVIDENCE_DIR,
+  PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS, PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING,
+  PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES
 ";
+
+const DEFAULT_REFERENCE_EVIDENCE_FRESHNESS_MS: u64 = 90_000;
+const DEFAULT_REFERENCE_FORK_MAX_PENDING: u64 = 16;
+// The scanner is streaming and charges both acquisition and the independent stable-prefix reread.
+// A 24h raw run can exceed 2 GiB even though verifier heap use remains bounded.
+const DEFAULT_REFERENCE_FORK_MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+#[derive(Debug)]
+struct ReferenceForkCli {
+    output: PathBuf,
+    evidence_dir: PathBuf,
+    evidence_freshness: Duration,
+    max_pending: usize,
+    max_scan_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ReferenceProofJob {
+    candidate: ReferenceForkCandidate,
+    convergence: ReferenceForkConvergence,
+}
+
+#[derive(Debug)]
+struct ReferenceProofCompletion {
+    candidate_id: String,
+    result: Result<ReferenceForkProofResult, String>,
+}
+
+struct ReferenceForkRuntime {
+    writer: JsonlWriter<BufWriter<std::fs::File>>,
+    tracker: ReferenceForkTracker,
+    job_sender: Option<mpsc::Sender<ReferenceProofJob>>,
+    result_receiver: mpsc::UnboundedReceiver<ReferenceProofCompletion>,
+    worker: Option<JoinHandle<()>>,
+    open_candidates: BTreeSet<String>,
+    queued_candidates: BTreeSet<String>,
+    retained_convergences: BTreeMap<String, ReferenceForkConvergence>,
+    max_pending: usize,
+}
+
+fn retain_first_convergence<F>(
+    retained: &mut BTreeMap<String, ReferenceForkConvergence>,
+    candidate_id: &str,
+    build: F,
+) -> Option<ReferenceForkConvergence>
+where
+    F: FnOnce() -> Option<ReferenceForkConvergence>,
+{
+    if let Some(convergence) = retained.get(candidate_id) {
+        return Some(convergence.clone());
+    }
+    let convergence = build()?;
+    retained.insert(candidate_id.to_owned(), convergence.clone());
+    Some(convergence)
+}
 
 #[derive(Debug)]
 struct Cli {
@@ -64,6 +135,7 @@ struct Cli {
     race_window: Duration,
     redis_timeout: Duration,
     rest_timeout: Duration,
+    reference_fork: Option<ReferenceForkCli>,
     once: bool,
     legacy_freshness_used: bool,
 }
@@ -138,6 +210,379 @@ impl CatalogAssetReader {
     }
 }
 
+impl ReferenceForkRuntime {
+    fn new(
+        config: &ReferenceForkCli,
+        redis_url: &str,
+        redis_timeout: Duration,
+        source: &str,
+        run_id: &str,
+        started_at_ms: u64,
+    ) -> Result<Self, Box<dyn Error>> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&config.output)?;
+        let redis = RedisViewReaderClient::new(redis_url, redis_timeout)?;
+        let (job_sender, mut job_receiver) = mpsc::channel::<ReferenceProofJob>(config.max_pending);
+        let (result_sender, result_receiver) = mpsc::unbounded_channel();
+        let source = source.to_owned();
+        let evidence_root = config.evidence_dir.clone();
+        let max_scan_bytes = config.max_scan_bytes;
+        let gate_freshness_ms =
+            u64::try_from(config.evidence_freshness.as_millis()).unwrap_or(u64::MAX);
+        let worker = tokio::spawn(async move {
+            while let Some(job) = job_receiver.recv().await {
+                let candidate_id = job.candidate.candidate_id.clone();
+                let result = match reference_fork_observation(&job.candidate) {
+                    Ok(observation) => {
+                        let request = ReferenceForkProofRequest {
+                            source: source.clone(),
+                            evidence_root: evidence_root.clone(),
+                            max_scan_bytes,
+                            gate_freshness_ms,
+                            observation,
+                            convergence: job.convergence,
+                        };
+                        Ok(prove_reference_fork(&redis, request).await)
+                    }
+                    Err(error) => Err(error),
+                };
+                if result_sender
+                    .send(ReferenceProofCompletion {
+                        candidate_id,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            writer: JsonlWriter::new(BufWriter::new(file)),
+            tracker: ReferenceForkTracker::new(run_id, started_at_ms),
+            job_sender: Some(job_sender),
+            result_receiver,
+            worker: Some(worker),
+            open_candidates: BTreeSet::new(),
+            queued_candidates: BTreeSet::new(),
+            retained_convergences: BTreeMap::new(),
+            max_pending: config.max_pending,
+        })
+    }
+
+    fn observe_validation(
+        &mut self,
+        event: &ValidationEvent,
+        inspection: &ValidationInspection,
+    ) -> Result<(), Box<dyn Error>> {
+        let candidate =
+            match self
+                .tracker
+                .observe_validation(event, inspection, unix_timestamp_ms())
+            {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    eprintln!(
+                    "pm-validator: raw drift was not eligible for reference-fork proof: {error}"
+                );
+                    return Ok(());
+                }
+            };
+        let Some(candidate) = candidate else {
+            return Ok(());
+        };
+        self.writer.write_record(&candidate)?;
+        if self.open_candidates.len() >= self.max_pending {
+            self.record_terminal(
+                &candidate.candidate_id,
+                ReferenceForkStatus::Unresolved,
+                vec!["pending_capacity_exceeded".to_owned()],
+                None,
+            )?;
+        } else {
+            self.open_candidates.insert(candidate.candidate_id);
+        }
+        Ok(())
+    }
+
+    fn queue_convergences(
+        &mut self,
+        event: &ValidationEvent,
+        inspection: &ValidationInspection,
+    ) -> Result<(), Box<dyn Error>> {
+        let candidates = self
+            .tracker
+            .pending_candidates_for_asset(&inspection.outcome.asset_id);
+        let mut worker_closed = Vec::new();
+        for candidate in candidates {
+            if !self.open_candidates.contains(&candidate.candidate_id)
+                || self.queued_candidates.contains(&candidate.candidate_id)
+            {
+                continue;
+            }
+            let Some(convergence) = retain_first_convergence(
+                &mut self.retained_convergences,
+                &candidate.candidate_id,
+                || reference_fork_convergence(&candidate, event, inspection),
+            ) else {
+                continue;
+            };
+            let Some(sender) = self.job_sender.as_ref() else {
+                worker_closed.push(candidate.candidate_id);
+                continue;
+            };
+            match sender.try_send(ReferenceProofJob {
+                candidate: candidate.clone(),
+                convergence,
+            }) {
+                Ok(()) => {
+                    self.queued_candidates.insert(candidate.candidate_id);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Keep the candidate Pending. A later exact observation retries without
+                    // blocking the validator round or weakening acceptance.
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    worker_closed.push(candidate.candidate_id);
+                }
+            }
+        }
+        for candidate_id in worker_closed {
+            self.record_terminal(
+                &candidate_id,
+                ReferenceForkStatus::Unresolved,
+                vec!["proof_worker_closed".to_owned()],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn drain_results(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Ok(completion) = self.result_receiver.try_recv() {
+            self.queued_candidates.remove(&completion.candidate_id);
+            if !self.open_candidates.contains(&completion.candidate_id) {
+                continue;
+            }
+            match completion.result {
+                Ok(ReferenceForkProofResult::Verification(
+                    ReferenceForkVerification::Reconciled(proof),
+                )) => self.record_terminal(
+                    &completion.candidate_id,
+                    ReferenceForkStatus::Reconciled,
+                    vec!["independent_reference_fork_proof".to_owned()],
+                    Some(*proof),
+                )?,
+                Ok(ReferenceForkProofResult::Verification(
+                    ReferenceForkVerification::Unresolved { reasons },
+                )) => {
+                    let reason_codes = reasons
+                        .iter()
+                        .map(|reason| reason.code().to_owned())
+                        .collect::<Vec<_>>();
+                    if reasons
+                        .iter()
+                        .any(|reason| proof_reason_is_invalid(*reason))
+                    {
+                        self.record_terminal(
+                            &completion.candidate_id,
+                            ReferenceForkStatus::Invalid,
+                            reason_codes,
+                            None,
+                        )?;
+                    } else if reasons
+                        .iter()
+                        .any(|reason| proof_reason_is_irrecoverable(*reason))
+                    {
+                        self.record_terminal(
+                            &completion.candidate_id,
+                            ReferenceForkStatus::Unresolved,
+                            reason_codes,
+                            None,
+                        )?;
+                    } else {
+                        eprintln!(
+                            "pm-validator: reference-fork proof remains pending for {}: {}",
+                            completion.candidate_id,
+                            reason_codes.join(",")
+                        );
+                    }
+                }
+                Ok(ReferenceForkProofResult::Unresolved(error)) => {
+                    eprintln!(
+                        "pm-validator: reference-fork runtime proof remains pending for {}: {error}",
+                        completion.candidate_id
+                    );
+                }
+                Err(error) => self.record_terminal(
+                    &completion.candidate_id,
+                    ReferenceForkStatus::Invalid,
+                    vec![format!("invalid_proof_job:{error}")],
+                    None,
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    fn record_terminal(
+        &mut self,
+        candidate_id: &str,
+        status: ReferenceForkStatus,
+        reason_codes: Vec<String>,
+        proof: Option<pm_validator::ReferenceForkProof>,
+    ) -> Result<(), Box<dyn Error>> {
+        let reconciliation = self.tracker.record_reconciliation(
+            candidate_id,
+            unix_timestamp_ms(),
+            status,
+            reason_codes,
+            proof,
+        )?;
+        self.writer.write_record(&reconciliation)?;
+        self.open_candidates.remove(candidate_id);
+        self.queued_candidates.remove(candidate_id);
+        self.retained_convergences.remove(candidate_id);
+        Ok(())
+    }
+
+    fn write_summary(&mut self, raw: &SummaryReport) -> Result<(), Box<dyn Error>> {
+        let summary = self.tracker.summary(raw, unix_timestamp_ms());
+        self.writer.write_record(&summary)?;
+        Ok(())
+    }
+
+    async fn stop_worker(&mut self) -> Result<(), Box<dyn Error>> {
+        self.job_sender.take();
+        if let Some(worker) = self.worker.take() {
+            if let Err(error) = worker.await {
+                eprintln!("pm-validator: reference-fork proof worker failed: {error}");
+            }
+        }
+        self.drain_results()?;
+        for candidate_id in self.open_candidates.iter().cloned().collect::<Vec<_>>() {
+            self.record_terminal(
+                &candidate_id,
+                ReferenceForkStatus::Unresolved,
+                vec!["validator_stopped_before_proof_completed".to_owned()],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn reference_fork_observation(
+    candidate: &ReferenceForkCandidate,
+) -> Result<ReferenceForkObservation, String> {
+    let snapshot = candidate
+        .inspection
+        .view_snapshot
+        .as_ref()
+        .ok_or_else(|| "candidate snapshot is absent".to_owned())?;
+    let rest_book = candidate
+        .inspection
+        .rest_book
+        .as_ref()
+        .ok_or_else(|| "candidate REST book is absent".to_owned())?;
+    Ok(ReferenceForkObservation {
+        asset_id: candidate.asset_id.clone(),
+        condition_id: candidate.condition_id.clone(),
+        checked_at_ms: candidate.inspection.outcome.checked_at_ms,
+        ws_timestamp: candidate.exchange_timestamp.clone(),
+        ws_hash: snapshot.last_verified_hash.clone(),
+        view_version: candidate
+            .inspection
+            .outcome
+            .view_version
+            .ok_or_else(|| "candidate view version is absent".to_owned())?,
+        rest_book: rest_book.clone(),
+    })
+}
+
+fn reference_fork_convergence(
+    candidate: &ReferenceForkCandidate,
+    event: &ValidationEvent,
+    inspection: &ValidationInspection,
+) -> Option<ReferenceForkConvergence> {
+    if event.record_type != "validation"
+        || event.run_id != candidate.run_id
+        || event.event_id.is_empty()
+        || event.sequence <= candidate.original_sequence
+        || event.round <= candidate.original_round
+        || event.outcome != inspection.outcome
+        || inspection.outcome.verdict != pm_validator::Verdict::Exact
+        || inspection.outcome.content_comparison != pm_validator::ContentComparison::Exact
+        || !inspection.view_snapshot_trusted
+        || !inspection.rest_book_trusted
+        || inspection.outcome.asset_id != candidate.asset_id
+        || inspection.outcome.hashes.all_three_match != Some(true)
+    {
+        return None;
+    }
+    let top = inspection.view_top.as_ref()?;
+    let snapshot = inspection.view_snapshot.as_ref()?;
+    let rest = inspection.rest_book.as_ref()?;
+    let timestamp = top.timestamp.as_deref()?;
+    if top.asset_id != candidate.asset_id
+        || snapshot.asset_id != candidate.asset_id
+        || rest.asset_id != candidate.asset_id
+        || top.condition_id != candidate.condition_id
+        || snapshot.condition_id != candidate.condition_id
+        || rest.market != candidate.condition_id
+        || timestamp != snapshot.timestamp
+        || timestamp != rest.timestamp
+        || top.last_verified_hash.as_deref() != Some(snapshot.last_verified_hash.as_str())
+        || snapshot.last_verified_hash != rest.hash
+        || compare_decimal_timestamps(timestamp, &candidate.exchange_timestamp)
+            != Some(std::cmp::Ordering::Greater)
+    {
+        return None;
+    }
+    Some(ReferenceForkConvergence {
+        validation_event_id: event.event_id.clone(),
+        validation_sequence: event.sequence,
+        validation_round: event.round,
+        checked_at_ms: inspection.outcome.checked_at_ms,
+        view_version: inspection.outcome.view_version?,
+        rest_book: rest.clone(),
+    })
+}
+
+fn compare_decimal_timestamps(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    Some(left.parse::<u128>().ok()?.cmp(&right.parse::<u128>().ok()?))
+}
+
+fn proof_reason_is_invalid(reason: ReconciliationFailureReason) -> bool {
+    matches!(
+        reason,
+        ReconciliationFailureReason::ReplayFailed
+            | ReconciliationFailureReason::ReplayStateMismatch
+            | ReconciliationFailureReason::CandidateNotFound
+            | ReconciliationFailureReason::CandidateNotSelfVerified
+            | ReconciliationFailureReason::RestNotSelfVerified
+            | ReconciliationFailureReason::NotSameTimestampMismatch
+            | ReconciliationFailureReason::IntraBatchPrefix
+    )
+}
+
+fn proof_reason_is_irrecoverable(reason: ReconciliationFailureReason) -> bool {
+    matches!(
+        reason,
+        ReconciliationFailureReason::UnsupportedSchema
+            | ReconciliationFailureReason::RawIndexInvalid
+            | ReconciliationFailureReason::RawDigestMismatch
+            | ReconciliationFailureReason::RawMappingMissing
+            | ReconciliationFailureReason::JournalInvalid
+            | ReconciliationFailureReason::JournalGap
+            | ReconciliationFailureReason::JournalBarrier
+            | ReconciliationFailureReason::JournalContinuityMismatch
+            | ReconciliationFailureReason::PrefixEvidenceTruncated
+    )
+}
+
 fn decode_catalog_assets(
     source: &str,
     publication_freshness_ms: u64,
@@ -210,6 +655,29 @@ impl Cli {
             env_millis(&mut read_env, "PM_VALIDATOR_REDIS_TIMEOUT_MS", 2_000)?;
         let mut rest_timeout_ms =
             env_millis(&mut read_env, "PM_VALIDATOR_REST_TIMEOUT_MS", 15_000)?;
+        let mut reference_fork_output =
+            env_optional(&mut read_env, "PM_VALIDATOR_REFERENCE_FORK_OUTPUT")?
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from);
+        let mut reference_evidence_dir =
+            env_optional(&mut read_env, "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR")?
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from);
+        let mut reference_evidence_freshness_ms = env_millis(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS",
+            DEFAULT_REFERENCE_EVIDENCE_FRESHNESS_MS,
+        )?;
+        let mut reference_fork_max_pending = env_u64(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING",
+            DEFAULT_REFERENCE_FORK_MAX_PENDING,
+        )?;
+        let mut reference_fork_max_scan_bytes = env_u64(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES",
+            DEFAULT_REFERENCE_FORK_MAX_SCAN_BYTES,
+        )?;
         let mut legacy_freshness_cli = None;
         let mut exchange_freshness_cli = None;
         let mut publication_freshness_cli = None;
@@ -285,6 +753,32 @@ impl Cli {
                     rest_timeout_ms =
                         parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
                 }
+                "--reference-fork-output" => {
+                    reference_fork_output = Some(PathBuf::from(option_value(
+                        inline_value,
+                        &mut arguments,
+                        flag,
+                    )?));
+                }
+                "--reference-evidence-dir" => {
+                    reference_evidence_dir = Some(PathBuf::from(option_value(
+                        inline_value,
+                        &mut arguments,
+                        flag,
+                    )?));
+                }
+                "--reference-evidence-freshness-ms" => {
+                    reference_evidence_freshness_ms =
+                        parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
+                "--reference-fork-max-pending" => {
+                    reference_fork_max_pending =
+                        parse_u64(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
+                "--reference-fork-max-scan-bytes" => {
+                    reference_fork_max_scan_bytes =
+                        parse_u64(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
                 _ => return Err(format!("unknown option: {argument}")),
             }
         }
@@ -319,6 +813,46 @@ impl Cli {
         if output.as_os_str().is_empty() {
             return Err("--output must not be empty".to_owned());
         }
+        let reference_fork = match reference_fork_output {
+            Some(reference_output) => {
+                if catalog_source.is_none() {
+                    return Err(
+                        "reference-fork reconciliation requires --catalog-source".to_owned()
+                    );
+                }
+                if reference_output.as_os_str().is_empty() {
+                    return Err("--reference-fork-output must not be empty".to_owned());
+                }
+                if reference_output == output {
+                    return Err("--reference-fork-output must differ from --output".to_owned());
+                }
+                let evidence_dir = reference_evidence_dir.ok_or_else(|| {
+                    "--reference-evidence-dir is required when reconciliation is enabled".to_owned()
+                })?;
+                if !evidence_dir.is_absolute() {
+                    return Err("--reference-evidence-dir must be absolute".to_owned());
+                }
+                if reference_fork_max_pending == 0 {
+                    return Err("--reference-fork-max-pending must be greater than zero".to_owned());
+                }
+                if reference_fork_max_scan_bytes == 0 {
+                    return Err(
+                        "--reference-fork-max-scan-bytes must be greater than zero".to_owned()
+                    );
+                }
+                let max_pending = usize::try_from(reference_fork_max_pending).map_err(|_| {
+                    "--reference-fork-max-pending does not fit this platform".to_owned()
+                })?;
+                Some(ReferenceForkCli {
+                    output: reference_output,
+                    evidence_dir,
+                    evidence_freshness: Duration::from_millis(reference_evidence_freshness_ms),
+                    max_pending,
+                    max_scan_bytes: reference_fork_max_scan_bytes,
+                })
+            }
+            None => None,
+        };
         let (exchange_freshness_ms, exchange_used_legacy) = resolve_freshness_dimension(
             exchange_freshness_cli,
             legacy_freshness_cli,
@@ -347,6 +881,7 @@ impl Cli {
             race_window: Duration::from_millis(race_window_ms),
             redis_timeout: Duration::from_millis(redis_timeout_ms),
             rest_timeout: Duration::from_millis(rest_timeout_ms),
+            reference_fork,
             once,
             legacy_freshness_used: exchange_used_legacy || publication_used_legacy,
         })))
@@ -420,7 +955,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut jsonl = JsonlWriter::new(BufWriter::new(file));
     let started_at_ms = unix_timestamp_ms();
     let run_id = format!("{started_at_ms}-{}", std::process::id());
-    let mut history = HistoryTracker::new(run_id, started_at_ms);
+    let mut history = HistoryTracker::new(run_id.clone(), started_at_ms);
+    let mut reference_fork = cli
+        .reference_fork
+        .as_ref()
+        .map(|config| {
+            ReferenceForkRuntime::new(
+                config,
+                &cli.redis_url,
+                cli.redis_timeout,
+                cli.catalog_source
+                    .as_deref()
+                    .expect("reference-fork mode requires catalog source"),
+                &run_id,
+                started_at_ms,
+            )
+        })
+        .transpose()?;
     let mut rounds_completed = 0_u64;
 
     let mut validation_tick = interval(cli.interval);
@@ -458,9 +1009,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     catalog_refresh_succeeded,
                 );
                 for asset_id in &expected_assets {
-                    let outcome = validator.validate_asset(asset_id).await;
-                    let event = history.record(round, outcome);
+                    let inspection = validator.inspect_asset(asset_id).await;
+                    let event = history.record(round, inspection.outcome.clone());
                     jsonl.write_record(&event)?;
+                    if let Some(reference) = reference_fork.as_mut() {
+                        reference.observe_validation(&event, &inspection)?;
+                        reference.queue_convergences(&event, &inspection)?;
+                        reference.drain_results()?;
+                    }
                 }
                 let _ = history.complete_round(round, unix_timestamp_ms());
                 rounds_completed = round;
@@ -473,6 +1029,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     ReportKind::Periodic,
                 );
                 jsonl.write_record(&report)?;
+                if let Some(reference) = reference_fork.as_mut() {
+                    reference.drain_results()?;
+                    reference.write_summary(&report)?;
+                }
                 write_summary_stdout(&report)?;
             }
             _ = summary_tick.tick() => {
@@ -482,13 +1042,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     ReportKind::Periodic,
                 );
                 jsonl.write_record(&report)?;
+                if let Some(reference) = reference_fork.as_mut() {
+                    reference.drain_results()?;
+                    reference.write_summary(&report)?;
+                }
                 write_summary_stdout(&report)?;
             }
         }
     }
 
+    if let Some(reference) = reference_fork.as_mut() {
+        reference.stop_worker().await?;
+    }
     let final_report = history.summary(unix_timestamp_ms(), rounds_completed, ReportKind::Final);
     jsonl.write_record(&final_report)?;
+    if let Some(reference) = reference_fork.as_mut() {
+        reference.write_summary(&final_report)?;
+    }
     write_summary_stdout(&final_report)?;
     Ok(())
 }
@@ -650,6 +1220,44 @@ mod tests {
         }
     }
 
+    fn test_convergence(event_id: &str, checked_at_ms: u64) -> ReferenceForkConvergence {
+        ReferenceForkConvergence {
+            validation_event_id: event_id.to_owned(),
+            validation_sequence: checked_at_ms,
+            validation_round: checked_at_ms,
+            checked_at_ms,
+            view_version: checked_at_ms,
+            rest_book: serde_json::from_value(serde_json::json!({
+                "market": "condition-a",
+                "asset_id": "asset-a",
+                "timestamp": checked_at_ms.to_string(),
+                "hash": "hash",
+                "bids": [],
+                "asks": [],
+                "min_order_size": "1",
+                "tick_size": "0.01",
+                "neg_risk": false,
+                "last_trade_price": null
+            }))
+            .expect("test convergence book"),
+        }
+    }
+
+    #[test]
+    fn proof_retries_retain_the_first_exact_convergence() {
+        let mut retained = BTreeMap::new();
+        let first = test_convergence("first", 10);
+        let later = test_convergence("later", 20);
+
+        let selected = retain_first_convergence(&mut retained, "candidate", || Some(first.clone()))
+            .expect("first convergence retained");
+        assert_eq!(selected.validation_event_id, "first");
+        let selected = retain_first_convergence(&mut retained, "candidate", || Some(later))
+            .expect("retained convergence reused");
+        assert_eq!(selected.validation_event_id, first.validation_event_id);
+        assert_eq!(retained.len(), 1);
+    }
+
     #[test]
     fn split_freshness_defaults_match_validator_contract() {
         let cli = parse_cli(&["--asset", "asset-1"], &[]).unwrap();
@@ -752,6 +1360,109 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn reference_fork_mode_is_explicit_bounded_and_catalog_scoped() {
+        let cli = parse_cli(
+            &[],
+            &[
+                ("PM_VALIDATOR_CATALOG_SOURCE", "crypto-hourly"),
+                (
+                    "PM_VALIDATOR_REFERENCE_FORK_OUTPUT",
+                    "/tmp/reference-fork.jsonl",
+                ),
+                (
+                    "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR",
+                    "/var/lib/pm-reference-evidence",
+                ),
+                ("PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS", "80000"),
+                ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING", "7"),
+                ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES", "123456"),
+            ],
+        )
+        .unwrap();
+        let reference = cli.reference_fork.unwrap();
+        assert_eq!(reference.output, PathBuf::from("/tmp/reference-fork.jsonl"));
+        assert_eq!(
+            reference.evidence_dir,
+            PathBuf::from("/var/lib/pm-reference-evidence")
+        );
+        assert_eq!(reference.evidence_freshness, Duration::from_millis(80_000));
+        assert_eq!(reference.max_pending, 7);
+        assert_eq!(reference.max_scan_bytes, 123_456);
+    }
+
+    #[test]
+    fn reference_fork_mode_rejects_unsafe_or_ambiguous_configuration() {
+        let base = [
+            ("PM_VALIDATOR_CATALOG_SOURCE", "crypto-hourly"),
+            (
+                "PM_VALIDATOR_REFERENCE_FORK_OUTPUT",
+                "/tmp/reference-fork.jsonl",
+            ),
+        ];
+        let error = parse_cli(&[], &base).unwrap_err();
+        assert!(error.contains("reference-evidence-dir"), "{error}");
+
+        let error = parse_cli(
+            &[],
+            &[
+                base[0],
+                base[1],
+                ("PM_VALIDATOR_REFERENCE_EVIDENCE_DIR", "relative/path"),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("must be absolute"), "{error}");
+
+        let error = parse_cli(
+            &["--asset", "asset-1"],
+            &[
+                base[1],
+                (
+                    "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR",
+                    "/var/lib/pm-reference-evidence",
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("requires --catalog-source"), "{error}");
+
+        let error = parse_cli(
+            &[],
+            &[
+                base[0],
+                ("PM_VALIDATOR_OUTPUT", "/tmp/reference-fork.jsonl"),
+                base[1],
+                (
+                    "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR",
+                    "/var/lib/pm-reference-evidence",
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("must differ"), "{error}");
+
+        for (name, value) in [
+            ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING", "0"),
+            ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES", "0"),
+        ] {
+            let error = parse_cli(
+                &[],
+                &[
+                    base[0],
+                    base[1],
+                    (
+                        "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR",
+                        "/var/lib/pm-reference-evidence",
+                    ),
+                    (name, value),
+                ],
+            )
+            .unwrap_err();
+            assert!(error.contains("greater than zero"), "{error}");
+        }
     }
 
     #[test]

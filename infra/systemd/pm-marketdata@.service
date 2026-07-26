@@ -8,12 +8,14 @@ StartLimitBurst=5
 [Service]
 Type=simple
 DynamicUser=yes
+SupplementaryGroups=pm-reference-audit
 StateDirectory=pm-marketdata
 WorkingDirectory=/var/lib/pm-marketdata
 EnvironmentFile=/etc/pm-marketdata/%i.env
 # The instance name is authoritative: crypto-hourly or daily-temperature.
 Environment=PM_MD_SOURCE=%i
 ExecStart=/usr/local/bin/pm-marketdata
+ReadWritePaths=/var/lib/pm-reference-evidence
 
 Restart=on-failure
 RestartSec=10s
@@ -23,7 +25,9 @@ KillSignal=SIGTERM
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=pm-marketdata-%i
-UMask=0027
+# Evidence files inherit pm-reference-audit from the setgid root. Keep group write so a later
+# DynamicUser allocation can reopen the append-only raw/index/journal files after restart.
+UMask=0007
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

@@ -365,7 +365,8 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         shared_books.clone(),
         shared_connection_state.clone(),
     )
-    .with_metrics(metrics.clone());
+    .with_metrics(metrics.clone())
+    .with_ingress_status(recorder.status());
     if let Some(publisher) = publisher_handle.as_ref() {
         target_refresh_worker = target_refresh_worker.with_redis_publisher(publisher.clone());
     }

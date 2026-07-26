@@ -23,8 +23,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
 use crate::metrics::MetricsHandle;
 use crate::reference_evidence::{
-    ensure_jsonl_append_boundary, ensure_run_id_unused, new_evidence_run_id, RawRecordingReceipt,
-    RawRecordingStatus, REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    ensure_jsonl_append_boundary, ensure_run_id_unused, new_evidence_run_id, RawIngressGuard,
+    RawRecordingReceipt, RawRecordingStatus, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 
 use super::book_set::{BookSet, BookSetError, BookSetUpdate};
@@ -56,6 +56,11 @@ pub trait RecordingHook: Send {
         line: RecordingLine,
     ) -> Result<Option<RawRecordingReceipt>, RecordingHookError> {
         self.try_record(line).map(|()| None)
+    }
+
+    /// Starts a source ingress interval when this hook owns the durable recorder.
+    fn begin_ingress(&self) -> RawIngressGuard {
+        RawIngressGuard::noop()
     }
 }
 
@@ -323,6 +328,10 @@ impl RecordingHook for AsyncJsonlRecorder {
         *next_raw_record_id = raw_record_id;
         self.status.record_accepted(raw_record_id);
         Ok(Some(receipt))
+    }
+
+    fn begin_ingress(&self) -> RawIngressGuard {
+        self.status.ingress_guard()
     }
 }
 
@@ -805,6 +814,7 @@ where
             if self.protocol.books().is_empty() {
                 match commands.recv().await {
                     Some(WsCommand::ApplySubscriptionDiff(diff)) => {
+                        let _ingress = self.recording.begin_ingress();
                         self.protocol.apply_subscription_diff(&diff)?;
                         continue;
                     }
@@ -814,11 +824,15 @@ where
 
             let endpoint = self.config.endpoint.clone();
             if let Err(error) = self.transport.connect(&endpoint).await {
-                let delay = self
-                    .protocol
-                    .on_disconnected(self.clock.monotonic_duration());
-                self.publish_connection_health();
-                self.flush_resync_requests();
+                let delay = {
+                    let _ingress = self.recording.begin_ingress();
+                    let delay = self
+                        .protocol
+                        .on_disconnected(self.clock.monotonic_duration());
+                    self.publish_connection_health();
+                    self.flush_resync_requests();
+                    delay
+                };
                 tracing::warn!(
                     component = "market_ws",
                     source = "clob_market",
@@ -832,7 +846,9 @@ where
                 }
                 continue;
             }
+            let _ingress = self.recording.begin_ingress();
             self.protocol.on_connected(self.clock.monotonic_duration());
+            drop(_ingress);
             self.publish_connection_health();
 
             let subscription = initial_subscription_message(
@@ -844,11 +860,15 @@ where
                 .send(OutboundMessage::Text(subscription))
                 .await
             {
-                let delay = self
-                    .protocol
-                    .on_disconnected(self.clock.monotonic_duration());
-                self.publish_connection_health();
-                self.flush_resync_requests();
+                let delay = {
+                    let _ingress = self.recording.begin_ingress();
+                    let delay = self
+                        .protocol
+                        .on_disconnected(self.clock.monotonic_duration());
+                    self.publish_connection_health();
+                    self.flush_resync_requests();
+                    delay
+                };
                 tracing::warn!(
                     component = "market_ws",
                     source = "clob_market",
@@ -862,27 +882,35 @@ where
                 }
                 continue;
             }
+            let _ingress = self.recording.begin_ingress();
             self.protocol
                 .on_subscribe_success(self.clock.monotonic_duration());
+            drop(_ingress);
             self.publish_connection_health();
 
             match self.run_connected(commands).await? {
                 ConnectedExit::Disconnected => {
-                    let delay = self
-                        .protocol
-                        .on_disconnected(self.clock.monotonic_duration());
-                    self.publish_connection_health();
-                    self.flush_resync_requests();
+                    let delay = {
+                        let _ingress = self.recording.begin_ingress();
+                        let delay = self
+                            .protocol
+                            .on_disconnected(self.clock.monotonic_duration());
+                        self.publish_connection_health();
+                        self.flush_resync_requests();
+                        delay
+                    };
                     if self.wait_for_retry(delay, commands).await? == RetryWait::Shutdown {
                         return Ok(());
                     }
                 }
                 ConnectedExit::NoSubscriptions => {
+                    let _ingress = self.recording.begin_ingress();
                     self.protocol
                         .on_intentional_disconnect(self.clock.monotonic_duration());
                     self.publish_connection_health();
                 }
                 ConnectedExit::Shutdown => {
+                    let _ingress = self.recording.begin_ingress();
                     self.protocol
                         .on_intentional_disconnect(self.clock.monotonic_duration());
                     self.publish_connection_health();
@@ -910,6 +938,7 @@ where
             tokio::select! {
                 _ = &mut stable_timer, if !stability_observed => {
                     stability_observed = true;
+                    let _ingress = self.recording.begin_ingress();
                     let _ = self
                         .protocol
                         .observe_connection_alive(self.clock.monotonic_duration());
@@ -918,7 +947,10 @@ where
                 command = commands.recv() => {
                     match command {
                         Some(WsCommand::ApplySubscriptionDiff(diff)) => {
-                            let update = self.protocol.apply_subscription_diff(&diff)?;
+                            let update = {
+                                let _ingress = self.recording.begin_ingress();
+                                self.protocol.apply_subscription_diff(&diff)?
+                            };
                             if self.send_subscription_update(update).await.is_err() {
                                 return Ok(ConnectedExit::Disconnected);
                             }
@@ -970,6 +1002,7 @@ where
                     }
                 }
                 _ = batch_finalizer.tick() => {
+                    let _ingress = self.recording.begin_ingress();
                     let _ = self
                         .protocol
                         .finalize_quiet_batches(self.config.batch_finalize_after);
@@ -991,6 +1024,7 @@ where
             )
             .map_err(|error| TransportError::new(error.to_string()))?;
             self.transport.send(OutboundMessage::Text(message)).await?;
+            let _ingress = self.recording.begin_ingress();
             self.protocol.on_subscription_update_success();
         }
         if !update.added_assets.is_empty() {
@@ -1001,6 +1035,7 @@ where
             )
             .map_err(|error| TransportError::new(error.to_string()))?;
             self.transport.send(OutboundMessage::Text(message)).await?;
+            let _ingress = self.recording.begin_ingress();
             self.protocol.on_subscription_update_success();
         }
         Ok(())
@@ -1036,6 +1071,7 @@ where
                 match String::from_utf8(bytes) {
                     Ok(text) => self.process_market_text(&text),
                     Err(_) => {
+                        let _ingress = self.recording.begin_ingress();
                         let _ = self
                             .protocol
                             .handle_unsupported_transport_message("non_utf8_binary");
@@ -1058,6 +1094,7 @@ where
             }
             InboundMessage::Close => Ok(true),
             InboundMessage::Other(label) => {
+                let _ingress = self.recording.begin_ingress();
                 let _ = self.protocol.handle_unsupported_transport_message(&label);
                 self.flush_resync_requests();
                 Ok(false)
@@ -1066,6 +1103,9 @@ where
     }
 
     fn process_market_text(&mut self, raw: &str) {
+        // The fence spans receive timestamp capture, raw acceptance, live apply, and causal
+        // journal acceptance. Publisher snapshots taken across a preemption window are withheld.
+        let _ingress = self.recording.begin_ingress();
         let (socket_receive_mono_us, recv_ts_us) = self.clock.capture_receive();
         let parsed = serde_json::from_str::<Value>(raw);
         let decode_complete_mono_us = self.clock.monotonic_us();
@@ -1157,6 +1197,7 @@ where
                 command = commands.recv() => {
                     match command {
                         Some(WsCommand::ApplySubscriptionDiff(diff)) => {
+                            let _ingress = self.recording.begin_ingress();
                             self.protocol.apply_subscription_diff(&diff)?;
                         }
                         Some(WsCommand::Shutdown) | None => return Ok(RetryWait::Shutdown),

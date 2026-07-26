@@ -18,7 +18,9 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::metrics::{MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
-use crate::reference_evidence::{ReferenceBookState, ReferenceMutationSource};
+use crate::reference_evidence::{
+    RawIngressGuard, RawRecordingStatus, ReferenceBookState, ReferenceMutationSource,
+};
 use crate::ws::{
     initial_subscription_message, SharedBookSet, SharedConnectionState, SubscriptionOptions,
     TargetRefreshRequest, DEFAULT_MARKET_WS_ENDPOINT,
@@ -223,6 +225,7 @@ pub struct TargetRefreshWorker<C> {
     connection_state: SharedConnectionState,
     metrics: MetricsHandle,
     redis_publisher: Option<RedisPublisherHandle>,
+    ingress_status: Option<RawRecordingStatus>,
     pacer: Arc<StartPacer>,
     max_concurrency: usize,
     deadline: Duration,
@@ -242,6 +245,7 @@ where
             connection_state,
             metrics: MetricsRegistry::default().handle(),
             redis_publisher: None,
+            ingress_status: None,
             pacer: Arc::new(StartPacer::new(DEFAULT_TARGET_REFRESH_START_SPACING)),
             max_concurrency: DEFAULT_TARGET_REFRESH_MAX_CONCURRENCY,
             deadline: DEFAULT_TARGET_REFRESH_DEADLINE,
@@ -260,6 +264,13 @@ where
     #[must_use]
     pub fn with_redis_publisher(mut self, publisher: RedisPublisherHandle) -> Self {
         self.redis_publisher = Some(publisher);
+        self
+    }
+
+    /// Holds the raw-ingress fence across each isolated authority request and commit decision.
+    #[must_use]
+    pub fn with_ingress_status(mut self, status: RawRecordingStatus) -> Self {
+        self.ingress_status = Some(status);
         self
     }
 
@@ -289,8 +300,13 @@ where
     {
         type Job = Pin<
             Box<
-                dyn Future<Output = (TargetRefreshRequest, Result<BookEvent, TargetRefreshError>)>
-                    + Send,
+                dyn Future<
+                        Output = (
+                            TargetRefreshRequest,
+                            Result<BookEvent, TargetRefreshError>,
+                            RawIngressGuard,
+                        ),
+                    > + Send,
             >,
         >;
 
@@ -364,8 +380,12 @@ where
                     let client = Arc::clone(&self.client);
                     let pacer = Arc::clone(&self.pacer);
                     let deadline = self.deadline;
+                    let ingress_status = self.ingress_status.clone();
                     jobs.push(Box::pin(async move {
                         pacer.acquire().await;
+                        let ingress = ingress_status
+                            .as_ref()
+                            .map_or_else(RawIngressGuard::noop, RawRecordingStatus::ingress_guard);
                         let result = timeout(
                             deadline,
                             client.fetch_snapshot(&request.asset_id, &request.market),
@@ -373,10 +393,10 @@ where
                         .await
                         .map_err(|_| TargetRefreshError::Deadline)
                         .and_then(|result| result);
-                        (request, result)
+                        (request, result, ingress)
                     }));
                 }
-                Some((request, result)) = jobs.next(), if !jobs.is_empty() => {
+                Some((request, result, ingress)) = jobs.next(), if !jobs.is_empty() => {
                     active_requests.remove(&request.asset_id);
                     match result {
                         Ok(snapshot) => {
@@ -401,6 +421,7 @@ where
                             record_delivery_failed(&self.metrics, &request, &error.to_string());
                         }
                     }
+                    drop(ingress);
                     if let Some(deferred) = deferred_requests.remove(&request.asset_id) {
                         match preflight(
                             &self.books,
@@ -418,8 +439,13 @@ where
                                 let client = Arc::clone(&self.client);
                                 let pacer = Arc::clone(&self.pacer);
                                 let deadline = self.deadline;
+                                let ingress_status = self.ingress_status.clone();
                                 jobs.push(Box::pin(async move {
                                     pacer.acquire().await;
+                                    let ingress = ingress_status.as_ref().map_or_else(
+                                        RawIngressGuard::noop,
+                                        RawRecordingStatus::ingress_guard,
+                                    );
                                     let result = timeout(
                                         deadline,
                                         client.fetch_snapshot(&deferred.asset_id, &deferred.market),
@@ -427,7 +453,7 @@ where
                                     .await
                                     .map_err(|_| TargetRefreshError::Deadline)
                                     .and_then(|result| result);
-                                    (deferred, result)
+                                    (deferred, result, ingress)
                                 }));
                             }
                             Err(reason) => {

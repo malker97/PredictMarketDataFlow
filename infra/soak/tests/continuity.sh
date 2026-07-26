@@ -21,6 +21,7 @@ BOUND_AT_MS=1784901600000
 PROOF_FILE="$TEST_TMP/proof.json"
 BREACH_FILE="$TEST_TMP/breach.json"
 VALIDATION_FILE="$TEST_TMP/validation.jsonl"
+REFERENCE_FILE="$TEST_TMP/reference-fork.jsonl"
 VERDICT_FILE="$TEST_TMP/verdict.txt"
 HEALTH_FILE="$TEST_TMP/health.jsonl"
 NOW_MS=$(($(date +%s) * 1000))
@@ -35,7 +36,8 @@ jq -cn \
     --argjson generated_at_ms "$NOW_MS" \
     --argjson round_started_at_ms "$((NOW_MS - 2000))" \
     --argjson round_completed_at_ms "$((NOW_MS - 500))" \
-    '{record_type: "summary", generated_at_ms: $generated_at_ms,
+    '{record_type: "summary", report_kind: "PERIODIC",
+      generated_at_ms: $generated_at_ms,
       started_at_ms: 1784901161061, run_id: $run_id, total_checks: 1,
       rounds_completed: 1,
       counts: {exact: 1, reference_stale: 0, drift: 0, view_dirty: 0,
@@ -55,6 +57,27 @@ jq -cn \
         reference_stale_asset_ids: [], mismatch_asset_ids: [],
         duplicate_asset_ids: []
       }}' >> "$VALIDATION_FILE"
+jq -cn \
+    --arg run_id "1784901161061-33098" \
+    --argjson generated_at_ms "$NOW_MS" \
+    '{record_type: "reference_fork_summary", schema_version: 2,
+      report_kind: "PERIODIC", run_id: $run_id,
+      started_at_ms: 1784901161061,
+      generated_at_ms: $generated_at_ms,
+      raw_summary_generated_at_ms: $generated_at_ms,
+      counts: {candidates: 0, reconciled: 0, pending: 0,
+               invalid: 0, unresolved: 0},
+      acceptance_v2: {
+        criterion: "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved",
+        raw_non_resync_true_drift_count: 0,
+        reconciled_reference_fork_count: 0,
+        effective_non_resync_true_drift_count: 0,
+        pending_reference_fork_count: 0,
+        invalid_reference_fork_count: 0,
+        unresolved_reference_fork_count: 0,
+        raw_summary_bound: true,
+        pass: true
+      }}' > "$REFERENCE_FILE"
 
 write_proof() {
     jq -n \
@@ -104,6 +127,7 @@ run_verdict() {
     env \
         SOAK_TEST_MODE=1 \
         SOAK_VALIDATION_FILE="$VALIDATION_FILE" \
+        SOAK_REFERENCE_FORK_FILE="$REFERENCE_FILE" \
         SOAK_VERDICT_FILE="$VERDICT_FILE" \
         SOAK_START_OVERRIDE="$START" \
         SOAK_EXPECTED_RUN_ID="1784901161061-33098" \
@@ -133,6 +157,7 @@ run_verdict_with_failed_journal() {
     env \
         SOAK_TEST_MODE=1 \
         SOAK_VALIDATION_FILE="$VALIDATION_FILE" \
+        SOAK_REFERENCE_FORK_FILE="$REFERENCE_FILE" \
         SOAK_VERDICT_FILE="$VERDICT_FILE" \
         SOAK_START_OVERRIDE="$START" \
         SOAK_EXPECTED_RUN_ID="1784901161061-33098" \
@@ -213,6 +238,513 @@ assert_lacks_reason marketdata_restart_count_changed
 assert_lacks_reason marketdata_binary_hash_changed
 assert_lacks_reason daily_temperature_ran_during_window
 
+BASE_VALIDATION_FILE="$TEST_TMP/base-validation.jsonl"
+BASE_REFERENCE_FILE="$TEST_TMP/base-reference-fork.jsonl"
+cp "$VALIDATION_FILE" "$BASE_VALIDATION_FILE"
+cp "$REFERENCE_FILE" "$BASE_REFERENCE_FILE"
+
+REFERENCE_EVIDENCE_DIR="$TEST_TMP/reference-evidence"
+REFERENCE_RAW_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl"
+REFERENCE_INDEX_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl.index.jsonl"
+REFERENCE_JOURNAL_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.reference-journal-v1.jsonl"
+
+write_reference_evidence_files() {
+    mkdir -p "$REFERENCE_EVIDENCE_DIR"
+    printf '{"raw":1}\n{"raw":2}\n{"raw":3}\n' > "$REFERENCE_RAW_FILE"
+    printf '{"index":1}\n{"index":2}\n{"index":3}\n' > "$REFERENCE_INDEX_FILE"
+    printf '{"journal":1}\n{"journal":2}\n{"journal":3}\n' > "$REFERENCE_JOURNAL_FILE"
+}
+
+prefix_witness_json() {
+    python3 - "$1" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as source:
+    data = source.read()
+metadata = os.stat(path)
+digest = hashlib.sha1(data).hexdigest()
+print(json.dumps({
+    "first_device": metadata.st_dev,
+    "first_inode": metadata.st_ino,
+    "second_device": metadata.st_dev,
+    "second_inode": metadata.st_ino,
+    "captured_prefix_len": len(data),
+    "first_file_len": len(data),
+    "second_file_len": len(data),
+    "captured_prefix_records": data.count(b"\n"),
+    "first_prefix_sha1": digest,
+    "second_prefix_sha1": digest,
+}, separators=(",", ":")))
+PY
+}
+
+write_reconciled_reference_fork_fixture() {
+    drift_checked_at_ms=$((NOW_MS - 4000))
+    exact_checked_at_ms=$((NOW_MS - 2000))
+    fence_started_at_ms=$((NOW_MS - 1900))
+    evidence_published_at_ms=$((NOW_MS - 1800))
+    gate_first_published_at_ms=$((NOW_MS - 1700))
+    gate_second_published_at_ms=$((NOW_MS - 1600))
+    evidence_verified_at_ms=$((NOW_MS - 1550))
+    write_reference_evidence_files
+    raw_prefix=$(prefix_witness_json "$REFERENCE_RAW_FILE")
+    index_prefix=$(prefix_witness_json "$REFERENCE_INDEX_FILE")
+    journal_prefix=$(prefix_witness_json "$REFERENCE_JOURNAL_FILE")
+    jq -cn \
+        --arg run_id "1784901161061-33098" \
+        --argjson checked_at_ms "$drift_checked_at_ms" \
+        '{record_type: "validation", checked_at_ms: $checked_at_ms,
+          run_id: $run_id, asset_id: "asset-a", round: 1, sequence: 1,
+          event_id: ($run_id + ":1"), verdict: "DRIFT",
+          content_comparison: "MISMATCH", view_timestamp: "100",
+          rest_timestamp: "100", view_version: 7,
+          hashes: {view_top_hash: "ws-hash",
+                   view_snapshot_hash: "ws-hash",
+                   rest_reported_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+                   rest_calculated_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+                   view_top_snapshot_match: true,
+                   rest_reported_calculated_match: true,
+                   all_three_match: false}}' > "$VALIDATION_FILE"
+    jq -cn \
+        --arg run_id "1784901161061-33098" \
+        --argjson checked_at_ms "$exact_checked_at_ms" \
+        '{record_type: "validation", checked_at_ms: $checked_at_ms,
+          run_id: $run_id, asset_id: "asset-a", round: 2, sequence: 2,
+          event_id: ($run_id + ":2"), verdict: "EXACT",
+          content_comparison: "EXACT", view_timestamp: "101",
+          rest_timestamp: "101", view_version: 8,
+          hashes: {view_top_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                   view_snapshot_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                   rest_reported_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                   rest_calculated_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                   view_top_snapshot_match: true,
+                   rest_reported_calculated_match: true,
+                   all_three_match: true}}' >> "$VALIDATION_FILE"
+    jq -cn \
+        --arg run_id "1784901161061-33098" \
+        --argjson generated_at_ms "$NOW_MS" \
+        --argjson round_started_at_ms "$((NOW_MS - 2500))" \
+        --argjson round_completed_at_ms "$((NOW_MS - 1000))" \
+        '{record_type: "summary", report_kind: "PERIODIC",
+          generated_at_ms: $generated_at_ms, started_at_ms: 1784901161061,
+          run_id: $run_id, total_checks: 2, rounds_completed: 2,
+          counts: {exact: 1, reference_stale: 0, drift: 1, view_dirty: 0,
+                   view_stale: 0, unavailable: 0, race_inconclusive: 0},
+          soak: {non_resync_true_drift_count: 1, drift_free: false, pass: false},
+          latest_round: {
+            round: 2, started_at_ms: $round_started_at_ms,
+            completed_at_ms: $round_completed_at_ms,
+            catalog_refresh_succeeded: true, complete: true,
+            all_catalog_assets_content_comparable: true,
+            all_catalog_assets_content_resolved: true,
+            expected_asset_ids: ["asset-a"], expected_asset_count: 1,
+            checked_asset_count: 1, content_comparable_asset_count: 1,
+            content_exact_asset_count: 1,
+            content_reference_stale_asset_count: 0,
+            content_resolved_asset_count: 1, content_mismatch_asset_count: 0,
+            missing_asset_ids: [], non_comparable_asset_ids: [],
+            reference_stale_asset_ids: [], mismatch_asset_ids: [],
+            duplicate_asset_ids: []
+          }}' >> "$VALIDATION_FILE"
+    jq -cn \
+        --arg run_id "1784901161061-33098" \
+        --argjson checked_at_ms "$drift_checked_at_ms" \
+        --argjson created_at_ms "$((NOW_MS - 3500))" \
+        '{record_type: "reference_fork_candidate", schema_version: 2,
+          run_id: $run_id, candidate_id: ($run_id + ":reference-fork-candidate:1"),
+          created_at_ms: $created_at_ms, original_event_id: ($run_id + ":1"),
+          original_sequence: 1, original_round: 1, asset_id: "asset-a",
+          condition_id: "condition-a", exchange_timestamp: "100",
+          status: "PENDING", inspection: {
+            outcome: {asset_id: "asset-a", checked_at_ms: $checked_at_ms,
+                      verdict: "DRIFT", content_comparison: "MISMATCH",
+                      view_timestamp: "100", rest_timestamp: "100",
+                      view_version: 7,
+                      hashes: {view_top_hash: "ws-hash",
+                               view_snapshot_hash: "ws-hash",
+                               rest_reported_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+                               rest_calculated_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+                               view_top_snapshot_match: true,
+                               rest_reported_calculated_match: true,
+                               all_three_match: false}},
+            view_snapshot_trusted: true, rest_book_trusted: true,
+            view_top: {asset_id: "asset-a", condition_id: "condition-a",
+                       timestamp: "100", view_version: 7,
+                       last_verified_hash: "ws-hash"},
+            view_snapshot: {asset_id: "asset-a", condition_id: "condition-a",
+                            timestamp: "100", view_version: 7,
+                            last_verified_hash: "ws-hash"},
+            rest_book: {asset_id: "asset-a", market: "condition-a",
+                        timestamp: "100",
+                        hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+                        bids: [{price: "0.49", size: "7"}],
+                        asks: [{price: "0.51", size: "8"}],
+                        min_order_size: "1", tick_size: "0.01", neg_risk: false,
+                        last_trade_price: "0.5"}
+          }}' > "$REFERENCE_FILE"
+    jq -cn \
+        --arg run_id "1784901161061-33098" \
+        --arg raw_file "$REFERENCE_RAW_FILE" \
+        --arg index_file "$REFERENCE_INDEX_FILE" \
+        --arg journal_file "$REFERENCE_JOURNAL_FILE" \
+        --argjson decided_at_ms "$((NOW_MS - 1500))" \
+        --argjson convergence_checked_at_ms "$exact_checked_at_ms" \
+        --argjson fence_started_at_ms "$fence_started_at_ms" \
+        --argjson evidence_published_at_ms "$evidence_published_at_ms" \
+        --argjson gate_first_published_at_ms "$gate_first_published_at_ms" \
+        --argjson gate_second_published_at_ms "$gate_second_published_at_ms" \
+        --argjson evidence_verified_at_ms "$evidence_verified_at_ms" \
+        --argjson raw_prefix "$raw_prefix" \
+        --argjson index_prefix "$index_prefix" \
+        --argjson journal_prefix "$journal_prefix" \
+        '{record_type: "reference_fork_reconciliation", schema_version: 2,
+          run_id: $run_id,
+          reconciliation_id: ($run_id + ":reference-fork-reconciliation:2"),
+          candidate_id: ($run_id + ":reference-fork-candidate:1"),
+          original_event_id: ($run_id + ":1"), original_sequence: 1,
+          asset_id: "asset-a", decided_at_ms: $decided_at_ms,
+          status: "RECONCILED", reason_codes: ["independent_reference_fork_proof"],
+          proof: {producer_instance_id: "producer-a",
+                  global_invalidation_epoch: 0, raw_gap_epoch: 0,
+                  candidate_view_version: 7, convergence_view_version: 8,
+                  evidence_view_version: 9,
+                  recovery_incarnation: 1,
+                  recovery_revision: 2, root_causal_seq: 1,
+                  candidate_causal_seq: 2, convergence_causal_seq: 3,
+                  evidence_tail_causal_seq: 3,
+                  root_raw_record_id: 1, max_raw_record_id: 3,
+                  evidence_tail_raw_record_id: 3,
+                  evidence_tail_timestamp: "101",
+                  evidence_tail_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                  evidence_tail_book: {
+                    market: "condition-a", asset_id: "asset-a", timestamp: "101",
+                    hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                    bids: [{price: "0.49", size: "9"}],
+                    asks: [{price: "0.51", size: "8"}],
+                    min_order_size: "1", tick_size: "0.01", neg_risk: false,
+                    last_trade_price: "0.5"
+                  },
+                  candidate_timestamp: "100", ws_hash: "ws-hash",
+                  rest_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+                  convergence_event_id: ($run_id + ":2"),
+                  convergence_sequence: 2, convergence_round: 2,
+                  convergence_checked_at_ms: $convergence_checked_at_ms,
+                  convergence_timestamp: "101",
+                  convergence_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                  convergence_rest_book: {
+                    market: "condition-a", asset_id: "asset-a", timestamp: "101",
+                    hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                    bids: [{price: "0.49", size: "9"}],
+                    asks: [{price: "0.51", size: "8"}],
+                    min_order_size: "1", tick_size: "0.01", neg_risk: false,
+                    last_trade_price: "0.5"
+                  },
+                  evidence_manifest: {
+                    schema_version: 1, source: "crypto-hourly",
+                    verified_at_ms: $evidence_verified_at_ms,
+                    gate_freshness_ms: 90000,
+                    gate_first: {
+                      schema_version: 1, source: "crypto-hourly",
+                      producer_instance_id: "producer-a",
+                      published_at_ms: $gate_first_published_at_ms,
+                      state: "ready", global_invalidation_epoch: 0,
+                      raw_gap_epoch: 0, writers_healthy: true
+                    },
+                    gate_second: {
+                      schema_version: 1, source: "crypto-hourly",
+                      producer_instance_id: "producer-a",
+                      published_at_ms: $gate_second_published_at_ms,
+                      state: "ready", global_invalidation_epoch: 0,
+                      raw_gap_epoch: 0, writers_healthy: true
+                    },
+                    asset_first: {
+                      top: {
+                        schema_version: 2, view_version: 9,
+                        asset_id: "asset-a", condition_id: "condition-a",
+                        timestamp: "101", published_at_ms: $evidence_published_at_ms,
+                        sync_state: "Synced", sync_reason: null, dirty_for_ms: null,
+                        last_verified_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                        best_bid: {price: "0.49", size: "9"},
+                        best_ask: {price: "0.51", size: "8"}, spread: "0.02"
+                      },
+                      snapshot: {
+                        schema_version: 2, view_version: 9,
+                        asset_id: "asset-a", condition_id: "condition-a",
+                        timestamp: "101", published_at_ms: $evidence_published_at_ms,
+                        sync_state: "Synced",
+                        last_verified_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                        verified_ws_hash_chain: [],
+                        bids: [{price: "0.49", size: "9"}],
+                        asks: [{price: "0.51", size: "8"}]
+                      },
+                      evidence: {
+                        schema_version: 1, view_version: 9,
+                        producer_instance_id: "producer-a",
+                        asset_id: "asset-a", condition_id: "condition-a",
+                        published_at_ms: $evidence_published_at_ms,
+                        timestamp: "101",
+                        last_verified_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                        recovery_token: {incarnation: 1, revision: 2},
+                        global_invalidation_epoch: 0,
+                        ingress_fence: {started_at_ms: $fence_started_at_ms,
+                                        ingress_seq: 5},
+                        lineage: {
+                          status: {kind: "complete"}, lineage_truncated: false,
+                          run_id: "producer-a", connection_generation: 1,
+                          root_causal_seq: 1, tail_causal_seq: 3,
+                          root_raw_record_id: 1, tail_raw_record_id: 3,
+                          max_raw_record_id: 3, raw_gap_epoch: 0,
+                          root_state: {
+                            sync_state: {kind: "synced",
+                                         last_verified_hash: "1111111111111111111111111111111111111111"},
+                            timestamp: "99",
+                            calculated_hash: "1111111111111111111111111111111111111111",
+                            last_verified_hash: "1111111111111111111111111111111111111111",
+                            recovery_incarnation: 1, recovery_revision: 2
+                          },
+                          tail_state: {
+                            sync_state: {kind: "synced",
+                                         last_verified_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d"},
+                            timestamp: "101",
+                            calculated_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                            last_verified_hash: "e3826e3c16c0aa0ac1fb042caf0d2dd59faf682d",
+                            recovery_incarnation: 1, recovery_revision: 2
+                          }
+                        },
+                        journal: {
+                          run_id: "producer-a", path: $journal_file,
+                          accepted_causal_seq: 3, persisted_causal_seq: 3,
+                          writer_alive: true,
+                          raw: {
+                            run_id: "producer-a", base_path: $raw_file,
+                            index_path: $index_file, accepted_record_id: 3,
+                            persisted_record_id: 3, ingress_started_seq: 5,
+                            ingress_completed_seq: 5, gap_epoch: 0,
+                            writer_alive: true
+                          }
+                        }
+                      }
+                    },
+                    asset_second: null,
+                    raw_index_prefix: $index_prefix,
+                    journal_prefix: $journal_prefix,
+                    raw_segment_prefixes: {"0": $raw_prefix},
+                    raw_index_scanned_through: 3,
+                    raw_index_sequence_complete: true,
+                    raw_index_retained_mapping_records: 3,
+                    raw_index_retained_target_records: 3,
+                    journal_scanned_through: 3,
+                    journal_sequence_complete: true,
+                    journal_retained_target_records: 3
+                  }}}
+          | .proof.evidence_manifest.asset_second =
+              .proof.evidence_manifest.asset_first' >> "$REFERENCE_FILE"
+    jq -cn \
+        --arg run_id "1784901161061-33098" \
+        --argjson generated_at_ms "$NOW_MS" \
+        '{record_type: "reference_fork_summary", schema_version: 2,
+          report_kind: "PERIODIC", run_id: $run_id,
+          started_at_ms: 1784901161061, generated_at_ms: $generated_at_ms,
+          raw_summary_generated_at_ms: $generated_at_ms,
+          counts: {candidates: 1, reconciled: 1, pending: 0,
+                   invalid: 0, unresolved: 0},
+          acceptance_v2: {
+            criterion: "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved",
+            raw_non_resync_true_drift_count: 1,
+            reconciled_reference_fork_count: 1,
+            effective_non_resync_true_drift_count: 0,
+            pending_reference_fork_count: 0,
+            invalid_reference_fork_count: 0,
+            unresolved_reference_fork_count: 0,
+            raw_summary_bound: true, pass: true
+          }}' >> "$REFERENCE_FILE"
+}
+
+write_reconciled_reference_fork_fixture
+run_verdict
+grep -q '^DRIFT=1$' "$VERDICT_FILE"
+grep -q 'CONTENT_MISMATCH=1' "$VERDICT_FILE"
+grep -q 'effective_drift=0' "$VERDICT_FILE"
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+
+printf '{"raw":4}\n' >> "$REFERENCE_RAW_FILE"
+run_verdict
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+write_reference_evidence_files
+
+(
+    sleep 0.2
+    printf '{"raw":4}\n' >> "$REFERENCE_RAW_FILE"
+) &
+APPENDING_REFERENCE_PID=$!
+run_verdict SOAK_BEFORE_FINAL_PROBE_DELAY_SECONDS=0.5
+wait "$APPENDING_REFERENCE_PID"
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+assert_lacks_reason validation_or_binding_inputs_changed_during_generation
+write_reference_evidence_files
+
+OLD_PROOF_REFERENCE_FILE="$TEST_TMP/old-proof-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       del(.proof.evidence_view_version,
+           .proof.evidence_tail_causal_seq,
+           .proof.evidence_tail_raw_record_id,
+           .proof.evidence_tail_timestamp,
+           .proof.evidence_tail_hash,
+           .proof.evidence_tail_book,
+           .proof.evidence_manifest)
+     else . end' "$REFERENCE_FILE" > "$OLD_PROOF_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$OLD_PROOF_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+MISSING_MANIFEST_REFERENCE_FILE="$TEST_TMP/missing-manifest-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       del(.proof.evidence_manifest)
+     else . end' "$REFERENCE_FILE" > "$MISSING_MANIFEST_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$MISSING_MANIFEST_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_TAIL_BOOK_FILE="$TEST_TMP/tampered-tail-book-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.evidence_tail_book.bids[0].size = "999"
+     else . end' "$REFERENCE_FILE" > "$TAMPERED_TAIL_BOOK_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_TAIL_BOOK_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_FENCE_FILE="$TEST_TMP/tampered-fence-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.evidence_manifest.asset_first.evidence.ingress_fence.ingress_seq += 1
+       | .proof.evidence_manifest.asset_second =
+           .proof.evidence_manifest.asset_first
+     else . end' "$REFERENCE_FILE" > "$TAMPERED_FENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_FENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_PREFIX_HASH_FILE="$TEST_TMP/tampered-prefix-hash-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.evidence_manifest.raw_index_prefix.first_prefix_sha1 =
+         "0000000000000000000000000000000000000000"
+       | .proof.evidence_manifest.raw_index_prefix.second_prefix_sha1 =
+         "0000000000000000000000000000000000000000"
+     else . end' "$REFERENCE_FILE" > "$TAMPERED_PREFIX_HASH_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_PREFIX_HASH_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+cp "$REFERENCE_RAW_FILE" "$TEST_TMP/reference-raw-prefix.backup"
+printf 'X' | dd of="$REFERENCE_RAW_FILE" bs=1 seek=0 conv=notrunc 2>/dev/null
+run_verdict
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+cp "$TEST_TMP/reference-raw-prefix.backup" "$REFERENCE_RAW_FILE"
+
+MISSING_REFERENCE_FILE="$TEST_TMP/missing-reference-fork.jsonl"
+run_verdict SOAK_REFERENCE_FORK_FILE="$MISSING_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_read_failed
+
+BROKEN_REFERENCE_FILE="$TEST_TMP/broken-reference-fork.jsonl"
+jq '.schema_version = 1' "$REFERENCE_FILE" > "$BROKEN_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$BROKEN_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+UNBOUND_REFERENCE_FILE="$TEST_TMP/unbound-reference-fork.jsonl"
+sed 's/1784901161061-33098/1784901161061-99999/g' "$REFERENCE_FILE" \
+    > "$UNBOUND_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$UNBOUND_REFERENCE_FILE"
+assert_has_reason reference_fork_run_binding_invalid
+
+WRONG_ORIGINAL_FILE="$TEST_TMP/wrong-original-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_candidate" then
+       .original_event_id = (.run_id + ":2")
+       | .original_sequence = 2
+       | .original_round = 2
+     else . end' "$REFERENCE_FILE" > "$WRONG_ORIGINAL_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$WRONG_ORIGINAL_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+DUPLICATE_ORIGINAL_FILE="$TEST_TMP/duplicate-original-reference-fork.jsonl"
+head -1 "$REFERENCE_FILE" > "$DUPLICATE_ORIGINAL_FILE"
+head -1 "$REFERENCE_FILE" | sed \
+    's/reference-fork-candidate:1/reference-fork-candidate:9/' \
+    >> "$DUPLICATE_ORIGINAL_FILE"
+tail -1 "$REFERENCE_FILE" >> "$DUPLICATE_ORIGINAL_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$DUPLICATE_ORIGINAL_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+NO_PROOF_REFERENCE_FILE="$TEST_TMP/no-proof-reference-fork.jsonl"
+jq -c 'if .record_type == "reference_fork_reconciliation" then del(.proof) else . end' \
+    "$REFERENCE_FILE" > "$NO_PROOF_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$NO_PROOF_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_CONVERGENCE_BOOK_FILE="$TEST_TMP/tampered-convergence-book.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.convergence_rest_book.asks[0].size = "999"
+     else . end' "$REFERENCE_FILE" > "$TAMPERED_CONVERGENCE_BOOK_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_CONVERGENCE_BOOK_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+WRONG_CONVERGENCE_EVENT_FILE="$TEST_TMP/wrong-convergence-event.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.convergence_event_id = (.run_id + ":1")
+     else . end' "$REFERENCE_FILE" > "$WRONG_CONVERGENCE_EVENT_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$WRONG_CONVERGENCE_EVENT_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+WRONG_CONVERGENCE_VERSION_FILE="$TEST_TMP/wrong-convergence-version.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.convergence_view_version = .proof.candidate_view_version
+     else . end' "$REFERENCE_FILE" > "$WRONG_CONVERGENCE_VERSION_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$WRONG_CONVERGENCE_VERSION_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+DUPLICATE_TERMINAL_FILE="$TEST_TMP/duplicate-terminal-reference-fork.jsonl"
+head -2 "$REFERENCE_FILE" > "$DUPLICATE_TERMINAL_FILE"
+sed '2s/reference-fork-reconciliation:2/reference-fork-reconciliation:3/' \
+    "$REFERENCE_FILE" | sed -n '2p' >> "$DUPLICATE_TERMINAL_FILE"
+tail -1 "$REFERENCE_FILE" >> "$DUPLICATE_TERMINAL_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$DUPLICATE_TERMINAL_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+UNCOVERED_TAIL_FILE="$TEST_TMP/uncovered-tail-reference-fork.jsonl"
+head -1 "$REFERENCE_FILE" > "$UNCOVERED_TAIL_FILE"
+tail -1 "$REFERENCE_FILE" >> "$UNCOVERED_TAIL_FILE"
+sed -n '2p' "$REFERENCE_FILE" >> "$UNCOVERED_TAIL_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$UNCOVERED_TAIL_FILE"
+assert_has_reason reference_fork_summary_does_not_cover_tail
+
+UNBOUND_SUMMARY_FILE="$TEST_TMP/unbound-summary-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_summary" then .raw_summary_generated_at_ms += 1 else . end' \
+    "$REFERENCE_FILE" > "$UNBOUND_SUMMARY_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$UNBOUND_SUMMARY_FILE"
+assert_has_reason reference_fork_acceptance_v2_invalid_or_unbound
+
+PENDING_REFERENCE_FILE="$TEST_TMP/pending-reference-fork.jsonl"
+head -1 "$REFERENCE_FILE" > "$PENDING_REFERENCE_FILE"
+tail -1 "$REFERENCE_FILE" | jq -c \
+    '.counts.reconciled = 0
+     | .counts.pending = 1
+     | .acceptance_v2.reconciled_reference_fork_count = 0
+     | .acceptance_v2.effective_non_resync_true_drift_count = 1
+     | .acceptance_v2.pending_reference_fork_count = 1
+     | .acceptance_v2.pass = false' >> "$PENDING_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$PENDING_REFERENCE_FILE"
+assert_has_reason reference_fork_acceptance_v2_failed
+
+cp "$BASE_VALIDATION_FILE" "$VALIDATION_FILE"
+cp "$BASE_REFERENCE_FILE" "$REFERENCE_FILE"
+
 MUTATING_VALIDATION_FILE="$TEST_TMP/mutating-validation.jsonl"
 cp "$VALIDATION_FILE" "$MUTATING_VALIDATION_FILE"
 (
@@ -224,6 +756,19 @@ run_verdict \
     SOAK_VALIDATION_FILE="$MUTATING_VALIDATION_FILE" \
     SOAK_BEFORE_FINAL_PROBE_DELAY_SECONDS=0.5
 wait "$MUTATING_VALIDATION_PID"
+assert_has_reason validation_or_binding_inputs_changed_during_generation
+
+MUTATING_REFERENCE_FILE="$TEST_TMP/mutating-reference-fork.jsonl"
+cp "$REFERENCE_FILE" "$MUTATING_REFERENCE_FILE"
+(
+    sleep 0.2
+    touch "$MUTATING_REFERENCE_FILE"
+) &
+MUTATING_REFERENCE_PID=$!
+run_verdict \
+    SOAK_REFERENCE_FORK_FILE="$MUTATING_REFERENCE_FILE" \
+    SOAK_BEFORE_FINAL_PROBE_DELAY_SECONDS=0.5
+wait "$MUTATING_REFERENCE_PID"
 assert_has_reason validation_or_binding_inputs_changed_during_generation
 
 MUTATING_PROOF_FILE="$TEST_TMP/mutating-proof.json"
@@ -243,6 +788,11 @@ UNSTABLE_VALIDATION_FILE="$TEST_TMP/unstable-validation.jsonl"
 printf '%s' "$(head -1 "$VALIDATION_FILE")" > "$UNSTABLE_VALIDATION_FILE"
 run_verdict SOAK_VALIDATION_FILE="$UNSTABLE_VALIDATION_FILE"
 assert_has_reason validation_jsonl_snapshot_unstable
+
+UNSTABLE_REFERENCE_FILE="$TEST_TMP/unstable-reference-fork.jsonl"
+printf '%s' "$(head -1 "$REFERENCE_FILE")" > "$UNSTABLE_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$UNSTABLE_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_snapshot_unstable
 
 run_verdict SOAK_MARKETDATA_PROOF_FILE="$TEST_TMP/missing.json"
 assert_has_reason marketdata_continuity_proof_missing_or_invalid
@@ -494,6 +1044,7 @@ fi
 if env -u SOAK_TEST_ROOT \
     SOAK_TEST_MODE=1 \
     SOAK_VALIDATION_FILE="$VALIDATION_FILE" \
+    SOAK_REFERENCE_FORK_FILE="$REFERENCE_FILE" \
     SOAK_VERDICT_FILE="$TEST_TMP/guard-verdict.txt" \
     SOAK_MARKETDATA_PROOF_FILE="$PROOF_FILE" \
     SOAK_CONTINUITY_BREACH_FILE="$BREACH_FILE" \
@@ -506,11 +1057,23 @@ ESCAPE_PATH="$(dirname "$TEST_TMP")/pm-soak-continuity-escape"
 if env \
     SOAK_TEST_MODE=1 \
     SOAK_VALIDATION_FILE="$VALIDATION_FILE" \
+    SOAK_REFERENCE_FORK_FILE="$REFERENCE_FILE" \
     SOAK_VERDICT_FILE="$ESCAPE_PATH" \
     SOAK_MARKETDATA_PROOF_FILE="$PROOF_FILE" \
     SOAK_CONTINUITY_BREACH_FILE="$BREACH_FILE" \
     "$REPO_ROOT/infra/soak/soak-verdict.sh" >/dev/null 2>&1; then
     printf 'verdict test mode unexpectedly accepted an escaping output path\n' >&2
+    exit 1
+fi
+if env \
+    SOAK_TEST_MODE=1 \
+    SOAK_VALIDATION_FILE="$VALIDATION_FILE" \
+    SOAK_REFERENCE_FORK_FILE="$ESCAPE_PATH" \
+    SOAK_VERDICT_FILE="$TEST_TMP/reference-guard-verdict.txt" \
+    SOAK_MARKETDATA_PROOF_FILE="$PROOF_FILE" \
+    SOAK_CONTINUITY_BREACH_FILE="$BREACH_FILE" \
+    "$REPO_ROOT/infra/soak/soak-verdict.sh" >/dev/null 2>&1; then
+    printf 'verdict test mode unexpectedly accepted an escaping reference path\n' >&2
     exit 1
 fi
 if env \
@@ -540,6 +1103,7 @@ mkdir "$LOCKED_DIR"
 env \
     SOAK_TEST_MODE=1 \
     SOAK_VALIDATION_FILE="$VALIDATION_FILE" \
+    SOAK_REFERENCE_FORK_FILE="$REFERENCE_FILE" \
     SOAK_VERDICT_FILE="$LOCKED_VERDICT" \
     SOAK_MARKETDATA_PROOF_FILE="$PROOF_FILE" \
     SOAK_CONTINUITY_BREACH_FILE="$BREACH_FILE" \
@@ -656,5 +1220,32 @@ jq -e \
      and .continuity.continuity_ok == false
      and .continuity.daily_temperature.journal_entries_since_start == null' \
     "$FAILED_HEALTH_FILE" >/dev/null
+
+grep -Fxq \
+    'PM_VALIDATOR_REFERENCE_FORK_OUTPUT=/home/zhengmao/soak/reference-fork.jsonl' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq \
+    'PM_MD_RECORDING_DIR=/var/lib/pm-reference-evidence' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-marketdata.env"
+grep -Fxq \
+    'PM_VALIDATOR_REFERENCE_EVIDENCE_DIR=/var/lib/pm-reference-evidence' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS=90000' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING=16' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES=34359738368' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+for unit in \
+    "$REPO_ROOT/infra/soak/pm-soak-validator.service" \
+    "$REPO_ROOT/infra/systemd/pm-validator@.service"; do
+    grep -Fxq 'SupplementaryGroups=pm-reference-audit' "$unit"
+    grep -Fxq 'ReadOnlyPaths=/var/lib/pm-reference-evidence' "$unit"
+done
+grep -Fxq 'SupplementaryGroups=pm-reference-audit' \
+    "$REPO_ROOT/infra/systemd/pm-marketdata@.service"
+grep -Fxq 'ReadWritePaths=/var/lib/pm-reference-evidence' \
+    "$REPO_ROOT/infra/systemd/pm-marketdata@.service"
+grep -Fxq 'UMask=0007' "$REPO_ROOT/infra/systemd/pm-marketdata@.service"
 
 printf 'continuity tests passed\n'

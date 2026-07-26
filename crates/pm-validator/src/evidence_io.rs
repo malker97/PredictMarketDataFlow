@@ -1,0 +1,1663 @@
+//! Primary-only Redis fencing and bounded filesystem acquisition for reference-fork proofs.
+//!
+//! Redis describes *which* immutable prefix to inspect.  It never supplies a trusted path: file
+//! names are derived from an operator allowlisted root and a validated source name.  The scanner
+//! validates run-local global sequences while retaining only the candidate asset's replay inputs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, Metadata};
+use std::future::Future;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pm_core::types::events::{MarketEvent, MarketEventFrame};
+use pm_core::types::recording::{RecordingKind, RecordingLine, RECORDING_SCHEMA_VERSION};
+use redis::Value;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
+
+use crate::clients::{RedisReadError, RedisViewReaderClient};
+use crate::reconciliation::{
+    verify_reference_fork, RawIndexRecord, RawPhysicalRecord, RawTargetEvent, ReferenceAssetRead,
+    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceScan,
+    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkVerification,
+    ReferenceForkVerificationInput, ReferenceJournalRecord, SequentialScanCoverage,
+    StablePrefixWitness,
+};
+
+const EVIDENCE_SCHEMA_VERSION: u8 = 1;
+
+/// Redis key for one asset's bounded reference-lineage descriptor.
+#[must_use]
+pub fn asset_reference_evidence_key(asset_id: &str) -> String {
+    format!("pm:v2:{{asset:{asset_id}}}:reference-evidence")
+}
+
+/// Redis source-wide seqlock/freshness gate for reference evidence.
+#[must_use]
+pub fn source_reference_evidence_health_key(source: &str) -> String {
+    format!("pm:v2:reference-evidence-health:{source}")
+}
+
+/// Role decoded from the Redis `ROLE` response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedisServerRole {
+    Primary,
+    Replica,
+    Other(String),
+}
+
+/// Boxed future used by the injectable reference-evidence Redis boundary.
+pub type ReferenceRedisReadFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, RedisReadError>> + Send + 'a>>;
+
+/// Read-only Redis operations in the exact order required by the proof protocol.
+pub trait ReferenceEvidenceRedisReader: Send + Sync {
+    fn read_role(&self) -> ReferenceRedisReadFuture<'_, RedisServerRole>;
+
+    fn read_reference_gate<'a>(
+        &'a self,
+        source: &'a str,
+    ) -> ReferenceRedisReadFuture<'a, Option<ReferenceEvidenceGate>>;
+
+    fn read_reference_asset<'a>(
+        &'a self,
+        asset_id: &'a str,
+    ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead>;
+}
+
+impl ReferenceEvidenceRedisReader for RedisViewReaderClient {
+    fn read_role(&self) -> ReferenceRedisReadFuture<'_, RedisServerRole> {
+        Box::pin(async move {
+            let value = self.query_read(&mut redis::cmd("ROLE"), "ROLE").await?;
+            decode_redis_role(&value)
+        })
+    }
+
+    fn read_reference_gate<'a>(
+        &'a self,
+        source: &'a str,
+    ) -> ReferenceRedisReadFuture<'a, Option<ReferenceEvidenceGate>> {
+        Box::pin(async move {
+            let key = source_reference_evidence_health_key(source);
+            let json: Option<String> = self
+                .query_read(redis::cmd("GET").arg(&key), "GET reference evidence gate")
+                .await?;
+            json.map(|json| {
+                serde_json::from_str(&json).map_err(|error| {
+                    RedisReadError(format!("reference evidence gate decode failed: {error}"))
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn read_reference_asset<'a>(
+        &'a self,
+        asset_id: &'a str,
+    ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead> {
+        Box::pin(async move {
+            let top_key = crate::asset_top_key(asset_id);
+            let snapshot_key = crate::asset_snapshot_key(asset_id);
+            let evidence_key = asset_reference_evidence_key(asset_id);
+            let values: (Option<String>, Option<String>, Option<String>) = self
+                .query_read(
+                    redis::cmd("MGET").arg(&[top_key, snapshot_key, evidence_key]),
+                    "MGET reference asset",
+                )
+                .await?;
+            Ok(ReferenceAssetRead {
+                top: decode_optional_json(values.0, "top")?,
+                snapshot: decode_optional_json(values.1, "snapshot")?,
+                evidence: decode_optional_json(values.2, "reference evidence")?,
+            })
+        })
+    }
+}
+
+fn decode_optional_json<T: for<'de> Deserialize<'de>>(
+    value: Option<String>,
+    label: &str,
+) -> Result<Option<T>, RedisReadError> {
+    value
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|error| RedisReadError(format!("{label} decode failed: {error}")))
+        })
+        .transpose()
+}
+
+fn decode_redis_role(value: &Value) -> Result<RedisServerRole, RedisReadError> {
+    let Value::Array(parts) = value else {
+        return Err(RedisReadError(
+            "ROLE returned a non-array response".to_owned(),
+        ));
+    };
+    let Some(role) = parts.first().and_then(redis_value_text) else {
+        return Err(RedisReadError("ROLE omitted its role name".to_owned()));
+    };
+    Ok(match role.to_ascii_lowercase().as_str() {
+        "master" | "primary" => RedisServerRole::Primary,
+        "slave" | "replica" => RedisServerRole::Replica,
+        _ => RedisServerRole::Other(role),
+    })
+}
+
+fn redis_value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Value::SimpleString(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// One complete retrospective proof request.
+#[derive(Clone, Debug)]
+pub struct ReferenceForkProofRequest {
+    pub source: String,
+    pub evidence_root: PathBuf,
+    pub max_scan_bytes: u64,
+    pub gate_freshness_ms: u64,
+    pub observation: ReferenceForkObservation,
+    pub convergence: ReferenceForkConvergence,
+}
+
+/// Stable execution stage for operational diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceForkRuntimeStage {
+    RoleFirst,
+    GateFirst,
+    AssetFirst,
+    PathValidation,
+    FileScan,
+    AssetSecond,
+    GateSecond,
+    RoleSecond,
+    Verification,
+}
+
+/// Stable fail-closed I/O/runtime reason independent of free-form system errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceForkRuntimeErrorCode {
+    RedisRead,
+    RedisNotPrimary,
+    InvalidSource,
+    InvalidEvidenceRoot,
+    MissingEvidence,
+    EvidencePathMismatch,
+    UnsafeEvidencePath,
+    FileRead,
+    ScanLimitExceeded,
+    InvalidSequence,
+    InvalidRecording,
+    FilePrefixChanged,
+    ScanTaskFailed,
+    ClockInvalid,
+}
+
+impl ReferenceForkRuntimeErrorCode {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RedisRead => "redis_read",
+            Self::RedisNotPrimary => "redis_not_primary",
+            Self::InvalidSource => "invalid_source",
+            Self::InvalidEvidenceRoot => "invalid_evidence_root",
+            Self::MissingEvidence => "missing_evidence",
+            Self::EvidencePathMismatch => "evidence_path_mismatch",
+            Self::UnsafeEvidencePath => "unsafe_evidence_path",
+            Self::FileRead => "file_read",
+            Self::ScanLimitExceeded => "scan_limit_exceeded",
+            Self::InvalidSequence => "invalid_sequence",
+            Self::InvalidRecording => "invalid_recording",
+            Self::FilePrefixChanged => "file_prefix_changed",
+            Self::ScanTaskFailed => "scan_task_failed",
+            Self::ClockInvalid => "clock_invalid",
+        }
+    }
+}
+
+/// Structured operational failure.  It is always non-authoritative and therefore unresolved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkRuntimeError {
+    pub stage: ReferenceForkRuntimeStage,
+    pub code: ReferenceForkRuntimeErrorCode,
+    pub detail: String,
+}
+
+impl std::fmt::Display for ReferenceForkRuntimeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} at {:?}: {}",
+            self.code.code(),
+            self.stage,
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for ReferenceForkRuntimeError {}
+
+/// Runtime result.  Neither variant mutates or replaces the original validator observation.
+#[derive(Clone, Debug)]
+pub enum ReferenceForkProofResult {
+    Verification(ReferenceForkVerification),
+    Unresolved(ReferenceForkRuntimeError),
+}
+
+/// Executes the primary-only `ROLE/G1/A1 -> file scan -> A2/G2/ROLE` proof protocol.
+pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
+    redis: &R,
+    request: ReferenceForkProofRequest,
+) -> ReferenceForkProofResult {
+    if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleFirst).await {
+        return ReferenceForkProofResult::Unresolved(error);
+    }
+    let gate_first = match redis.read_reference_gate(&request.source).await {
+        Ok(gate) => gate,
+        Err(error) => {
+            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
+                ReferenceForkRuntimeStage::GateFirst,
+                error,
+            ));
+        }
+    };
+    let asset_first = match redis
+        .read_reference_asset(&request.observation.asset_id)
+        .await
+    {
+        Ok(asset) => asset,
+        Err(error) => {
+            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
+                ReferenceForkRuntimeStage::AssetFirst,
+                error,
+            ));
+        }
+    };
+    let scan_spec = match ScanSpec::from_request(&request, &asset_first) {
+        Ok(spec) => spec,
+        Err(error) => return ReferenceForkProofResult::Unresolved(error),
+    };
+
+    let scan_task = tokio::task::spawn_blocking(move || scan_reference_evidence(scan_spec)).await;
+
+    // Complete the second half of the seqlock protocol even when the scanner failed. This keeps
+    // operational diagnostics explicit and prevents a failed local read from hiding a failover.
+    let asset_second = match redis
+        .read_reference_asset(&request.observation.asset_id)
+        .await
+    {
+        Ok(asset) => asset,
+        Err(error) => {
+            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
+                ReferenceForkRuntimeStage::AssetSecond,
+                error,
+            ));
+        }
+    };
+    let gate_second = match redis.read_reference_gate(&request.source).await {
+        Ok(gate) => gate,
+        Err(error) => {
+            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
+                ReferenceForkRuntimeStage::GateSecond,
+                error,
+            ));
+        }
+    };
+    if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleSecond).await {
+        return ReferenceForkProofResult::Unresolved(error);
+    }
+
+    let scan = match scan_task {
+        Ok(Ok(scan)) => scan,
+        Ok(Err(error)) => return ReferenceForkProofResult::Unresolved(error),
+        Err(error) => {
+            return ReferenceForkProofResult::Unresolved(runtime_error(
+                ReferenceForkRuntimeStage::FileScan,
+                ReferenceForkRuntimeErrorCode::ScanTaskFailed,
+                error.to_string(),
+            ));
+        }
+    };
+    let now_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        Err(error) => {
+            return ReferenceForkProofResult::Unresolved(runtime_error(
+                ReferenceForkRuntimeStage::Verification,
+                ReferenceForkRuntimeErrorCode::ClockInvalid,
+                error.to_string(),
+            ));
+        }
+    };
+    ReferenceForkProofResult::Verification(verify_reference_fork(&ReferenceForkVerificationInput {
+        source: request.source,
+        now_ms,
+        gate_freshness_ms: request.gate_freshness_ms,
+        gate_first,
+        asset_first,
+        scan,
+        asset_second,
+        gate_second,
+        observation: request.observation,
+        convergence: request.convergence,
+    }))
+}
+
+async fn require_primary<R: ReferenceEvidenceRedisReader + ?Sized>(
+    redis: &R,
+    stage: ReferenceForkRuntimeStage,
+) -> Result<(), ReferenceForkRuntimeError> {
+    match redis.read_role().await {
+        Ok(RedisServerRole::Primary) => Ok(()),
+        Ok(role) => Err(runtime_error(
+            stage,
+            ReferenceForkRuntimeErrorCode::RedisNotPrimary,
+            format!("Redis role was {role:?}"),
+        )),
+        Err(error) => Err(redis_runtime_error(stage, error)),
+    }
+}
+
+fn redis_runtime_error(
+    stage: ReferenceForkRuntimeStage,
+    error: RedisReadError,
+) -> ReferenceForkRuntimeError {
+    runtime_error(
+        stage,
+        ReferenceForkRuntimeErrorCode::RedisRead,
+        error.to_string(),
+    )
+}
+
+fn runtime_error(
+    stage: ReferenceForkRuntimeStage,
+    code: ReferenceForkRuntimeErrorCode,
+    detail: impl Into<String>,
+) -> ReferenceForkRuntimeError {
+    ReferenceForkRuntimeError {
+        stage,
+        code,
+        detail: detail.into(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EvidencePaths {
+    raw_base: PathBuf,
+    raw_index: PathBuf,
+    journal: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct ScanSpec {
+    paths: EvidencePaths,
+    run_id: String,
+    raw_gap_epoch: u64,
+    raw_checkpoint: u64,
+    journal_checkpoint: u64,
+    root_raw_id: u64,
+    max_raw_id: u64,
+    root_causal_seq: u64,
+    tail_causal_seq: u64,
+    asset_id: String,
+    condition_id: String,
+    max_scan_bytes: u64,
+}
+
+impl ScanSpec {
+    fn from_request(
+        request: &ReferenceForkProofRequest,
+        asset: &ReferenceAssetRead,
+    ) -> Result<Self, ReferenceForkRuntimeError> {
+        validate_source(&request.source)?;
+        if request.max_scan_bytes == 0 {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::ScanLimitExceeded,
+                "max_scan_bytes must be greater than zero",
+            ));
+        }
+        let paths = evidence_paths(&request.evidence_root, &request.source)?;
+        let evidence = asset.evidence.as_ref().ok_or_else(|| {
+            runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::MissingEvidence,
+                "A1 omitted the reference evidence document",
+            )
+        })?;
+        validate_redis_paths(evidence, &paths)?;
+        let lineage = &evidence.lineage;
+        let root_raw_id = lineage.root_raw_record_id.ok_or_else(missing_lineage)?;
+        let max_raw_id = lineage.max_raw_record_id.ok_or_else(missing_lineage)?;
+        let root_causal_seq = lineage.root_causal_seq.ok_or_else(missing_lineage)?;
+        let tail_causal_seq = lineage.tail_causal_seq.ok_or_else(missing_lineage)?;
+        if root_raw_id == 0
+            || max_raw_id < root_raw_id
+            || root_causal_seq == 0
+            || tail_causal_seq < root_causal_seq
+            || evidence.journal.raw.persisted_record_id < max_raw_id
+            || evidence.journal.persisted_causal_seq < tail_causal_seq
+        {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::InvalidSequence,
+                "A1 contained invalid lineage or persisted checkpoints",
+            ));
+        }
+        Ok(Self {
+            paths,
+            run_id: evidence.producer_instance_id.clone(),
+            raw_gap_epoch: evidence.journal.raw.gap_epoch,
+            raw_checkpoint: evidence.journal.raw.persisted_record_id,
+            journal_checkpoint: evidence.journal.persisted_causal_seq,
+            root_raw_id,
+            max_raw_id,
+            root_causal_seq,
+            tail_causal_seq,
+            asset_id: request.observation.asset_id.clone(),
+            condition_id: request.observation.condition_id.clone(),
+            max_scan_bytes: request.max_scan_bytes,
+        })
+    }
+}
+
+fn missing_lineage() -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::PathValidation,
+        ReferenceForkRuntimeErrorCode::MissingEvidence,
+        "A1 omitted a complete lineage boundary",
+    )
+}
+
+fn validate_source(source: &str) -> Result<(), ReferenceForkRuntimeError> {
+    if source.is_empty()
+        || source.len() > 64
+        || !source
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidSource,
+            "source must contain only 1-64 ASCII alphanumeric, '-' or '_' bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn evidence_paths(root: &Path, source: &str) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidEvidenceRoot,
+            "evidence root must be an absolute normalized path",
+        ));
+    }
+    reject_symlink_components(root)?;
+    let canonical = root.canonicalize().map_err(|error| {
+        path_runtime_error(
+            ReferenceForkRuntimeErrorCode::InvalidEvidenceRoot,
+            root,
+            error,
+        )
+    })?;
+    if canonical != root {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidEvidenceRoot,
+            format!("evidence root is not canonical: {}", root.display()),
+        ));
+    }
+    let metadata = std::fs::metadata(root).map_err(|error| {
+        path_runtime_error(
+            ReferenceForkRuntimeErrorCode::InvalidEvidenceRoot,
+            root,
+            error,
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidEvidenceRoot,
+            format!("evidence root is not a directory: {}", root.display()),
+        ));
+    }
+    Ok(EvidencePaths {
+        raw_base: root.join(format!("{source}.jsonl")),
+        raw_index: root.join(format!("{source}.jsonl.index.jsonl")),
+        journal: root.join(format!("{source}.reference-journal-v1.jsonl")),
+    })
+}
+
+fn reject_symlink_components(path: &Path) -> Result<(), ReferenceForkRuntimeError> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if matches!(component, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
+            path_runtime_error(
+                ReferenceForkRuntimeErrorCode::InvalidEvidenceRoot,
+                &current,
+                error,
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+                format!("symlink component rejected: {}", current.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_redis_paths(
+    evidence: &ReferenceEvidenceDocument,
+    paths: &EvidencePaths,
+) -> Result<(), ReferenceForkRuntimeError> {
+    let checkpoint = &evidence.journal;
+    let actual = [
+        (&checkpoint.raw.base_path, &paths.raw_base, "raw base"),
+        (&checkpoint.raw.index_path, &paths.raw_index, "raw index"),
+        (&checkpoint.path, &paths.journal, "reference journal"),
+    ];
+    for (redis_path, expected, label) in actual {
+        if !redis_path.is_absolute() || redis_path != expected {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+                format!(
+                    "{label} Redis hint did not exactly match allowlisted path {}",
+                    expected.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn path_runtime_error(
+    code: ReferenceForkRuntimeErrorCode,
+    path: &Path,
+    error: io::Error,
+) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::PathValidation,
+        code,
+        format!("{}: {error}", path.display()),
+    )
+}
+
+#[derive(Debug)]
+struct ScanBudget {
+    remaining: u64,
+}
+
+impl ScanBudget {
+    const fn new(limit: u64) -> Self {
+        Self { remaining: limit }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ReferenceForkRuntimeError> {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        if bytes > self.remaining {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::FileScan,
+                ReferenceForkRuntimeErrorCode::ScanLimitExceeded,
+                "evidence scan exceeded max_scan_bytes",
+            ));
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PrefixCapture {
+    path: PathBuf,
+    first_device: u64,
+    first_inode: u64,
+    first_file_len: u64,
+    captured_prefix_len: u64,
+    captured_prefix_records: u64,
+    first_prefix_sha1: String,
+}
+
+#[derive(Debug)]
+struct JournalScan {
+    prefix: PrefixCapture,
+    retained: Vec<ReferenceJournalRecord>,
+    referenced_raw_ids: BTreeSet<u64>,
+}
+
+fn scan_reference_evidence(
+    spec: ScanSpec,
+) -> Result<ReferenceEvidenceScan, ReferenceForkRuntimeError> {
+    validate_evidence_file(&spec.paths.raw_index, &spec.evidence_root())?;
+    validate_evidence_file(&spec.paths.journal, &spec.evidence_root())?;
+    let mut budget = ScanBudget::new(spec.max_scan_bytes);
+    let journal = scan_journal(&spec, &mut budget)?;
+    let index_and_raw = scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
+
+    let raw_index_prefix = stabilize_prefix(index_and_raw.index_prefix, &mut budget)?;
+    let journal_prefix = stabilize_prefix(journal.prefix, &mut budget)?;
+    let mut raw_segment_prefixes = BTreeMap::new();
+    for (segment, capture) in index_and_raw.raw.prefixes {
+        raw_segment_prefixes.insert(segment, stabilize_prefix(capture, &mut budget)?);
+    }
+
+    Ok(ReferenceEvidenceScan {
+        raw_index_prefix,
+        journal_prefix,
+        raw_segment_prefixes,
+        raw_index_coverage: SequentialScanCoverage {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            run_id: spec.run_id.clone(),
+            scanned_through: spec.raw_checkpoint,
+            sequence_complete: true,
+            retained_mapping_records: u64::try_from(index_and_raw.raw.index.len())
+                .unwrap_or(u64::MAX),
+            retained_target_records: u64::try_from(index_and_raw.raw.target_events.len())
+                .unwrap_or(u64::MAX),
+        },
+        journal_coverage: SequentialScanCoverage {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            run_id: spec.run_id,
+            scanned_through: spec.journal_checkpoint,
+            sequence_complete: true,
+            retained_mapping_records: 0,
+            retained_target_records: u64::try_from(journal.retained.len()).unwrap_or(u64::MAX),
+        },
+        raw_index: index_and_raw.raw.index,
+        raw_records: index_and_raw.raw.records,
+        target_raw_events: index_and_raw.raw.target_events,
+        journal: journal.retained,
+    })
+}
+
+impl ScanSpec {
+    fn evidence_root(&self) -> PathBuf {
+        self.paths
+            .raw_base
+            .parent()
+            .expect("derived evidence path has a parent")
+            .to_path_buf()
+    }
+}
+
+fn validate_evidence_file(path: &Path, root: &Path) -> Result<(), ReferenceForkRuntimeError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            format!(
+                "evidence file must be a regular non-symlink: {}",
+                path.display()
+            ),
+        ));
+    }
+    let canonical = path.canonicalize().map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    if canonical != path || !canonical.starts_with(root) {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            format!(
+                "evidence path escaped its allowlisted root: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct IndexAndRawScan {
+    index_prefix: PrefixCapture,
+    raw: RawScan,
+}
+
+fn scan_index_and_raw(
+    spec: &ScanSpec,
+    referenced_raw_ids: &BTreeSet<u64>,
+    budget: &mut ScanBudget,
+) -> Result<IndexAndRawScan, ReferenceForkRuntimeError> {
+    let path = &spec.paths.raw_index;
+    let (file, metadata) = open_evidence_file(path)?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha1::new();
+    let mut bytes = 0_u64;
+    let mut physical_lines = 0_u64;
+    let mut expected = 1_u64;
+    let mut found_run = false;
+    let mut previous_location = None;
+    let mut current_segment = None::<RawSegmentScanner>;
+    let mut raw = RawScan {
+        prefixes: BTreeMap::new(),
+        index: Vec::new(),
+        records: Vec::new(),
+        target_events: Vec::new(),
+    };
+    loop {
+        let line = read_line(&mut reader, budget, path)?;
+        if line.is_empty() {
+            return Err(sequence_error(
+                path,
+                "raw index ended before its persisted checkpoint",
+            ));
+        }
+        physical_lines = physical_lines.saturating_add(1);
+        bytes = bytes.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+        hasher.update(&line);
+        let record: RawIndexRecord = decode_json_line(&line, path)?;
+        if record.schema_version != EVIDENCE_SCHEMA_VERSION {
+            return Err(recording_error(path, "unsupported raw-index schema"));
+        }
+        if record.run_id != spec.run_id {
+            if found_run {
+                return Err(sequence_error(
+                    path,
+                    "raw run was interrupted before checkpoint",
+                ));
+            }
+            continue;
+        }
+        found_run = true;
+        if record.raw_record_id != expected {
+            return Err(sequence_error(path, "raw ids were not globally contiguous"));
+        }
+        let location = (record.segment, record.line);
+        if record.line == 0 || previous_location.is_some_and(|previous| previous >= location) {
+            return Err(sequence_error(
+                path,
+                "raw physical mappings were not increasing",
+            ));
+        }
+        previous_location = Some(location);
+        expected = expected.saturating_add(1);
+        let raw_record_id = record.raw_record_id;
+        let done = raw_record_id == spec.raw_checkpoint;
+        // Decode every persisted raw row after the lineage root, including rows newer than the
+        // materialized tail. A target WS frame can be durably recorded before its causal journal
+        // entry or live apply; silently stopping at max_raw_id would wrongly treat that frame as
+        // nonexistent and could reconcile an incomplete lineage.
+        if raw_record_id >= spec.root_raw_id && raw_record_id <= spec.raw_checkpoint {
+            if record.gap_epoch != spec.raw_gap_epoch {
+                return Err(sequence_error(
+                    path,
+                    "lineage crossed a raw recording-gap epoch",
+                ));
+            }
+            if current_segment
+                .as_ref()
+                .is_none_or(|scanner| scanner.segment != record.segment)
+            {
+                if let Some(scanner) = current_segment.take() {
+                    let (segment, prefix) = scanner.finish();
+                    raw.prefixes.insert(segment, prefix);
+                }
+                current_segment = Some(RawSegmentScanner::open(spec, record.segment)?);
+            }
+            let scanner = current_segment
+                .as_mut()
+                .expect("raw scanner was initialized for current mapping");
+            let (exact_json, events) = scanner.read_mapping(spec, &record, budget)?;
+            let retain = raw_record_id == spec.root_raw_id
+                || raw_record_id == spec.max_raw_id
+                || referenced_raw_ids.contains(&raw_record_id)
+                || !events.is_empty();
+            if retain {
+                raw.records.push(RawPhysicalRecord {
+                    segment: record.segment,
+                    line: record.line,
+                    exact_json,
+                });
+                raw.index.push(record);
+                raw.target_events.extend(events);
+            }
+        }
+        if done {
+            break;
+        }
+        if raw_record_id > spec.raw_checkpoint {
+            return Err(sequence_error(
+                path,
+                "raw index passed its persisted checkpoint",
+            ));
+        }
+    }
+    if let Some(scanner) = current_segment {
+        let (segment, prefix) = scanner.finish();
+        raw.prefixes.insert(segment, prefix);
+    }
+    raw.target_events.sort_unstable();
+    Ok(IndexAndRawScan {
+        index_prefix: prefix_capture(path, &metadata, bytes, physical_lines, hasher),
+        raw,
+    })
+}
+
+fn scan_journal(
+    spec: &ScanSpec,
+    budget: &mut ScanBudget,
+) -> Result<JournalScan, ReferenceForkRuntimeError> {
+    let path = &spec.paths.journal;
+    let (file, metadata) = open_evidence_file(path)?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha1::new();
+    let mut bytes = 0_u64;
+    let mut physical_lines = 0_u64;
+    let mut expected = 1_u64;
+    let mut found_run = false;
+    let mut retained = Vec::new();
+    let mut referenced_raw_ids = BTreeSet::new();
+    loop {
+        let line = read_line(&mut reader, budget, path)?;
+        if line.is_empty() {
+            return Err(sequence_error(
+                path,
+                "journal ended before its persisted checkpoint",
+            ));
+        }
+        physical_lines = physical_lines.saturating_add(1);
+        bytes = bytes.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+        hasher.update(&line);
+        let record: ReferenceJournalRecord = decode_json_line(&line, path)?;
+        if record.schema_version != EVIDENCE_SCHEMA_VERSION {
+            return Err(recording_error(path, "unsupported journal schema"));
+        }
+        if record.run_id != spec.run_id {
+            if found_run {
+                return Err(sequence_error(
+                    path,
+                    "journal run was interrupted before checkpoint",
+                ));
+            }
+            continue;
+        }
+        found_run = true;
+        if record.causal_seq != expected {
+            return Err(sequence_error(
+                path,
+                "causal sequences were not globally contiguous",
+            ));
+        }
+        expected = expected.saturating_add(1);
+        let causal_seq = record.causal_seq;
+        let done = causal_seq == spec.journal_checkpoint;
+        if record.asset_id == spec.asset_id
+            && record.causal_seq >= spec.root_causal_seq
+            && record.causal_seq <= spec.tail_causal_seq
+        {
+            if let Some(context) = &record.context {
+                referenced_raw_ids.insert(context_raw_id(context));
+            }
+            retained.push(record);
+        }
+        if done {
+            break;
+        }
+        if causal_seq > spec.journal_checkpoint {
+            return Err(sequence_error(
+                path,
+                "journal passed its persisted checkpoint",
+            ));
+        }
+    }
+    Ok(JournalScan {
+        prefix: prefix_capture(path, &metadata, bytes, physical_lines, hasher),
+        retained,
+        referenced_raw_ids,
+    })
+}
+
+fn context_raw_id(context: &crate::ReferenceCausalContext) -> u64 {
+    match context {
+        crate::ReferenceCausalContext::Ws(context) => context.raw.raw_record_id,
+        crate::ReferenceCausalContext::Rest(context) => context.raw.raw_record_id,
+    }
+}
+
+#[derive(Debug)]
+struct RawScan {
+    prefixes: BTreeMap<u64, PrefixCapture>,
+    index: Vec<RawIndexRecord>,
+    records: Vec<RawPhysicalRecord>,
+    target_events: Vec<RawTargetEvent>,
+}
+
+struct RawSegmentScanner {
+    segment: u64,
+    path: PathBuf,
+    metadata: Metadata,
+    reader: BufReader<File>,
+    hasher: Sha1,
+    bytes: u64,
+    physical_line: u64,
+}
+
+impl RawSegmentScanner {
+    fn open(spec: &ScanSpec, segment: u64) -> Result<Self, ReferenceForkRuntimeError> {
+        let path = raw_segment_path(&spec.paths.raw_base, segment)?;
+        validate_evidence_file(&path, &spec.evidence_root())?;
+        let (file, metadata) = open_evidence_file(&path)?;
+        Ok(Self {
+            segment,
+            path,
+            metadata,
+            reader: BufReader::new(file),
+            hasher: Sha1::new(),
+            bytes: 0,
+            physical_line: 0,
+        })
+    }
+
+    fn read_mapping(
+        &mut self,
+        spec: &ScanSpec,
+        mapping: &RawIndexRecord,
+        budget: &mut ScanBudget,
+    ) -> Result<(Vec<u8>, Vec<RawTargetEvent>), ReferenceForkRuntimeError> {
+        if mapping.segment != self.segment || mapping.line <= self.physical_line {
+            return Err(sequence_error(
+                &spec.paths.raw_index,
+                "raw physical mappings were duplicated or out of order",
+            ));
+        }
+        let mut mapped_line = None;
+        while self.physical_line < mapping.line {
+            let line = read_line(&mut self.reader, budget, &self.path)?;
+            if line.is_empty() {
+                return Err(sequence_error(
+                    &self.path,
+                    "raw segment ended before mapped line",
+                ));
+            }
+            self.physical_line = self.physical_line.saturating_add(1);
+            self.bytes = self
+                .bytes
+                .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+            self.hasher.update(&line);
+            if self.physical_line == mapping.line {
+                mapped_line = Some(line);
+            }
+        }
+        let line = mapped_line.expect("mapping loop reaches the requested physical line");
+        let exact_json = json_line_payload(&line, &self.path)?.to_vec();
+        let recording: RecordingLine = serde_json::from_slice(&exact_json)
+            .map_err(|error| recording_error(&self.path, error.to_string()))?;
+        if recording.v != RECORDING_SCHEMA_VERSION {
+            return Err(recording_error(
+                &self.path,
+                "unsupported raw recording schema",
+            ));
+        }
+        let mut events = Vec::new();
+        if recording.kind == RecordingKind::WsEvent {
+            let frame: MarketEventFrame = serde_json::from_value(recording.payload)
+                .map_err(|error| recording_error(&self.path, error.to_string()))?;
+            for (ordinal, event) in frame_events(&frame).into_iter().enumerate() {
+                if event_requires_target_journal(event, &spec.asset_id, &spec.condition_id) {
+                    events.push(RawTargetEvent {
+                        raw_record_id: mapping.raw_record_id,
+                        event_ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
+                    });
+                }
+            }
+        }
+        Ok((exact_json, events))
+    }
+
+    fn finish(self) -> (u64, PrefixCapture) {
+        let prefix = prefix_capture(
+            &self.path,
+            &self.metadata,
+            self.bytes,
+            self.physical_line,
+            self.hasher,
+        );
+        (self.segment, prefix)
+    }
+}
+
+fn raw_segment_path(base: &Path, segment: u64) -> Result<PathBuf, ReferenceForkRuntimeError> {
+    if segment == 0 {
+        return Ok(base.to_path_buf());
+    }
+    let file_name = base.file_name().ok_or_else(|| {
+        runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            "derived raw path did not name a file",
+        )
+    })?;
+    let mut rotated = file_name.to_os_string();
+    rotated.push(format!(".{segment:06}"));
+    Ok(base.with_file_name(rotated))
+}
+
+fn frame_events(frame: &MarketEventFrame) -> Vec<&MarketEvent> {
+    match frame {
+        MarketEventFrame::Single(event) => vec![event],
+        MarketEventFrame::Batch(events) => events.iter().collect(),
+    }
+}
+
+fn event_requires_target_journal(event: &MarketEvent, asset_id: &str, condition_id: &str) -> bool {
+    match event {
+        MarketEvent::Book(event) => event.asset_id == asset_id && event.market == condition_id,
+        MarketEvent::PriceChange(event) => {
+            event.market == condition_id
+                && event
+                    .price_changes
+                    .iter()
+                    .any(|change| change.asset_id == asset_id)
+        }
+        MarketEvent::TickSizeChange(event) => {
+            event.asset_id == asset_id && event.market == condition_id
+        }
+        MarketEvent::LastTradePrice(event) => event.market == condition_id,
+        MarketEvent::MarketResolved(event) => {
+            if event.assets_ids.is_empty() {
+                event.market == condition_id
+            } else {
+                event.assets_ids.iter().any(|target| target == asset_id)
+            }
+        }
+        MarketEvent::BestBidAsk(_) | MarketEvent::NewMarket(_) => false,
+    }
+}
+
+fn read_line(
+    reader: &mut BufReader<File>,
+    budget: &mut ScanBudget,
+    path: &Path,
+) -> Result<Vec<u8>, ReferenceForkRuntimeError> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
+        if available.is_empty() {
+            break;
+        }
+        let take = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |index| index.saturating_add(1));
+        let ends_record = available.get(take.saturating_sub(1)) == Some(&b'\n');
+        budget.charge(take)?;
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if ends_record {
+            break;
+        }
+    }
+    if !line.is_empty() && !line.ends_with(b"\n") {
+        return Err(recording_error(path, "unterminated JSONL record"));
+    }
+    Ok(line)
+}
+
+fn decode_json_line<T: for<'de> Deserialize<'de>>(
+    line: &[u8],
+    path: &Path,
+) -> Result<T, ReferenceForkRuntimeError> {
+    serde_json::from_slice(json_line_payload(line, path)?)
+        .map_err(|error| recording_error(path, error.to_string()))
+}
+
+fn json_line_payload<'a>(
+    line: &'a [u8],
+    path: &Path,
+) -> Result<&'a [u8], ReferenceForkRuntimeError> {
+    let payload = line
+        .strip_suffix(b"\n")
+        .ok_or_else(|| recording_error(path, "JSONL record did not end with a newline"))?;
+    Ok(payload.strip_suffix(b"\r").unwrap_or(payload))
+}
+
+fn prefix_capture(
+    path: &Path,
+    metadata: &Metadata,
+    captured_prefix_len: u64,
+    captured_prefix_records: u64,
+    hasher: Sha1,
+) -> PrefixCapture {
+    PrefixCapture {
+        path: path.to_path_buf(),
+        first_device: metadata_device(metadata),
+        first_inode: metadata_inode(metadata),
+        first_file_len: metadata.len(),
+        captured_prefix_len,
+        captured_prefix_records,
+        first_prefix_sha1: format!("{:x}", hasher.finalize()),
+    }
+}
+
+fn stabilize_prefix(
+    capture: PrefixCapture,
+    budget: &mut ScanBudget,
+) -> Result<StablePrefixWitness, ReferenceForkRuntimeError> {
+    let (file, metadata) = open_evidence_file(&capture.path)?;
+    if metadata_device(&metadata) != capture.first_device
+        || metadata_inode(&metadata) != capture.first_inode
+        || metadata.len() < capture.captured_prefix_len
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+            format!(
+                "evidence file was replaced or truncated: {}",
+                capture.path.display()
+            ),
+        ));
+    }
+    let mut take = file.take(capture.captured_prefix_len);
+    let mut hasher = Sha1::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut read_total = 0_u64;
+    loop {
+        let read = take
+            .read(&mut buffer)
+            .map_err(|error| file_error(&capture.path, error))?;
+        if read == 0 {
+            break;
+        }
+        budget.charge(read)?;
+        read_total = read_total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        hasher.update(&buffer[..read]);
+    }
+    if read_total != capture.captured_prefix_len {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+            format!(
+                "evidence prefix became unreadable: {}",
+                capture.path.display()
+            ),
+        ));
+    }
+    let second_prefix_sha1 = format!("{:x}", hasher.finalize());
+    if second_prefix_sha1 != capture.first_prefix_sha1 {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+            format!("evidence prefix mutated: {}", capture.path.display()),
+        ));
+    }
+    Ok(StablePrefixWitness {
+        first_device: capture.first_device,
+        first_inode: capture.first_inode,
+        second_device: metadata_device(&metadata),
+        second_inode: metadata_inode(&metadata),
+        captured_prefix_len: capture.captured_prefix_len,
+        first_file_len: capture.first_file_len,
+        second_file_len: metadata.len(),
+        captured_prefix_records: capture.captured_prefix_records,
+        first_prefix_sha1: capture.first_prefix_sha1,
+        second_prefix_sha1,
+    })
+}
+
+fn open_evidence_file(path: &Path) -> Result<(File, Metadata), ReferenceForkRuntimeError> {
+    let path_metadata = std::fs::symlink_metadata(path).map_err(|error| file_error(path, error))?;
+    if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            format!(
+                "evidence file must remain a regular non-symlink: {}",
+                path.display()
+            ),
+        ));
+    }
+    let file = File::open(path).map_err(|error| file_error(path, error))?;
+    let file_metadata = file.metadata().map_err(|error| file_error(path, error))?;
+    if metadata_device(&path_metadata) != metadata_device(&file_metadata)
+        || metadata_inode(&path_metadata) != metadata_inode(&file_metadata)
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            format!("evidence path changed while opening: {}", path.display()),
+        ));
+    }
+    Ok((file, file_metadata))
+}
+
+#[cfg(unix)]
+fn metadata_device(metadata: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.dev()
+}
+
+#[cfg(unix)]
+fn metadata_inode(metadata: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ino()
+}
+
+#[cfg(not(unix))]
+fn metadata_device(_metadata: &Metadata) -> u64 {
+    0
+}
+
+#[cfg(not(unix))]
+fn metadata_inode(_metadata: &Metadata) -> u64 {
+    0
+}
+
+fn file_error(path: &Path, error: io::Error) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::FileScan,
+        ReferenceForkRuntimeErrorCode::FileRead,
+        format!("{}: {error}", path.display()),
+    )
+}
+
+fn sequence_error(path: &Path, detail: impl AsRef<str>) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::FileScan,
+        ReferenceForkRuntimeErrorCode::InvalidSequence,
+        format!("{}: {}", path.display(), detail.as_ref()),
+    )
+}
+
+fn recording_error(path: &Path, detail: impl AsRef<str>) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::FileScan,
+        ReferenceForkRuntimeErrorCode::InvalidRecording,
+        format!("{}: {}", path.display(), detail.as_ref()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use serde_json::json;
+
+    use super::*;
+
+    const SOURCE: &str = "crypto-hourly";
+    const RUN_ID: &str = "0123456789abcdef0123456789abcdef";
+    const ASSET: &str = "asset-1";
+    const CONDITION: &str = "condition-1";
+
+    #[test]
+    fn decodes_primary_and_replica_role_spellings() {
+        for spelling in ["master", "primary"] {
+            assert_eq!(
+                decode_redis_role(&Value::Array(vec![Value::BulkString(
+                    spelling.as_bytes().to_vec()
+                )]))
+                .unwrap(),
+                RedisServerRole::Primary
+            );
+        }
+        for spelling in ["slave", "replica"] {
+            assert_eq!(
+                decode_redis_role(&Value::Array(vec![Value::SimpleString(
+                    spelling.to_owned()
+                )]))
+                .unwrap(),
+                RedisServerRole::Replica
+            );
+        }
+        assert!(decode_redis_role(&Value::Nil).is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_source_names() {
+        for source in ["", "../crypto", "crypto/hourly", "crypto.hourly", "🔥"] {
+            assert_eq!(
+                validate_source(source).unwrap_err().code,
+                ReferenceForkRuntimeErrorCode::InvalidSource
+            );
+        }
+        validate_source("crypto-hourly_2").unwrap();
+    }
+
+    #[test]
+    fn scanner_builds_bounded_happy_path_fixture() {
+        let fixture = Fixture::new();
+        let scan = scan_reference_evidence(fixture.spec(u64::MAX)).unwrap();
+        assert_eq!(scan.raw_index_coverage.scanned_through, 1);
+        assert_eq!(scan.journal_coverage.scanned_through, 1);
+        assert_eq!(scan.raw_index.len(), 1);
+        assert_eq!(scan.raw_records.len(), 1);
+        assert_eq!(
+            scan.target_raw_events,
+            vec![RawTargetEvent {
+                raw_record_id: 1,
+                event_ordinal: 0
+            }]
+        );
+        assert_eq!(scan.journal.len(), 1);
+        assert_eq!(scan.raw_segment_prefixes.len(), 1);
+    }
+
+    #[test]
+    fn scanner_retains_target_frame_persisted_after_lineage_max_raw_id() {
+        let fixture = Fixture::with_unjournaled_target();
+        let scan = scan_reference_evidence(fixture.spec(u64::MAX)).unwrap();
+        assert_eq!(scan.raw_index_coverage.scanned_through, 2);
+        assert_eq!(scan.raw_index.len(), 2);
+        assert_eq!(scan.raw_records.len(), 2);
+        assert_eq!(
+            scan.target_raw_events,
+            vec![
+                RawTargetEvent {
+                    raw_record_id: 1,
+                    event_ordinal: 0
+                },
+                RawTargetEvent {
+                    raw_record_id: 2,
+                    event_ordinal: 0
+                }
+            ]
+        );
+        assert_eq!(scan.journal.len(), 1);
+    }
+
+    #[test]
+    fn scanner_retains_unjournaled_market_resolution_after_lineage_tail() {
+        let fixture = Fixture::with_unjournaled_market_resolved();
+        let scan = scan_reference_evidence(fixture.spec(u64::MAX)).unwrap();
+        assert!(scan.target_raw_events.contains(&RawTargetEvent {
+            raw_record_id: 2,
+            event_ordinal: 0,
+        }));
+        assert_eq!(scan.journal.len(), 1);
+    }
+
+    #[test]
+    fn scanner_enforces_hard_byte_limit_before_retaining_a_line() {
+        let fixture = Fixture::new();
+        let error = scan_reference_evidence(fixture.spec(8)).unwrap_err();
+        assert_eq!(error.code, ReferenceForkRuntimeErrorCode::ScanLimitExceeded);
+    }
+
+    #[test]
+    fn stable_prefix_allows_append_and_rejects_truncate_or_replace() {
+        let directory = TestDirectory::new("prefix");
+        let path = directory.path.join("evidence.jsonl");
+        fs::write(&path, b"one\n").unwrap();
+
+        let append_capture = capture_entire_file(&path);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"two\n")
+            .unwrap();
+        let witness = stabilize_prefix(append_capture, &mut ScanBudget::new(1024)).unwrap();
+        assert_eq!(witness.captured_prefix_len, 4);
+        assert_eq!(witness.second_file_len, 8);
+
+        let truncate_capture = capture_entire_file(&path);
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_eq!(
+            stabilize_prefix(truncate_capture, &mut ScanBudget::new(1024))
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged
+        );
+
+        fs::write(&path, b"same\n").unwrap();
+        let replace_capture = capture_entire_file(&path);
+        fs::rename(&path, directory.path.join("evidence.old")).unwrap();
+        fs::write(&path, b"same\n").unwrap();
+        assert_eq!(
+            stabilize_prefix(replace_capture, &mut ScanBudget::new(1024))
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_root_and_symlink_evidence_file() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TestDirectory::new("symlink");
+        let real = directory.path.join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = directory.path.join("linked");
+        symlink(&real, &linked).unwrap();
+        assert_eq!(
+            evidence_paths(&linked, SOURCE).unwrap_err().code,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
+        );
+
+        let real_file = real.join("real.jsonl");
+        fs::write(&real_file, b"{}\n").unwrap();
+        let linked_file = real.join("linked.jsonl");
+        symlink(&real_file, &linked_file).unwrap();
+        assert_eq!(
+            validate_evidence_file(&linked_file, &real)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
+        );
+    }
+
+    fn capture_entire_file(path: &Path) -> PrefixCapture {
+        let bytes = fs::read(path).unwrap();
+        let metadata = fs::metadata(path).unwrap();
+        let mut hasher = Sha1::new();
+        hasher.update(&bytes);
+        prefix_capture(path, &metadata, bytes.len() as u64, 1, hasher)
+    }
+
+    struct Fixture {
+        _directory: TestDirectory,
+        paths: EvidencePaths,
+        raw_checkpoint: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let directory = TestDirectory::new("fixture");
+            let paths = evidence_paths(&directory.path, SOURCE).unwrap();
+            let raw_line = RecordingLine::new(
+                1_000,
+                RecordingKind::WsEvent,
+                json!({
+                    "event_type": "book",
+                    "asset_id": ASSET,
+                    "market": CONDITION,
+                    "bids": [],
+                    "asks": [],
+                    "timestamp": "100",
+                    "hash": "0000000000000000000000000000000000000000"
+                }),
+            );
+            let raw_json = serde_json::to_vec(&raw_line).unwrap();
+            write_json_line(&paths.raw_base, &raw_json);
+            let index = RawIndexRecord {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                run_id: RUN_ID.to_owned(),
+                raw_record_id: 1,
+                gap_epoch: 0,
+                segment: 0,
+                line: 1,
+                raw_sha1: crate::reference_raw_sha1(&raw_json),
+            };
+            write_serialized_line(&paths.raw_index, &index);
+
+            let state = crate::ReferenceBookState {
+                sync_state: crate::ReferenceSyncState::Synced {
+                    last_verified_hash: "0000000000000000000000000000000000000000".to_owned(),
+                },
+                timestamp: Some("100".to_owned()),
+                calculated_hash: Some("0000000000000000000000000000000000000000".to_owned()),
+                last_verified_hash: Some("0000000000000000000000000000000000000000".to_owned()),
+                recovery_incarnation: 1,
+                recovery_revision: 1,
+            };
+            let journal = ReferenceJournalRecord {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                run_id: RUN_ID.to_owned(),
+                causal_seq: 1,
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                source: crate::ReferenceMutationSource::WsBook,
+                disposition: crate::ReferenceDisposition::VerifiedRoot,
+                connection_generation: Some(1),
+                context: Some(crate::ReferenceCausalContext::Ws(crate::WsCausalContext {
+                    raw: crate::RawRecordingReceipt {
+                        run_id: RUN_ID.to_owned(),
+                        raw_record_id: 1,
+                        gap_epoch: 0,
+                    },
+                    connection_generation: 1,
+                    frame_ordinal: 1,
+                    event_ordinal: 0,
+                    asset_ordinal: 0,
+                })),
+                before: state.clone(),
+                after: state,
+                barrier_reason: None,
+            };
+            write_serialized_line(&paths.journal, &journal);
+            Self {
+                _directory: directory,
+                paths,
+                raw_checkpoint: 1,
+            }
+        }
+
+        fn with_unjournaled_target() -> Self {
+            Self::with_unjournaled_payload(json!({
+                "event_type": "price_change",
+                "market": CONDITION,
+                "price_changes": [{
+                    "asset_id": ASSET,
+                    "price": "0.50",
+                    "size": "2",
+                    "side": "BUY",
+                    "hash": "1111111111111111111111111111111111111111"
+                }],
+                "timestamp": "101"
+            }))
+        }
+
+        fn with_unjournaled_market_resolved() -> Self {
+            Self::with_unjournaled_payload(json!({
+                "event_type": "market_resolved",
+                "id": "market-event-1",
+                "market": CONDITION,
+                "assets_ids": [ASSET],
+                "winning_asset_id": ASSET,
+                "winning_outcome": "Yes",
+                "timestamp": "101"
+            }))
+        }
+
+        fn with_unjournaled_payload(payload: serde_json::Value) -> Self {
+            let mut fixture = Self::new();
+            let raw_line = RecordingLine::new(2_000, RecordingKind::WsEvent, payload);
+            let raw_json = serde_json::to_vec(&raw_line).unwrap();
+            append_json_line(&fixture.paths.raw_base, &raw_json);
+            let index = RawIndexRecord {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                run_id: RUN_ID.to_owned(),
+                raw_record_id: 2,
+                gap_epoch: 0,
+                segment: 0,
+                line: 2,
+                raw_sha1: crate::reference_raw_sha1(&raw_json),
+            };
+            append_serialized_line(&fixture.paths.raw_index, &index);
+            fixture.raw_checkpoint = 2;
+            fixture
+        }
+
+        fn spec(&self, max_scan_bytes: u64) -> ScanSpec {
+            ScanSpec {
+                paths: self.paths.clone(),
+                run_id: RUN_ID.to_owned(),
+                raw_gap_epoch: 0,
+                raw_checkpoint: self.raw_checkpoint,
+                journal_checkpoint: 1,
+                root_raw_id: 1,
+                max_raw_id: 1,
+                root_causal_seq: 1,
+                tail_causal_seq: 1,
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                max_scan_bytes,
+            }
+        }
+    }
+
+    fn write_serialized_line(path: &Path, value: &impl Serialize) {
+        write_json_line(path, &serde_json::to_vec(value).unwrap());
+    }
+
+    fn append_serialized_line(path: &Path, value: &impl Serialize) {
+        append_json_line(path, &serde_json::to_vec(value).unwrap());
+    }
+
+    fn write_json_line(path: &Path, json: &[u8]) {
+        let mut file = File::create(path).unwrap();
+        file.write_all(json).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
+    fn append_json_line(path: &Path, json: &[u8]) {
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(json).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
+    struct TestDirectory {
+        path: PathBuf,
+    }
+
+    impl TestDirectory {
+        fn new(label: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::current_dir()
+                .unwrap()
+                .join("target")
+                .join("evidence-io-tests")
+                .join(format!("{label}-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}

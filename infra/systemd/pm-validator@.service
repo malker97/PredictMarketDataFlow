@@ -8,10 +8,12 @@ StartLimitBurst=5
 [Service]
 Type=simple
 DynamicUser=yes
+SupplementaryGroups=pm-reference-audit
 StateDirectory=pm-validator-%i
 WorkingDirectory=/var/lib/pm-validator-%i
 EnvironmentFile=/etc/pm-validator/%i.env
 ExecStart=/usr/local/bin/pm-validator
+ReadOnlyPaths=/var/lib/pm-reference-evidence
 
 Restart=on-failure
 RestartSec=10s

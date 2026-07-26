@@ -1,0 +1,1609 @@
+//! Fail-closed, retrospective verification of a same-timestamp upstream reference fork.
+//!
+//! Redis evidence is only a bounded descriptor and a seqlock fence.  The verifier below accepts
+//! two Redis reads plus two stable-EOF observations and independently checks every raw/index and
+//! causal-journal record needed to replay the published lineage.  It never changes the original
+//! validator observation; callers may only append the returned decision.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use pm_core::types::events::{MarketEvent, MarketEventFrame};
+use pm_core::types::recording::{RecordingKind, RecordingLine, RECORDING_SCHEMA_VERSION};
+use pm_core::types::rest::OrderBookResponse;
+use pm_orderbook::{generate_orderbook_summary_hash, OrderBook, SyncState};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    ReferenceForkEvidenceManifest, ReferenceForkProof, ViewSnapshotDocument, ViewSyncState,
+    ViewTopDocument,
+};
+
+pub use crate::model::ReferenceForkPrefixWitness as StablePrefixWitness;
+
+const EVIDENCE_SCHEMA_VERSION: u8 = 1;
+const VIEW_SCHEMA_VERSION: u8 = 2;
+const VERIFIED_WS_PREFIX_RETENTION: usize = 64;
+
+/// Source-wide evidence-gate state written by `pm-marketdata`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceEvidenceGateState {
+    /// A full evidence sweep is incomplete or a producer invariant changed.
+    Invalid,
+    /// A stable full evidence sweep completed.
+    Ready,
+}
+
+/// Serde-compatible read model for `pm:v2:reference-evidence-health:<source>`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceEvidenceGate {
+    pub schema_version: u8,
+    pub source: String,
+    pub producer_instance_id: String,
+    pub published_at_ms: u64,
+    pub state: ReferenceEvidenceGateState,
+    pub global_invalidation_epoch: u64,
+    pub raw_gap_epoch: Option<u64>,
+    pub writers_healthy: Option<bool>,
+}
+
+/// Process-local recovery authority bound to one materialized view.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceRecoveryToken {
+    pub incarnation: u64,
+    pub revision: u64,
+}
+
+/// Publisher seqlock proving no source frame straddled the captured view/checkpoints.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceIngressFence {
+    pub started_at_ms: u64,
+    pub ingress_seq: u64,
+}
+
+/// Stable synchronization-state projection recorded by the causal journal.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReferenceSyncState {
+    Synced {
+        last_verified_hash: String,
+    },
+    Pending {
+        timestamp: String,
+        expected_hash: String,
+    },
+    Dirty {
+        reason: String,
+    },
+    Resyncing {
+        epoch: String,
+    },
+}
+
+/// Stable before/after book projection recorded under the live mutation lock.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceBookState {
+    pub sync_state: ReferenceSyncState,
+    pub timestamp: Option<String>,
+    pub calculated_hash: Option<String>,
+    pub last_verified_hash: Option<String>,
+    pub recovery_incarnation: u64,
+    pub recovery_revision: u64,
+}
+
+impl ReferenceBookState {
+    fn verified_hash(&self) -> Option<&str> {
+        let verified = self.last_verified_hash.as_deref()?;
+        (self.calculated_hash.as_deref() == Some(verified)
+            && matches!(
+                &self.sync_state,
+                ReferenceSyncState::Synced { last_verified_hash }
+                    if last_verified_hash == verified
+            ))
+        .then_some(verified)
+    }
+}
+
+/// Completeness state of one bounded per-asset lineage descriptor.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReferenceLineageStatus {
+    Complete,
+    Incomplete { reason: String },
+}
+
+/// Bounded descriptor published beside one top/snapshot revision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceLineageDescriptor {
+    pub status: ReferenceLineageStatus,
+    pub lineage_truncated: bool,
+    pub run_id: String,
+    pub connection_generation: Option<u64>,
+    pub root_causal_seq: Option<u64>,
+    pub tail_causal_seq: Option<u64>,
+    pub root_raw_record_id: Option<u64>,
+    pub tail_raw_record_id: Option<u64>,
+    pub max_raw_record_id: Option<u64>,
+    pub raw_gap_epoch: Option<u64>,
+    pub root_state: Option<ReferenceBookState>,
+    pub tail_state: Option<ReferenceBookState>,
+}
+
+/// Raw-recorder checkpoint embedded in per-asset evidence.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RawRecordingCheckpoint {
+    pub run_id: String,
+    pub base_path: PathBuf,
+    pub index_path: PathBuf,
+    pub accepted_record_id: u64,
+    pub persisted_record_id: u64,
+    pub ingress_started_seq: u64,
+    pub ingress_completed_seq: u64,
+    pub gap_epoch: u64,
+    pub writer_alive: bool,
+}
+
+/// Causal-journal checkpoint embedded in per-asset evidence.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceJournalCheckpoint {
+    pub run_id: String,
+    pub path: PathBuf,
+    pub accepted_causal_seq: u64,
+    pub persisted_causal_seq: u64,
+    pub writer_alive: bool,
+    pub raw: RawRecordingCheckpoint,
+}
+
+/// Serde-compatible read model for one per-asset reference-evidence document.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceEvidenceDocument {
+    pub schema_version: u8,
+    pub view_version: u64,
+    pub producer_instance_id: String,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub published_at_ms: u64,
+    pub timestamp: String,
+    pub last_verified_hash: String,
+    pub recovery_token: ReferenceRecoveryToken,
+    pub global_invalidation_epoch: u64,
+    pub ingress_fence: ReferenceIngressFence,
+    pub lineage: ReferenceLineageDescriptor,
+    pub journal: ReferenceJournalCheckpoint,
+}
+
+/// One atomic per-asset Redis read.  Missing members remain explicit and fail closed.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceAssetRead {
+    pub top: Option<ViewTopDocument>,
+    pub snapshot: Option<ViewSnapshotDocument>,
+    pub evidence: Option<ReferenceEvidenceDocument>,
+}
+
+/// Sidecar mapping from a run-local raw id to one exact physical raw JSON line.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RawIndexRecord {
+    pub schema_version: u8,
+    pub run_id: String,
+    pub raw_record_id: u64,
+    pub gap_epoch: u64,
+    pub segment: u64,
+    pub line: u64,
+    pub raw_sha1: String,
+}
+
+/// Exact raw bytes found at a sidecar `(segment,line)` location (without the trailing newline).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawPhysicalRecord {
+    pub segment: u64,
+    pub line: u64,
+    pub exact_json: Vec<u8>,
+}
+
+/// Join identity attached to a causal record.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RawRecordingReceipt {
+    pub run_id: String,
+    pub raw_record_id: u64,
+    pub gap_epoch: u64,
+}
+
+/// WebSocket-frame position attached to one lock-scoped causal mutation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WsCausalContext {
+    pub raw: RawRecordingReceipt,
+    pub connection_generation: u64,
+    pub frame_ordinal: u64,
+    pub event_ordinal: u32,
+    pub asset_ordinal: u32,
+}
+
+/// REST response identity attached to the narrowly allowed self-contained REST root.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RestCausalContext {
+    pub raw: RawRecordingReceipt,
+    pub connection_generation: u64,
+}
+
+/// Raw source identity carried by one causal transition.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ReferenceCausalContext {
+    Ws(WsCausalContext),
+    Rest(RestCausalContext),
+}
+
+impl ReferenceCausalContext {
+    fn raw(&self) -> &RawRecordingReceipt {
+        match self {
+            Self::Ws(context) => &context.raw,
+            Self::Rest(context) => &context.raw,
+        }
+    }
+
+    fn connection_generation(&self) -> u64 {
+        match self {
+            Self::Ws(context) => context.connection_generation,
+            Self::Rest(context) => context.connection_generation,
+        }
+    }
+}
+
+/// Allowlisted producer source taxonomy.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceMutationSource {
+    WsBook,
+    WsPriceChange,
+    WsTickSize,
+    WsLastTradePrice,
+    WsQuietFinalize,
+    WsContinuityBarrier,
+    SubscriptionChange,
+    RestAuditRecovery,
+    RestResync,
+    TargetRefresh,
+}
+
+/// Stable producer disposition taxonomy.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceDisposition {
+    VerifiedRoot,
+    VerifiedMutation,
+    PendingMutation,
+    Rejected,
+    Barrier,
+}
+
+/// Serde-compatible causal-journal v1 record.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceJournalRecord {
+    pub schema_version: u8,
+    pub run_id: String,
+    pub causal_seq: u64,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub source: ReferenceMutationSource,
+    pub disposition: ReferenceDisposition,
+    pub connection_generation: Option<u64>,
+    pub context: Option<ReferenceCausalContext>,
+    pub before: ReferenceBookState,
+    pub after: ReferenceBookState,
+    pub barrier_reason: Option<String>,
+}
+
+/// Streaming-scanner proof that a run-local sequence was checked through a checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequentialScanCoverage {
+    pub schema_version: u8,
+    pub run_id: String,
+    pub scanned_through: u64,
+    pub sequence_complete: bool,
+    pub retained_mapping_records: u64,
+    pub retained_target_records: u64,
+}
+
+/// One target-affecting WS event found while streaming the bounded raw prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RawTargetEvent {
+    pub raw_record_id: u64,
+    pub event_ordinal: u32,
+}
+
+/// Stable-prefix witnesses plus the bounded proof subset produced by a streaming scanner.
+///
+/// The scanner validates global id continuity without retaining all historic payloads. Only
+/// sidecar/raw rows referenced by the lineage, target-event identities found between root and
+/// tail, and target causal records are retained here.
+#[derive(Clone, Debug)]
+pub struct ReferenceEvidenceScan {
+    pub raw_index_prefix: StablePrefixWitness,
+    pub journal_prefix: StablePrefixWitness,
+    pub raw_segment_prefixes: BTreeMap<u64, StablePrefixWitness>,
+    pub raw_index_coverage: SequentialScanCoverage,
+    pub journal_coverage: SequentialScanCoverage,
+    pub raw_index: Vec<RawIndexRecord>,
+    pub raw_records: Vec<RawPhysicalRecord>,
+    pub target_raw_events: Vec<RawTargetEvent>,
+    pub journal: Vec<ReferenceJournalRecord>,
+}
+
+/// Original fail-closed same-timestamp mismatch retained by the validator.
+#[derive(Clone, Debug)]
+pub struct ReferenceForkObservation {
+    pub asset_id: String,
+    pub condition_id: String,
+    pub checked_at_ms: u64,
+    pub ws_timestamp: String,
+    pub ws_hash: String,
+    pub view_version: u64,
+    pub rest_book: OrderBookResponse,
+}
+
+/// Later independent REST observation used to prove exact higher-timestamp convergence.
+#[derive(Clone, Debug)]
+pub struct ReferenceForkConvergence {
+    pub validation_event_id: String,
+    pub validation_sequence: u64,
+    pub validation_round: u64,
+    pub checked_at_ms: u64,
+    pub view_version: u64,
+    pub rest_book: OrderBookResponse,
+}
+
+/// Complete input to the pure evidence verifier.
+#[derive(Clone, Debug)]
+pub struct ReferenceForkVerificationInput {
+    pub source: String,
+    pub now_ms: u64,
+    pub gate_freshness_ms: u64,
+    pub gate_first: Option<ReferenceEvidenceGate>,
+    pub asset_first: ReferenceAssetRead,
+    pub scan: ReferenceEvidenceScan,
+    pub asset_second: ReferenceAssetRead,
+    pub gate_second: Option<ReferenceEvidenceGate>,
+    pub observation: ReferenceForkObservation,
+    pub convergence: ReferenceForkConvergence,
+}
+
+/// Stable fail-closed reason codes.  A caller may persist `code()` values in append-only JSONL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReconciliationFailureReason {
+    MissingEvidence,
+    UnsupportedSchema,
+    GateNotReady,
+    GateChanged,
+    GateStale,
+    GateTimeInvalid,
+    AssetReadChanged,
+    AssetIdentityMismatch,
+    ViewNotSynced,
+    CheckpointInvalid,
+    LineageIncomplete,
+    StablePrefixChanged,
+    RawIndexInvalid,
+    RawDigestMismatch,
+    RawMappingMissing,
+    JournalInvalid,
+    JournalGap,
+    JournalBarrier,
+    JournalContinuityMismatch,
+    RawEventUnjournaled,
+    ReplayFailed,
+    ReplayStateMismatch,
+    CandidateNotFound,
+    CandidateNotSelfVerified,
+    RestNotSelfVerified,
+    NotSameTimestampMismatch,
+    IntraBatchPrefix,
+    PrefixEvidenceTruncated,
+    ConvergenceNotHigher,
+    ConvergenceNotExact,
+    ConvergenceNotAtTail,
+}
+
+impl ReconciliationFailureReason {
+    /// Stable snake-case spelling for persisted reason-code arrays.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::MissingEvidence => "missing_evidence",
+            Self::UnsupportedSchema => "unsupported_schema",
+            Self::GateNotReady => "gate_not_ready",
+            Self::GateChanged => "gate_changed",
+            Self::GateStale => "gate_stale",
+            Self::GateTimeInvalid => "gate_time_invalid",
+            Self::AssetReadChanged => "asset_read_changed",
+            Self::AssetIdentityMismatch => "asset_identity_mismatch",
+            Self::ViewNotSynced => "view_not_synced",
+            Self::CheckpointInvalid => "checkpoint_invalid",
+            Self::LineageIncomplete => "lineage_incomplete",
+            Self::StablePrefixChanged => "stable_prefix_changed",
+            Self::RawIndexInvalid => "raw_index_invalid",
+            Self::RawDigestMismatch => "raw_digest_mismatch",
+            Self::RawMappingMissing => "raw_mapping_missing",
+            Self::JournalInvalid => "journal_invalid",
+            Self::JournalGap => "journal_gap",
+            Self::JournalBarrier => "journal_barrier",
+            Self::JournalContinuityMismatch => "journal_continuity_mismatch",
+            Self::RawEventUnjournaled => "raw_event_unjournaled",
+            Self::ReplayFailed => "replay_failed",
+            Self::ReplayStateMismatch => "replay_state_mismatch",
+            Self::CandidateNotFound => "candidate_not_found",
+            Self::CandidateNotSelfVerified => "candidate_not_self_verified",
+            Self::RestNotSelfVerified => "rest_not_self_verified",
+            Self::NotSameTimestampMismatch => "not_same_timestamp_mismatch",
+            Self::IntraBatchPrefix => "intra_batch_prefix",
+            Self::PrefixEvidenceTruncated => "prefix_evidence_truncated",
+            Self::ConvergenceNotHigher => "convergence_not_higher",
+            Self::ConvergenceNotExact => "convergence_not_exact",
+            Self::ConvergenceNotAtTail => "convergence_not_at_tail",
+        }
+    }
+}
+
+/// Result of the retrospective verifier.  `Unresolved` never alters the raw validator verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceForkVerification {
+    Reconciled(Box<ReferenceForkProof>),
+    Unresolved {
+        reasons: BTreeSet<ReconciliationFailureReason>,
+    },
+}
+
+impl ReferenceForkVerification {
+    fn unresolved(reason: ReconciliationFailureReason) -> Self {
+        Self::Unresolved {
+            reasons: BTreeSet::from([reason]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SemanticGate<'a> {
+    producer_instance_id: &'a str,
+    global_invalidation_epoch: u64,
+    raw_gap_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CompleteLineage<'a> {
+    root_seq: u64,
+    tail_seq: u64,
+    root_raw_id: u64,
+    tail_raw_id: u64,
+    max_raw_id: u64,
+    connection_generation: u64,
+    raw_gap_epoch: u64,
+    root_state: &'a ReferenceBookState,
+    tail_state: &'a ReferenceBookState,
+}
+
+#[derive(Clone, Copy)]
+struct CandidateReplayMatch {
+    causal_seq: u64,
+    rest_was_prefix: bool,
+    prefix_evidence_truncated: bool,
+}
+
+struct ReplayResult {
+    candidate: Option<CandidateReplayMatch>,
+    convergence_causal_seq: Option<u64>,
+    tail_book: OrderBook,
+}
+
+/// Independently verifies one retrospective upstream-reference-fork candidate.
+#[must_use]
+pub fn verify_reference_fork(input: &ReferenceForkVerificationInput) -> ReferenceForkVerification {
+    match verify_reference_fork_inner(input) {
+        Ok(proof) => ReferenceForkVerification::Reconciled(Box::new(proof)),
+        Err(reason) => ReferenceForkVerification::unresolved(reason),
+    }
+}
+
+fn verify_reference_fork_inner(
+    input: &ReferenceForkVerificationInput,
+) -> Result<ReferenceForkProof, ReconciliationFailureReason> {
+    let gate_first = input
+        .gate_first
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let gate_second = input
+        .gate_second
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let proof_end_ms = input.convergence.checked_at_ms;
+    let gate_token = validate_gates(input, gate_first, gate_second, proof_end_ms)?;
+
+    if input.asset_first != input.asset_second {
+        return Err(ReconciliationFailureReason::AssetReadChanged);
+    }
+    let (top, snapshot, evidence, lineage) = validate_asset_read(
+        &input.asset_first,
+        &input.observation.asset_id,
+        &input.observation.condition_id,
+        gate_token,
+    )?;
+    if evidence.ingress_fence.started_at_ms <= proof_end_ms {
+        return Err(ReconciliationFailureReason::GateTimeInvalid);
+    }
+    if gate_first.published_at_ms < evidence.published_at_ms
+        || gate_second.published_at_ms < evidence.published_at_ms
+    {
+        return Err(ReconciliationFailureReason::GateTimeInvalid);
+    }
+    validate_stable_prefixes(&input.scan)?;
+    let raw = validate_raw_evidence(&input.scan, evidence, lineage)?;
+    let journal = validate_journal(&input.scan, evidence, lineage)?;
+    validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage)?;
+    validate_candidate_input(input)?;
+    validate_convergence_input(input, evidence.view_version)?;
+
+    let replay = replay_lineage(raw, &journal, evidence, lineage, input)?;
+    validate_materialized_tail(top, snapshot, evidence, lineage, &replay.tail_book)?;
+    let evidence_tail_book = replay_orderbook_response(&replay.tail_book, evidence)?;
+    let candidate = replay
+        .candidate
+        .ok_or(ReconciliationFailureReason::CandidateNotFound)?;
+    if candidate.rest_was_prefix {
+        return Err(ReconciliationFailureReason::IntraBatchPrefix);
+    }
+    if candidate.prefix_evidence_truncated {
+        return Err(ReconciliationFailureReason::PrefixEvidenceTruncated);
+    }
+    let convergence_causal_seq = replay
+        .convergence_causal_seq
+        .ok_or(ReconciliationFailureReason::ConvergenceNotAtTail)?;
+    let evidence_manifest = ReferenceForkEvidenceManifest {
+        schema_version: EVIDENCE_SCHEMA_VERSION,
+        source: input.source.clone(),
+        verified_at_ms: input.now_ms,
+        gate_freshness_ms: input.gate_freshness_ms,
+        gate_first: serde_json::to_value(gate_first)
+            .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
+        gate_second: serde_json::to_value(gate_second)
+            .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
+        asset_first: serde_json::to_value(&input.asset_first)
+            .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
+        asset_second: serde_json::to_value(&input.asset_second)
+            .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
+        raw_index_prefix: input.scan.raw_index_prefix.clone(),
+        journal_prefix: input.scan.journal_prefix.clone(),
+        raw_segment_prefixes: input.scan.raw_segment_prefixes.clone(),
+        raw_index_scanned_through: input.scan.raw_index_coverage.scanned_through,
+        raw_index_sequence_complete: input.scan.raw_index_coverage.sequence_complete,
+        raw_index_retained_mapping_records: input.scan.raw_index_coverage.retained_mapping_records,
+        raw_index_retained_target_records: input.scan.raw_index_coverage.retained_target_records,
+        journal_scanned_through: input.scan.journal_coverage.scanned_through,
+        journal_sequence_complete: input.scan.journal_coverage.sequence_complete,
+        journal_retained_target_records: input.scan.journal_coverage.retained_target_records,
+    };
+
+    Ok(ReferenceForkProof {
+        producer_instance_id: evidence.producer_instance_id.clone(),
+        global_invalidation_epoch: evidence.global_invalidation_epoch,
+        raw_gap_epoch: lineage.raw_gap_epoch,
+        candidate_view_version: input.observation.view_version,
+        convergence_view_version: input.convergence.view_version,
+        evidence_view_version: evidence.view_version,
+        recovery_incarnation: evidence.recovery_token.incarnation,
+        recovery_revision: evidence.recovery_token.revision,
+        root_causal_seq: lineage.root_seq,
+        candidate_causal_seq: candidate.causal_seq,
+        convergence_causal_seq,
+        evidence_tail_causal_seq: lineage.tail_seq,
+        root_raw_record_id: lineage.root_raw_id,
+        max_raw_record_id: lineage.max_raw_id,
+        evidence_tail_raw_record_id: lineage.tail_raw_id,
+        evidence_tail_timestamp: evidence.timestamp.clone(),
+        evidence_tail_hash: evidence.last_verified_hash.clone(),
+        evidence_tail_book,
+        candidate_timestamp: input.observation.ws_timestamp.clone(),
+        ws_hash: input.observation.ws_hash.clone(),
+        rest_hash: input.observation.rest_book.hash.clone(),
+        convergence_event_id: input.convergence.validation_event_id.clone(),
+        convergence_sequence: input.convergence.validation_sequence,
+        convergence_round: input.convergence.validation_round,
+        convergence_checked_at_ms: input.convergence.checked_at_ms,
+        convergence_timestamp: input.convergence.rest_book.timestamp.clone(),
+        convergence_hash: input.convergence.rest_book.hash.clone(),
+        convergence_rest_book: input.convergence.rest_book.clone(),
+        evidence_manifest,
+    })
+}
+
+fn validate_gates<'a>(
+    input: &'a ReferenceForkVerificationInput,
+    first: &'a ReferenceEvidenceGate,
+    second: &'a ReferenceEvidenceGate,
+    proof_end_ms: u64,
+) -> Result<SemanticGate<'a>, ReconciliationFailureReason> {
+    if first.schema_version != EVIDENCE_SCHEMA_VERSION
+        || second.schema_version != EVIDENCE_SCHEMA_VERSION
+    {
+        return Err(ReconciliationFailureReason::UnsupportedSchema);
+    }
+    if first.source != input.source || second.source != input.source {
+        return Err(ReconciliationFailureReason::GateChanged);
+    }
+    if first.state != ReferenceEvidenceGateState::Ready
+        || second.state != ReferenceEvidenceGateState::Ready
+        || first.writers_healthy != Some(true)
+        || second.writers_healthy != Some(true)
+    {
+        return Err(ReconciliationFailureReason::GateNotReady);
+    }
+    let raw_gap_epoch = first
+        .raw_gap_epoch
+        .ok_or(ReconciliationFailureReason::GateNotReady)?;
+    if second.raw_gap_epoch != Some(raw_gap_epoch)
+        || first.producer_instance_id != second.producer_instance_id
+        || first.global_invalidation_epoch != second.global_invalidation_epoch
+    {
+        return Err(ReconciliationFailureReason::GateChanged);
+    }
+    for gate in [first, second] {
+        if gate.published_at_ms > input.now_ms || gate.published_at_ms < proof_end_ms {
+            return Err(ReconciliationFailureReason::GateTimeInvalid);
+        }
+        if input.now_ms.saturating_sub(gate.published_at_ms) > input.gate_freshness_ms {
+            return Err(ReconciliationFailureReason::GateStale);
+        }
+    }
+    if second.published_at_ms < first.published_at_ms {
+        return Err(ReconciliationFailureReason::GateTimeInvalid);
+    }
+    Ok(SemanticGate {
+        producer_instance_id: &first.producer_instance_id,
+        global_invalidation_epoch: first.global_invalidation_epoch,
+        raw_gap_epoch,
+    })
+}
+
+fn validate_asset_read<'a>(
+    read: &'a ReferenceAssetRead,
+    asset_id: &str,
+    condition_id: &str,
+    gate: SemanticGate<'_>,
+) -> Result<
+    (
+        &'a ViewTopDocument,
+        &'a ViewSnapshotDocument,
+        &'a ReferenceEvidenceDocument,
+        CompleteLineage<'a>,
+    ),
+    ReconciliationFailureReason,
+> {
+    let top = read
+        .top
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let snapshot = read
+        .snapshot
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let evidence = read
+        .evidence
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    if top.schema_version != VIEW_SCHEMA_VERSION
+        || snapshot.schema_version != VIEW_SCHEMA_VERSION
+        || evidence.schema_version != EVIDENCE_SCHEMA_VERSION
+    {
+        return Err(ReconciliationFailureReason::UnsupportedSchema);
+    }
+    if top.sync_state != ViewSyncState::Synced
+        || snapshot.sync_state != ViewSyncState::Synced
+        || top.last_verified_hash.is_none()
+    {
+        return Err(ReconciliationFailureReason::ViewNotSynced);
+    }
+    let timestamp = top
+        .timestamp
+        .as_deref()
+        .ok_or(ReconciliationFailureReason::ViewNotSynced)?;
+    let top_hash = top
+        .last_verified_hash
+        .as_deref()
+        .ok_or(ReconciliationFailureReason::ViewNotSynced)?;
+    let common_identity = top.asset_id == asset_id
+        && snapshot.asset_id == asset_id
+        && evidence.asset_id == asset_id
+        && top.condition_id == condition_id
+        && snapshot.condition_id == condition_id
+        && evidence.condition_id == condition_id
+        && top.view_version == snapshot.view_version
+        && top.view_version == evidence.view_version
+        && timestamp == snapshot.timestamp
+        && timestamp == evidence.timestamp
+        && top_hash == snapshot.last_verified_hash
+        && top_hash == evidence.last_verified_hash
+        && top.published_at_ms == snapshot.published_at_ms
+        && top.published_at_ms == evidence.published_at_ms;
+    if !common_identity {
+        return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+    }
+    if evidence.producer_instance_id != gate.producer_instance_id
+        || evidence.global_invalidation_epoch != gate.global_invalidation_epoch
+    {
+        return Err(ReconciliationFailureReason::GateChanged);
+    }
+    let descriptor = &evidence.lineage;
+    if !matches!(descriptor.status, ReferenceLineageStatus::Complete)
+        || descriptor.lineage_truncated
+    {
+        return Err(ReconciliationFailureReason::LineageIncomplete);
+    }
+    let lineage = CompleteLineage {
+        root_seq: descriptor
+            .root_causal_seq
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        tail_seq: descriptor
+            .tail_causal_seq
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        root_raw_id: descriptor
+            .root_raw_record_id
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        tail_raw_id: descriptor
+            .tail_raw_record_id
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        max_raw_id: descriptor
+            .max_raw_record_id
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        connection_generation: descriptor
+            .connection_generation
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        raw_gap_epoch: descriptor
+            .raw_gap_epoch
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        root_state: descriptor
+            .root_state
+            .as_ref()
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+        tail_state: descriptor
+            .tail_state
+            .as_ref()
+            .ok_or(ReconciliationFailureReason::LineageIncomplete)?,
+    };
+    if lineage.root_seq == 0
+        || lineage.root_seq > lineage.tail_seq
+        || lineage.root_raw_id == 0
+        || lineage.root_raw_id > lineage.max_raw_id
+        || lineage.tail_raw_id < lineage.root_raw_id
+        || lineage.tail_raw_id > lineage.max_raw_id
+        || lineage.raw_gap_epoch != gate.raw_gap_epoch
+        || descriptor.run_id != evidence.producer_instance_id
+        || evidence.journal.run_id != evidence.producer_instance_id
+        || evidence.journal.raw.run_id != evidence.producer_instance_id
+        || evidence.journal.raw.gap_epoch != gate.raw_gap_epoch
+        || !evidence.journal.writer_alive
+        || !evidence.journal.raw.writer_alive
+        || evidence.journal.accepted_causal_seq != evidence.journal.persisted_causal_seq
+        || evidence.journal.raw.accepted_record_id != evidence.journal.raw.persisted_record_id
+        || evidence.journal.raw.ingress_started_seq != evidence.ingress_fence.ingress_seq
+        || evidence.journal.raw.ingress_completed_seq != evidence.ingress_fence.ingress_seq
+        || evidence.journal.accepted_causal_seq < lineage.tail_seq
+        || evidence.journal.persisted_causal_seq < lineage.tail_seq
+        || evidence.journal.raw.accepted_record_id < lineage.max_raw_id
+        || evidence.journal.raw.persisted_record_id < lineage.max_raw_id
+    {
+        return Err(ReconciliationFailureReason::CheckpointInvalid);
+    }
+    let tail_hash = lineage
+        .tail_state
+        .verified_hash()
+        .ok_or(ReconciliationFailureReason::LineageIncomplete)?;
+    if tail_hash != evidence.last_verified_hash
+        || lineage.tail_state.timestamp.as_deref() != Some(evidence.timestamp.as_str())
+        || lineage.tail_state.recovery_incarnation != evidence.recovery_token.incarnation
+        || lineage.tail_state.recovery_revision != evidence.recovery_token.revision
+        || lineage.root_state.recovery_incarnation != evidence.recovery_token.incarnation
+        || lineage.root_state.recovery_revision != evidence.recovery_token.revision
+        || lineage.root_state.verified_hash().is_none()
+    {
+        return Err(ReconciliationFailureReason::LineageIncomplete);
+    }
+    Ok((top, snapshot, evidence, lineage))
+}
+
+fn validate_stable_prefixes(
+    scan: &ReferenceEvidenceScan,
+) -> Result<(), ReconciliationFailureReason> {
+    for witness in std::iter::once(&scan.raw_index_prefix)
+        .chain(std::iter::once(&scan.journal_prefix))
+        .chain(scan.raw_segment_prefixes.values())
+    {
+        if witness.first_device != witness.second_device
+            || witness.first_inode != witness.second_inode
+            || witness.first_file_len < witness.captured_prefix_len
+            || witness.second_file_len < witness.captured_prefix_len
+            || !valid_sha1_hex(&witness.first_prefix_sha1)
+            || witness.first_prefix_sha1 != witness.second_prefix_sha1
+        {
+            return Err(ReconciliationFailureReason::StablePrefixChanged);
+        }
+    }
+    if scan.raw_index_prefix.captured_prefix_records < scan.raw_index_coverage.scanned_through
+        || scan.journal_prefix.captured_prefix_records < scan.journal_coverage.scanned_through
+    {
+        return Err(ReconciliationFailureReason::StablePrefixChanged);
+    }
+    Ok(())
+}
+
+fn validate_raw_evidence(
+    scan: &ReferenceEvidenceScan,
+    evidence: &ReferenceEvidenceDocument,
+    lineage: CompleteLineage<'_>,
+) -> Result<BTreeMap<u64, DecodedRawRecord>, ReconciliationFailureReason> {
+    let coverage = &scan.raw_index_coverage;
+    if coverage.schema_version != EVIDENCE_SCHEMA_VERSION
+        || coverage.run_id != evidence.producer_instance_id
+        || !coverage.sequence_complete
+        || coverage.scanned_through < evidence.journal.raw.persisted_record_id
+        || coverage.retained_mapping_records
+            != u64::try_from(scan.raw_index.len()).unwrap_or(u64::MAX)
+        || coverage.retained_target_records
+            != u64::try_from(scan.target_raw_events.len()).unwrap_or(u64::MAX)
+    {
+        return Err(ReconciliationFailureReason::RawIndexInvalid);
+    }
+    let physical = scan
+        .raw_records
+        .iter()
+        .map(|record| ((record.segment, record.line), record))
+        .collect::<BTreeMap<_, _>>();
+    if physical.len() != scan.raw_records.len() {
+        return Err(ReconciliationFailureReason::RawIndexInvalid);
+    }
+    let mut result = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
+    for index in &scan.raw_index {
+        if index.schema_version != EVIDENCE_SCHEMA_VERSION
+            || index.run_id != evidence.producer_instance_id
+            || index.raw_record_id == 0
+            || index.raw_record_id > evidence.journal.raw.persisted_record_id
+            || index.gap_epoch != lineage.raw_gap_epoch
+            || !valid_sha1_hex(&index.raw_sha1)
+            || !seen_ids.insert(index.raw_record_id)
+        {
+            return Err(ReconciliationFailureReason::RawIndexInvalid);
+        }
+        let segment_prefix = scan
+            .raw_segment_prefixes
+            .get(&index.segment)
+            .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+        if index.line == 0 || index.line > segment_prefix.captured_prefix_records {
+            return Err(ReconciliationFailureReason::RawMappingMissing);
+        }
+        let record = physical
+            .get(&(index.segment, index.line))
+            .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+        if reference_raw_sha1(&record.exact_json) != index.raw_sha1 {
+            return Err(ReconciliationFailureReason::RawDigestMismatch);
+        }
+        let line: RecordingLine = serde_json::from_slice(&record.exact_json)
+            .map_err(|_| ReconciliationFailureReason::RawIndexInvalid)?;
+        if line.v != RECORDING_SCHEMA_VERSION {
+            return Err(ReconciliationFailureReason::UnsupportedSchema);
+        }
+        result.insert(index.raw_record_id, DecodedRawRecord { line });
+    }
+    if !result.contains_key(&lineage.root_raw_id) || !result.contains_key(&lineage.max_raw_id) {
+        return Err(ReconciliationFailureReason::RawMappingMissing);
+    }
+    Ok(result)
+}
+
+struct DecodedRawRecord {
+    line: RecordingLine,
+}
+
+fn validate_journal<'a>(
+    scan: &'a ReferenceEvidenceScan,
+    evidence: &ReferenceEvidenceDocument,
+    lineage: CompleteLineage<'_>,
+) -> Result<Vec<&'a ReferenceJournalRecord>, ReconciliationFailureReason> {
+    let coverage = &scan.journal_coverage;
+    if coverage.schema_version != EVIDENCE_SCHEMA_VERSION
+        || coverage.run_id != evidence.producer_instance_id
+        || !coverage.sequence_complete
+        || coverage.scanned_through < evidence.journal.persisted_causal_seq
+        || coverage.retained_target_records != u64::try_from(scan.journal.len()).unwrap_or(u64::MAX)
+    {
+        return Err(ReconciliationFailureReason::JournalGap);
+    }
+    let mut seen_sequences = BTreeSet::new();
+    for record in &scan.journal {
+        if record.schema_version != EVIDENCE_SCHEMA_VERSION {
+            return Err(ReconciliationFailureReason::UnsupportedSchema);
+        }
+        if record.run_id != evidence.producer_instance_id
+            || record.causal_seq == 0
+            || record.causal_seq > evidence.journal.persisted_causal_seq
+            || !seen_sequences.insert(record.causal_seq)
+        {
+            return Err(ReconciliationFailureReason::JournalGap);
+        }
+    }
+    let target = scan
+        .journal
+        .iter()
+        .filter(|record| {
+            record.asset_id == evidence.asset_id
+                && record.causal_seq >= lineage.root_seq
+                && record.causal_seq <= lineage.tail_seq
+        })
+        .collect::<Vec<_>>();
+    if target.len() != scan.journal.len()
+        || target
+            .windows(2)
+            .any(|pair| pair[0].causal_seq >= pair[1].causal_seq)
+    {
+        return Err(ReconciliationFailureReason::JournalInvalid);
+    }
+    if target.first().map(|record| record.causal_seq) != Some(lineage.root_seq)
+        || target.last().map(|record| record.causal_seq) != Some(lineage.tail_seq)
+    {
+        return Err(ReconciliationFailureReason::JournalInvalid);
+    }
+    let mut expected_before = None;
+    let recovery_token = (
+        lineage.root_state.recovery_incarnation,
+        lineage.root_state.recovery_revision,
+    );
+    for (ordinal, record) in target.iter().enumerate() {
+        if record.condition_id != evidence.condition_id {
+            return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+        }
+        if matches!(record.disposition, ReferenceDisposition::Barrier)
+            || record.barrier_reason.is_some()
+            || matches!(
+                record.source,
+                ReferenceMutationSource::WsContinuityBarrier
+                    | ReferenceMutationSource::SubscriptionChange
+                    | ReferenceMutationSource::RestAuditRecovery
+                    | ReferenceMutationSource::TargetRefresh
+            )
+        {
+            return Err(ReconciliationFailureReason::JournalBarrier);
+        }
+        if ordinal == 0 {
+            if record.disposition != ReferenceDisposition::VerifiedRoot
+                || record.after != *lineage.root_state
+            {
+                return Err(ReconciliationFailureReason::JournalInvalid);
+            }
+        } else if record.disposition == ReferenceDisposition::VerifiedRoot {
+            return Err(ReconciliationFailureReason::JournalInvalid);
+        }
+        // The first record establishes the trusted root; its `before` state is outside the proof
+        // interval and may belong to the recovery that created that root. Every state from the
+        // root onward must retain one exact recovery token, otherwise the interval crossed a new
+        // dirty/resync evidence episode and cannot prove an upstream-only fork.
+        if (
+            record.after.recovery_incarnation,
+            record.after.recovery_revision,
+        ) != recovery_token
+            || (ordinal > 0
+                && (
+                    record.before.recovery_incarnation,
+                    record.before.recovery_revision,
+                ) != recovery_token)
+        {
+            return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+        }
+        if expected_before
+            .as_ref()
+            .is_some_and(|before| *before != record.before)
+        {
+            return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+        }
+        expected_before = Some(record.after.clone());
+        if record
+            .connection_generation
+            .is_some_and(|generation| generation != lineage.connection_generation)
+        {
+            return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+        }
+        if let Some(context) = &record.context {
+            let raw = context.raw();
+            if raw.run_id != evidence.producer_instance_id
+                || raw.gap_epoch != lineage.raw_gap_epoch
+                || context.connection_generation() != lineage.connection_generation
+                || raw.raw_record_id > lineage.max_raw_id
+            {
+                return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+            }
+        } else if record.source != ReferenceMutationSource::WsQuietFinalize {
+            return Err(ReconciliationFailureReason::RawMappingMissing);
+        }
+    }
+    if expected_before.as_ref() != Some(lineage.tail_state) {
+        return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+    }
+    Ok(target)
+}
+
+fn validate_raw_to_journal_completeness(
+    scan: &ReferenceEvidenceScan,
+    target_journal: &[&ReferenceJournalRecord],
+    evidence: &ReferenceEvidenceDocument,
+    lineage: CompleteLineage<'_>,
+) -> Result<(), ReconciliationFailureReason> {
+    let mapped = target_journal
+        .iter()
+        .filter_map(|record| match record.context.as_ref() {
+            Some(ReferenceCausalContext::Ws(context)) => Some(RawTargetEvent {
+                raw_record_id: context.raw.raw_record_id,
+                event_ordinal: context.event_ordinal,
+            }),
+            Some(ReferenceCausalContext::Rest(_)) | None => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let target_events = scan
+        .target_raw_events
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if target_events.len() != scan.target_raw_events.len()
+        || scan.target_raw_events.iter().any(|event| {
+            event.raw_record_id < lineage.root_raw_id || event.raw_record_id > lineage.max_raw_id
+        })
+        || target_events != mapped
+    {
+        return Err(ReconciliationFailureReason::RawEventUnjournaled);
+    }
+    // Every retained target raw payload is re-decoded as a defense in depth against an adapter
+    // that emitted the wrong target identity. Payloads unrelated to this asset are streamed and
+    // discarded by the adapter.
+    for raw in &scan.raw_records {
+        let Some(index) = scan
+            .raw_index
+            .iter()
+            .find(|index| index.segment == raw.segment && index.line == raw.line)
+        else {
+            return Err(ReconciliationFailureReason::RawMappingMissing);
+        };
+        if index.raw_record_id < lineage.root_raw_id || index.raw_record_id > lineage.max_raw_id {
+            continue;
+        }
+        let line: RecordingLine = serde_json::from_slice(&raw.exact_json)
+            .map_err(|_| ReconciliationFailureReason::RawIndexInvalid)?;
+        if line.kind != RecordingKind::WsEvent {
+            continue;
+        }
+        let frame: MarketEventFrame = serde_json::from_value(line.payload)
+            .map_err(|_| ReconciliationFailureReason::RawIndexInvalid)?;
+        for (ordinal, event) in frame_events(&frame).into_iter().enumerate() {
+            if event_requires_target_journal(event, &evidence.asset_id, &evidence.condition_id)
+                && !target_events.contains(&RawTargetEvent {
+                    raw_record_id: index.raw_record_id,
+                    event_ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
+                })
+            {
+                return Err(ReconciliationFailureReason::RawEventUnjournaled);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn frame_events(frame: &MarketEventFrame) -> Vec<&MarketEvent> {
+    match frame {
+        MarketEventFrame::Single(event) => vec![event],
+        MarketEventFrame::Batch(events) => events.iter().collect(),
+    }
+}
+
+fn event_requires_target_journal(event: &MarketEvent, asset_id: &str, condition_id: &str) -> bool {
+    match event {
+        MarketEvent::Book(event) => event.asset_id == asset_id && event.market == condition_id,
+        MarketEvent::PriceChange(event) => {
+            event.market == condition_id
+                && event
+                    .price_changes
+                    .iter()
+                    .any(|change| change.asset_id == asset_id)
+        }
+        MarketEvent::TickSizeChange(event) => {
+            event.asset_id == asset_id && event.market == condition_id
+        }
+        MarketEvent::LastTradePrice(event) => event.market == condition_id,
+        MarketEvent::MarketResolved(event) => {
+            if event.assets_ids.is_empty() {
+                event.market == condition_id
+            } else {
+                event.assets_ids.iter().any(|target| target == asset_id)
+            }
+        }
+        MarketEvent::BestBidAsk(_) | MarketEvent::NewMarket(_) => false,
+    }
+}
+
+fn replay_lineage(
+    raw: BTreeMap<u64, DecodedRawRecord>,
+    journal: &[&ReferenceJournalRecord],
+    evidence: &ReferenceEvidenceDocument,
+    lineage: CompleteLineage<'_>,
+    input: &ReferenceForkVerificationInput,
+) -> Result<ReplayResult, ReconciliationFailureReason> {
+    let root = journal
+        .first()
+        .ok_or(ReconciliationFailureReason::ReplayFailed)?;
+    let mut book = replay_root(root, &raw, evidence)?;
+    if !state_matches_book(&root.after, &book) {
+        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+    }
+    let mut max_raw_recv_ts_us =
+        raw_recv_ts(root, &raw).ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+    let mut candidate = None;
+    let mut convergence_causal_seq = None;
+    observe_replay_state(
+        &book,
+        root.causal_seq,
+        max_raw_recv_ts_us,
+        input,
+        &mut candidate,
+        &mut convergence_causal_seq,
+    )?;
+    let mut tail_causal_seq = root.causal_seq;
+    for record in journal.iter().skip(1) {
+        if !state_matches_book(&record.before, &book) {
+            return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        }
+        apply_record(&mut book, record, &raw, evidence)?;
+        if !state_matches_book(&record.after, &book) {
+            return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        }
+        if let Some(received) = raw_recv_ts(record, &raw) {
+            max_raw_recv_ts_us = max_raw_recv_ts_us.max(received);
+        }
+        observe_replay_state(
+            &book,
+            record.causal_seq,
+            max_raw_recv_ts_us,
+            input,
+            &mut candidate,
+            &mut convergence_causal_seq,
+        )?;
+        tail_causal_seq = record.causal_seq;
+    }
+    if tail_causal_seq != lineage.tail_seq {
+        return Err(ReconciliationFailureReason::ReplayFailed);
+    }
+    Ok(ReplayResult {
+        candidate,
+        convergence_causal_seq,
+        tail_book: book,
+    })
+}
+
+fn observe_replay_state(
+    book: &OrderBook,
+    causal_seq: u64,
+    max_raw_recv_ts_us: u64,
+    input: &ReferenceForkVerificationInput,
+    candidate: &mut Option<CandidateReplayMatch>,
+    convergence_causal_seq: &mut Option<u64>,
+) -> Result<(), ReconciliationFailureReason> {
+    let observation = &input.observation;
+    if max_raw_recv_ts_us <= checked_at_cutoff_us(observation.checked_at_ms)
+        && book.timestamp() == Some(observation.ws_timestamp.as_str())
+        && book
+            .verified_view()
+            .is_ok_and(|view| view.last_verified_hash() == observation.ws_hash)
+    {
+        let verified = book
+            .verified_view()
+            .map_err(|_| ReconciliationFailureReason::CandidateNotSelfVerified)?;
+        if book.calculate_hash().ok().as_deref() != Some(verified.last_verified_hash()) {
+            return Err(ReconciliationFailureReason::CandidateNotSelfVerified);
+        }
+        let chain = book.verified_ws_hash_chain();
+        let rest_was_prefix = chain
+            .iter()
+            .take(chain.len().saturating_sub(1))
+            .any(|entry| {
+                entry.timestamp == observation.ws_timestamp
+                    && entry.hash == observation.rest_book.hash
+            });
+        *candidate = Some(CandidateReplayMatch {
+            causal_seq,
+            rest_was_prefix,
+            prefix_evidence_truncated: chain.len() >= VERIFIED_WS_PREFIX_RETENTION,
+        });
+        // Preserve rfind semantics if a later replay state repeats the candidate hash.
+        *convergence_causal_seq = None;
+    }
+
+    if candidate.is_some_and(|candidate| candidate.causal_seq < causal_seq)
+        && max_raw_recv_ts_us <= checked_at_cutoff_us(input.convergence.checked_at_ms)
+        && book_exactly_matches_rest(book, &input.convergence.rest_book)
+    {
+        *convergence_causal_seq = Some(causal_seq);
+    }
+    Ok(())
+}
+
+fn replay_root(
+    record: &ReferenceJournalRecord,
+    raw: &BTreeMap<u64, DecodedRawRecord>,
+    evidence: &ReferenceEvidenceDocument,
+) -> Result<OrderBook, ReconciliationFailureReason> {
+    let context = record
+        .context
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+    let decoded = raw
+        .get(&context.raw().raw_record_id)
+        .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+    match (record.source, context) {
+        (ReferenceMutationSource::WsBook, ReferenceCausalContext::Ws(context)) => {
+            let event = ws_event_at(decoded, context.event_ordinal)?;
+            let MarketEvent::Book(snapshot) = event else {
+                return Err(ReconciliationFailureReason::ReplayFailed);
+            };
+            if snapshot.asset_id != evidence.asset_id || snapshot.market != evidence.condition_id {
+                return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+            }
+            let book = OrderBook::from_book_snapshot(&snapshot);
+            book.verified_view()
+                .map_err(|_| ReconciliationFailureReason::ReplayFailed)?;
+            Ok(book)
+        }
+        (ReferenceMutationSource::RestResync, ReferenceCausalContext::Rest(_)) => {
+            if decoded.line.kind != RecordingKind::RestBook {
+                return Err(ReconciliationFailureReason::ReplayFailed);
+            }
+            let snapshot: OrderBookResponse = serde_json::from_value(decoded.line.payload.clone())
+                .map_err(|_| ReconciliationFailureReason::ReplayFailed)?;
+            if snapshot.asset_id != evidence.asset_id || snapshot.market != evidence.condition_id {
+                return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+            }
+            if generate_orderbook_summary_hash(&snapshot).ok().as_deref()
+                != Some(snapshot.hash.as_str())
+            {
+                return Err(ReconciliationFailureReason::ReplayFailed);
+            }
+            let book = OrderBook::from_book_snapshot(&snapshot);
+            book.verified_view()
+                .map_err(|_| ReconciliationFailureReason::ReplayFailed)?;
+            Ok(book)
+        }
+        _ => Err(ReconciliationFailureReason::ReplayFailed),
+    }
+}
+
+fn apply_record(
+    book: &mut OrderBook,
+    record: &ReferenceJournalRecord,
+    raw: &BTreeMap<u64, DecodedRawRecord>,
+    evidence: &ReferenceEvidenceDocument,
+) -> Result<(), ReconciliationFailureReason> {
+    if record.source == ReferenceMutationSource::WsQuietFinalize {
+        if record.context.is_some() {
+            return Err(ReconciliationFailureReason::ReplayFailed);
+        }
+        let _ = book.finalize_pending_batch();
+        return Ok(());
+    }
+    let ReferenceCausalContext::Ws(context) = record
+        .context
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::RawMappingMissing)?
+    else {
+        return Err(ReconciliationFailureReason::ReplayFailed);
+    };
+    let decoded = raw
+        .get(&context.raw.raw_record_id)
+        .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+    let event = ws_event_at(decoded, context.event_ordinal)?;
+    match (record.source, event) {
+        (ReferenceMutationSource::WsPriceChange, MarketEvent::PriceChange(event)) => {
+            let _ = book.apply_price_change_checked(&event);
+        }
+        (ReferenceMutationSource::WsTickSize, MarketEvent::TickSizeChange(event)) => {
+            let _ = book.apply_tick_size_change(&event);
+        }
+        (ReferenceMutationSource::WsLastTradePrice, MarketEvent::LastTradePrice(event)) => {
+            let _ = book.observe_last_trade_price(&event);
+        }
+        _ => return Err(ReconciliationFailureReason::ReplayFailed),
+    }
+    if book.asset_id() != evidence.asset_id || book.market() != evidence.condition_id {
+        return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+    }
+    Ok(())
+}
+
+fn ws_event_at(
+    raw: &DecodedRawRecord,
+    event_ordinal: u32,
+) -> Result<MarketEvent, ReconciliationFailureReason> {
+    if raw.line.kind != RecordingKind::WsEvent {
+        return Err(ReconciliationFailureReason::ReplayFailed);
+    }
+    let frame: MarketEventFrame = serde_json::from_value(raw.line.payload.clone())
+        .map_err(|_| ReconciliationFailureReason::ReplayFailed)?;
+    match frame {
+        MarketEventFrame::Single(event) if event_ordinal == 0 => Ok(event),
+        MarketEventFrame::Batch(events) => events
+            .into_iter()
+            .nth(usize::try_from(event_ordinal).unwrap_or(usize::MAX))
+            .ok_or(ReconciliationFailureReason::ReplayFailed),
+        MarketEventFrame::Single(_) => Err(ReconciliationFailureReason::ReplayFailed),
+    }
+}
+
+fn raw_recv_ts(
+    record: &ReferenceJournalRecord,
+    raw: &BTreeMap<u64, DecodedRawRecord>,
+) -> Option<u64> {
+    record
+        .context
+        .as_ref()
+        .and_then(|context| raw.get(&context.raw().raw_record_id))
+        .map(|record| record.line.recv_ts_us)
+}
+
+fn state_matches_book(state: &ReferenceBookState, book: &OrderBook) -> bool {
+    if state.timestamp.as_deref() != book.timestamp() {
+        return false;
+    }
+    let calculated = book.calculate_hash().ok();
+    if state.calculated_hash != calculated {
+        return false;
+    }
+    match (&state.sync_state, book.sync_state()) {
+        (
+            ReferenceSyncState::Synced {
+                last_verified_hash: expected,
+            },
+            SyncState::Synced {
+                last_verified_hash: actual,
+            },
+        ) => expected == actual && state.last_verified_hash.as_deref() == Some(actual),
+        (
+            ReferenceSyncState::Pending {
+                timestamp: expected_timestamp,
+                expected_hash,
+            },
+            SyncState::Pending {
+                timestamp,
+                expected_hash: actual_hash,
+                ..
+            },
+        ) => {
+            expected_timestamp == timestamp
+                && expected_hash == actual_hash
+                && state.last_verified_hash.is_none()
+        }
+        (ReferenceSyncState::Dirty { .. }, SyncState::Dirty { .. })
+        | (ReferenceSyncState::Resyncing { .. }, SyncState::Resyncing { .. }) => false,
+        _ => false,
+    }
+}
+
+fn validate_materialized_tail(
+    top: &ViewTopDocument,
+    snapshot: &ViewSnapshotDocument,
+    evidence: &ReferenceEvidenceDocument,
+    lineage: CompleteLineage<'_>,
+    book: &OrderBook,
+) -> Result<(), ReconciliationFailureReason> {
+    let verified = book
+        .verified_view()
+        .map_err(|_| ReconciliationFailureReason::ReplayStateMismatch)?;
+    if verified.last_verified_hash() != evidence.last_verified_hash
+        || book.timestamp() != Some(evidence.timestamp.as_str())
+        || book.bids_by_depth().collect::<Vec<_>>() != snapshot.bids
+        || book.asks_by_depth().collect::<Vec<_>>() != snapshot.asks
+        || verified.best_bid() != top.best_bid
+        || verified.best_ask() != top.best_ask
+        || lineage.tail_state.verified_hash() != Some(verified.last_verified_hash())
+    {
+        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+    }
+    let Some(chain_tail) = snapshot.verified_ws_hash_chain.last() else {
+        // Self-contained REST roots may have no WS chain, so an empty chain is valid only when the
+        // complete lineage consists solely of that root.
+        if lineage.root_seq != lineage.tail_seq {
+            return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        }
+        return Ok(());
+    };
+    if chain_tail.timestamp != snapshot.timestamp
+        || chain_tail.hash != snapshot.last_verified_hash
+        || chain_tail.proof_created_at_ms.is_some()
+        || chain_tail.valid_until_ms.is_some()
+    {
+        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+    }
+    Ok(())
+}
+
+fn validate_candidate_input(
+    input: &ReferenceForkVerificationInput,
+) -> Result<(), ReconciliationFailureReason> {
+    let observation = &input.observation;
+    if observation.rest_book.asset_id != observation.asset_id
+        || observation.rest_book.market != observation.condition_id
+        || observation.rest_book.timestamp != observation.ws_timestamp
+        || observation.rest_book.hash == observation.ws_hash
+    {
+        return Err(ReconciliationFailureReason::NotSameTimestampMismatch);
+    }
+    if generate_orderbook_summary_hash(&observation.rest_book)
+        .ok()
+        .as_deref()
+        != Some(observation.rest_book.hash.as_str())
+    {
+        return Err(ReconciliationFailureReason::RestNotSelfVerified);
+    }
+    Ok(())
+}
+
+fn validate_convergence_input(
+    input: &ReferenceForkVerificationInput,
+    evidence_view_version: u64,
+) -> Result<(), ReconciliationFailureReason> {
+    let convergence = &input.convergence;
+    if convergence.checked_at_ms <= input.observation.checked_at_ms
+        || convergence.view_version == 0
+        || convergence.view_version <= input.observation.view_version
+        || compare_decimal_timestamps(
+            &convergence.rest_book.timestamp,
+            &input.observation.ws_timestamp,
+        ) != Some(std::cmp::Ordering::Greater)
+    {
+        return Err(ReconciliationFailureReason::ConvergenceNotHigher);
+    }
+    if convergence.rest_book.asset_id != input.observation.asset_id
+        || convergence.rest_book.market != input.observation.condition_id
+        || generate_orderbook_summary_hash(&convergence.rest_book)
+            .ok()
+            .as_deref()
+            != Some(convergence.rest_book.hash.as_str())
+    {
+        return Err(ReconciliationFailureReason::ConvergenceNotExact);
+    }
+    if evidence_view_version <= convergence.view_version {
+        return Err(ReconciliationFailureReason::ConvergenceNotExact);
+    }
+    Ok(())
+}
+
+fn checked_at_cutoff_us(checked_at_ms: u64) -> u64 {
+    checked_at_ms
+        .saturating_add(1)
+        .saturating_mul(1_000)
+        .saturating_sub(1)
+}
+
+fn book_exactly_matches_rest(book: &OrderBook, rest: &OrderBookResponse) -> bool {
+    let rest_book = OrderBook::from_book_snapshot(rest);
+    book.asset_id() == rest.asset_id
+        && book.market() == rest.market
+        && book.timestamp() == Some(rest.timestamp.as_str())
+        && book.min_order_size() == Some(rest.min_order_size)
+        && book.tick_size() == Some(rest.tick_size)
+        && book.neg_risk() == Some(rest.neg_risk)
+        && book.last_trade_price_wire() == rest.last_trade_price
+        && book.bids_by_depth().eq(rest_book.bids_by_depth())
+        && book.asks_by_depth().eq(rest_book.asks_by_depth())
+        && book.calculate_hash().ok().as_deref() == Some(rest.hash.as_str())
+        && book
+            .verified_view()
+            .is_ok_and(|view| view.last_verified_hash() == rest.hash)
+}
+
+fn replay_orderbook_response(
+    book: &OrderBook,
+    evidence: &ReferenceEvidenceDocument,
+) -> Result<OrderBookResponse, ReconciliationFailureReason> {
+    let response = OrderBookResponse {
+        market: book.market().to_owned(),
+        asset_id: book.asset_id().to_owned(),
+        timestamp: evidence.timestamp.clone(),
+        hash: evidence.last_verified_hash.clone(),
+        bids: book.bids_by_depth().collect(),
+        asks: book.asks_by_depth().collect(),
+        min_order_size: book
+            .min_order_size()
+            .ok_or(ReconciliationFailureReason::ReplayStateMismatch)?,
+        tick_size: book
+            .tick_size()
+            .ok_or(ReconciliationFailureReason::ReplayStateMismatch)?,
+        neg_risk: book
+            .neg_risk()
+            .ok_or(ReconciliationFailureReason::ReplayStateMismatch)?,
+        last_trade_price: book.last_trade_price_wire(),
+    };
+    if generate_orderbook_summary_hash(&response).ok().as_deref()
+        != Some(evidence.last_verified_hash.as_str())
+    {
+        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+    }
+    Ok(response)
+}
+
+fn compare_decimal_timestamps(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    let left = left.parse::<u128>().ok()?;
+    let right = right.parse::<u128>().ok()?;
+    Some(left.cmp(&right))
+}
+
+fn valid_sha1_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+// Minimal SHA-1 implementation used only to verify exact raw sidecar bytes.  pm-validator already
+// depends on pm-orderbook (which internally uses SHA-1), but Rust correctly does not expose
+// transitive dependencies.  Keeping this tiny implementation local avoids a new dependency and
+// is covered by the standard empty/abc vectors in the integration tests.
+/// Calculates the lowercase SHA-1 spelling used by raw sidecar index rows.
+///
+/// This is public so a filesystem adapter can build a scan without depending on an otherwise
+/// unrelated hashing crate.  It is an integrity checksum, not a cryptographic trust primitive.
+#[must_use]
+pub fn reference_raw_sha1(input: &[u8]) -> String {
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut message = input.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h = [
+        0x6745_2301_u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    for chunk in message.chunks_exact(64) {
+        let mut words = [0_u32; 80];
+        for (index, bytes) in chunk.chunks_exact(4).enumerate() {
+            words[index] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        for index in 16..80 {
+            words[index] =
+                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
+                    .rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (index, word) in words.into_iter().enumerate() {
+            let (function, constant) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(function)
+                .wrapping_add(e)
+                .wrapping_add(constant)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    h.into_iter().map(|word| format!("{word:08x}")).collect()
+}

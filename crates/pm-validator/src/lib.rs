@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod clients;
+mod evidence_io;
 mod model;
+mod reconciliation;
 mod report;
 mod validator;
 
@@ -12,14 +14,36 @@ pub use clients::{
     RedisViewPayload, RedisViewReadFuture, RedisViewReader, RedisViewReaderClient,
     RestBookReadError, RestBookReadFuture, RestBookReader,
 };
-pub use model::{
-    BookDiff, ContentComparison, HashComparison, LevelDifference, ReportKind, RoundCoverage,
-    Severity, Side, SoakAssessment, SourceError, SourceKind, StateContinuity, StateTransition,
-    SummaryReport, ValidationEvent, ValidationInspection, ValidationOutcome, Verdict,
-    VerdictCounts, VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
-    VIEW_SCHEMA_VERSION,
+pub use evidence_io::{
+    asset_reference_evidence_key, prove_reference_fork, source_reference_evidence_health_key,
+    RedisServerRole, ReferenceEvidenceRedisReader, ReferenceForkProofRequest,
+    ReferenceForkProofResult, ReferenceForkRuntimeError, ReferenceForkRuntimeErrorCode,
+    ReferenceForkRuntimeStage, ReferenceRedisReadFuture,
 };
-pub use report::{HistoryTracker, JsonlWriteError, JsonlWriter};
+pub use model::{
+    BookDiff, ContentComparison, HashComparison, LevelDifference, ReferenceForkAcceptanceV2,
+    ReferenceForkCandidate, ReferenceForkCounts, ReferenceForkEvidenceManifest,
+    ReferenceForkPrefixWitness, ReferenceForkProof, ReferenceForkReconciliation,
+    ReferenceForkStatus, ReferenceForkSummary, ReportKind, RoundCoverage, Severity, Side,
+    SoakAssessment, SourceError, SourceKind, StateContinuity, StateTransition, SummaryReport,
+    ValidationEvent, ValidationInspection, ValidationOutcome, Verdict, VerdictCounts,
+    VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
+    REFERENCE_FORK_SCHEMA_VERSION, VIEW_SCHEMA_VERSION,
+};
+pub use reconciliation::{
+    reference_raw_sha1, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
+    RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent, ReconciliationFailureReason,
+    ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
+    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceGateState,
+    ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
+    ReferenceForkVerification, ReferenceForkVerificationInput, ReferenceIngressFence,
+    ReferenceJournalCheckpoint, ReferenceJournalRecord, ReferenceLineageDescriptor,
+    ReferenceLineageStatus, ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState,
+    RestCausalContext, SequentialScanCoverage, StablePrefixWitness, WsCausalContext,
+};
+pub use report::{
+    HistoryTracker, JsonlWriteError, JsonlWriter, ReferenceForkTrackError, ReferenceForkTracker,
+};
 pub use validator::{
     MirrorValidator, ValidatorConfig, ValidatorConfigError, DEFAULT_EXCHANGE_FRESHNESS_MS,
     DEFAULT_PUBLICATION_FRESHNESS_MS, DEFAULT_RACE_TOLERANCE_MS,

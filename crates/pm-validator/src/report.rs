@@ -1,12 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
+use pm_orderbook::generate_orderbook_summary_hash;
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::model::{
-    ContentComparison, ReportKind, RoundCoverage, SoakAssessment, StateContinuity, StateTransition,
-    SummaryReport, ValidationEvent, ValidationOutcome, Verdict, VerdictCounts,
+    ContentComparison, ReferenceForkAcceptanceV2, ReferenceForkCandidate, ReferenceForkCounts,
+    ReferenceForkProof, ReferenceForkReconciliation, ReferenceForkStatus, ReferenceForkSummary,
+    ReportKind, RoundCoverage, SoakAssessment, StateContinuity, StateTransition, SummaryReport,
+    ValidationEvent, ValidationInspection, ValidationOutcome, Verdict, VerdictCounts,
+    REFERENCE_FORK_SCHEMA_VERSION,
+};
+use crate::reconciliation::{
+    ReferenceAssetRead, ReferenceEvidenceGate, ReferenceEvidenceGateState, ReferenceLineageStatus,
+    ReferenceSyncState,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -351,6 +359,721 @@ fn verdict_is_content_resolved(verdict: Verdict) -> bool {
     matches!(verdict, Verdict::Exact | Verdict::ReferenceStale)
 }
 
+#[derive(Debug)]
+struct TrackedReferenceFork {
+    candidate: ReferenceForkCandidate,
+    terminal_status: Option<ReferenceForkStatus>,
+}
+
+/// Append-only, run-local projection of strict DRIFT observations and later proof decisions.
+///
+/// This tracker deliberately does not mutate [`HistoryTracker`]. A reconciled candidate only
+/// changes the independent v2 projection returned by [`Self::summary`].
+#[derive(Debug)]
+pub struct ReferenceForkTracker {
+    run_id: String,
+    started_at_ms: u64,
+    next_record_sequence: u64,
+    candidates: BTreeMap<String, TrackedReferenceFork>,
+    original_event_ids: BTreeSet<String>,
+    original_sequences: BTreeSet<u64>,
+    reconciliation_ids: BTreeSet<String>,
+    latest_decision_at_ms: Option<u64>,
+}
+
+impl ReferenceForkTracker {
+    /// Starts an independent v2 projection for one validator run.
+    #[must_use]
+    pub fn new(run_id: impl Into<String>, started_at_ms: u64) -> Self {
+        Self {
+            run_id: run_id.into(),
+            started_at_ms,
+            next_record_sequence: 0,
+            candidates: BTreeMap::new(),
+            original_event_ids: BTreeSet::new(),
+            original_sequences: BTreeSet::new(),
+            reconciliation_ids: BTreeSet::new(),
+            latest_decision_at_ms: None,
+        }
+    }
+
+    /// Retains an eligible strict DRIFT observation without changing the original event.
+    ///
+    /// Non-DRIFT and non-mismatch observations return `Ok(None)`. A DRIFT/mismatch that does not
+    /// carry the exact trusted source documents is rejected rather than receiving a candidate ID.
+    pub fn observe_validation(
+        &mut self,
+        event: &ValidationEvent,
+        inspection: &ValidationInspection,
+        created_at_ms: u64,
+    ) -> Result<Option<ReferenceForkCandidate>, ReferenceForkTrackError> {
+        if event.outcome.verdict != Verdict::Drift
+            || event.outcome.content_comparison != ContentComparison::Mismatch
+        {
+            return Ok(None);
+        }
+        if event.run_id != self.run_id {
+            return Err(ReferenceForkTrackError::RunMismatch);
+        }
+        if event.record_type != "validation" || event.event_id.is_empty() || event.sequence == 0 {
+            return Err(ReferenceForkTrackError::InvalidCandidateRecord);
+        }
+        if created_at_ms < event.outcome.checked_at_ms {
+            return Err(ReferenceForkTrackError::StaleRecord);
+        }
+        if self.original_event_ids.contains(&event.event_id)
+            || self.original_sequences.contains(&event.sequence)
+        {
+            return Err(ReferenceForkTrackError::DuplicateCandidate);
+        }
+        let identity = eligible_candidate_identity(event, inspection)?;
+        self.next_record_sequence = self.next_record_sequence.saturating_add(1);
+        let candidate = ReferenceForkCandidate {
+            record_type: "reference_fork_candidate".to_owned(),
+            schema_version: REFERENCE_FORK_SCHEMA_VERSION,
+            run_id: self.run_id.clone(),
+            candidate_id: format!(
+                "{}:reference-fork-candidate:{}",
+                self.run_id, self.next_record_sequence
+            ),
+            created_at_ms,
+            original_event_id: event.event_id.clone(),
+            original_sequence: event.sequence,
+            original_round: event.round,
+            asset_id: event.outcome.asset_id.clone(),
+            condition_id: identity.condition_id,
+            exchange_timestamp: identity.exchange_timestamp,
+            status: ReferenceForkStatus::Pending,
+            inspection: inspection.clone(),
+        };
+        self.original_event_ids.insert(event.event_id.clone());
+        self.original_sequences.insert(event.sequence);
+        self.candidates.insert(
+            candidate.candidate_id.clone(),
+            TrackedReferenceFork {
+                candidate: candidate.clone(),
+                terminal_status: None,
+            },
+        );
+        Ok(Some(candidate))
+    }
+
+    /// Builds and applies one append-only decision for an existing candidate.
+    pub fn record_reconciliation(
+        &mut self,
+        candidate_id: &str,
+        decided_at_ms: u64,
+        status: ReferenceForkStatus,
+        reason_codes: Vec<String>,
+        proof: Option<ReferenceForkProof>,
+    ) -> Result<ReferenceForkReconciliation, ReferenceForkTrackError> {
+        let candidate = self
+            .candidates
+            .get(candidate_id)
+            .ok_or(ReferenceForkTrackError::UnknownCandidate)?
+            .candidate
+            .clone();
+        let record_sequence = self.next_record_sequence.saturating_add(1);
+        let reconciliation = ReferenceForkReconciliation {
+            record_type: "reference_fork_reconciliation".to_owned(),
+            schema_version: REFERENCE_FORK_SCHEMA_VERSION,
+            run_id: self.run_id.clone(),
+            reconciliation_id: format!(
+                "{}:reference-fork-reconciliation:{record_sequence}",
+                self.run_id
+            ),
+            candidate_id: candidate.candidate_id,
+            original_event_id: candidate.original_event_id,
+            original_sequence: candidate.original_sequence,
+            asset_id: candidate.asset_id,
+            decided_at_ms,
+            status,
+            reason_codes,
+            proof,
+        };
+        self.apply_reconciliation(&reconciliation)?;
+        self.next_record_sequence = record_sequence;
+        Ok(reconciliation)
+    }
+
+    /// Validates and applies a reconciliation record, including records read during an audit.
+    ///
+    /// A terminal candidate can never be upgraded or finalized twice. Association fields are all
+    /// checked against the immutable candidate before any counter changes.
+    pub fn apply_reconciliation(
+        &mut self,
+        reconciliation: &ReferenceForkReconciliation,
+    ) -> Result<(), ReferenceForkTrackError> {
+        if reconciliation.record_type != "reference_fork_reconciliation"
+            || reconciliation.schema_version != REFERENCE_FORK_SCHEMA_VERSION
+            || reconciliation.reconciliation_id.is_empty()
+        {
+            return Err(ReferenceForkTrackError::InvalidReconciliationRecord);
+        }
+        if reconciliation.run_id != self.run_id {
+            return Err(ReferenceForkTrackError::RunMismatch);
+        }
+        if self
+            .reconciliation_ids
+            .contains(&reconciliation.reconciliation_id)
+        {
+            return Err(ReferenceForkTrackError::DuplicateReconciliation);
+        }
+        let tracked = self
+            .candidates
+            .get_mut(&reconciliation.candidate_id)
+            .ok_or(ReferenceForkTrackError::UnknownCandidate)?;
+        if reconciliation.original_event_id != tracked.candidate.original_event_id
+            || reconciliation.original_sequence != tracked.candidate.original_sequence
+            || reconciliation.asset_id != tracked.candidate.asset_id
+        {
+            return Err(ReferenceForkTrackError::CandidateAssociationMismatch);
+        }
+        if reconciliation.decided_at_ms < tracked.candidate.created_at_ms {
+            return Err(ReferenceForkTrackError::StaleRecord);
+        }
+        if tracked.terminal_status.is_some() {
+            return Err(ReferenceForkTrackError::AlreadyFinalized);
+        }
+        validate_reconciliation_payload(&tracked.candidate, reconciliation)?;
+
+        self.reconciliation_ids
+            .insert(reconciliation.reconciliation_id.clone());
+        self.latest_decision_at_ms = Some(
+            self.latest_decision_at_ms
+                .unwrap_or_default()
+                .max(reconciliation.decided_at_ms),
+        );
+        if reconciliation.status.is_terminal() {
+            tracked.terminal_status = Some(reconciliation.status);
+        }
+        Ok(())
+    }
+
+    /// Returns run-local candidates that can still receive a terminal decision for one asset.
+    ///
+    /// Clones avoid holding a tracker borrow across asynchronous evidence reads. The ordering is
+    /// stable even when candidate IDs grow past one digit.
+    #[must_use]
+    pub fn pending_candidates_for_asset(&self, asset_id: &str) -> Vec<ReferenceForkCandidate> {
+        let mut candidates = self
+            .candidates
+            .values()
+            .filter(|tracked| {
+                tracked.candidate.asset_id == asset_id && tracked.terminal_status.is_none()
+            })
+            .map(|tracked| tracked.candidate.clone())
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| {
+            left.original_sequence
+                .cmp(&right.original_sequence)
+                .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+        });
+        candidates
+    }
+
+    /// Produces a separate v2 acceptance record while leaving the raw summary untouched.
+    #[must_use]
+    pub fn summary(
+        &self,
+        raw_summary: &SummaryReport,
+        generated_at_ms: u64,
+    ) -> ReferenceForkSummary {
+        let counts = self.counts();
+        let latest_candidate_at_ms = self
+            .candidates
+            .values()
+            .map(|tracked| tracked.candidate.created_at_ms)
+            .max();
+        let maximum_original_sequence = self
+            .candidates
+            .values()
+            .map(|tracked| tracked.candidate.original_sequence)
+            .max()
+            .unwrap_or_default();
+        let raw_drift_count = raw_summary.soak.non_resync_true_drift_count;
+        let raw_summary_bound = raw_summary.run_id == self.run_id
+            && raw_summary.started_at_ms == self.started_at_ms
+            && raw_summary.generated_at_ms <= generated_at_ms
+            && latest_candidate_at_ms.is_none_or(|at_ms| raw_summary.generated_at_ms >= at_ms)
+            && self
+                .latest_decision_at_ms
+                .is_none_or(|at_ms| generated_at_ms >= at_ms)
+            && raw_summary.total_checks >= maximum_original_sequence
+            && raw_summary.counts.drift == raw_drift_count
+            && raw_drift_count >= counts.candidates;
+        let reconciled_benefit = if raw_summary_bound {
+            counts.reconciled.min(raw_drift_count)
+        } else {
+            0
+        };
+        let effective_drift_count = raw_drift_count.saturating_sub(reconciled_benefit);
+        let strict_latest_round_pass = raw_summary
+            .latest_round
+            .as_ref()
+            .is_some_and(|round| round.all_catalog_assets_content_resolved);
+        let pass = raw_summary_bound
+            && effective_drift_count == 0
+            && counts.pending == 0
+            && counts.invalid == 0
+            && counts.unresolved == 0
+            && strict_latest_round_pass;
+        ReferenceForkSummary {
+            record_type: "reference_fork_summary".to_owned(),
+            schema_version: REFERENCE_FORK_SCHEMA_VERSION,
+            report_kind: raw_summary.report_kind,
+            run_id: self.run_id.clone(),
+            started_at_ms: self.started_at_ms,
+            generated_at_ms,
+            raw_summary_generated_at_ms: raw_summary.generated_at_ms,
+            counts,
+            acceptance_v2: Some(ReferenceForkAcceptanceV2 {
+                criterion: "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved".to_owned(),
+                raw_non_resync_true_drift_count: raw_drift_count,
+                reconciled_reference_fork_count: reconciled_benefit,
+                effective_non_resync_true_drift_count: effective_drift_count,
+                pending_reference_fork_count: counts.pending,
+                invalid_reference_fork_count: counts.invalid,
+                unresolved_reference_fork_count: counts.unresolved,
+                raw_summary_bound,
+                pass,
+            }),
+        }
+    }
+
+    fn counts(&self) -> ReferenceForkCounts {
+        let mut counts = ReferenceForkCounts {
+            candidates: self.candidates.len() as u64,
+            ..ReferenceForkCounts::default()
+        };
+        for tracked in self.candidates.values() {
+            match tracked.terminal_status {
+                None | Some(ReferenceForkStatus::Pending) => {
+                    counts.pending = counts.pending.saturating_add(1);
+                }
+                Some(ReferenceForkStatus::Reconciled) => {
+                    counts.reconciled = counts.reconciled.saturating_add(1);
+                }
+                Some(ReferenceForkStatus::Invalid) => {
+                    counts.invalid = counts.invalid.saturating_add(1);
+                }
+                Some(ReferenceForkStatus::Unresolved) => {
+                    counts.unresolved = counts.unresolved.saturating_add(1);
+                }
+            }
+        }
+        counts
+    }
+}
+
+struct CandidateIdentity {
+    condition_id: String,
+    exchange_timestamp: String,
+}
+
+fn eligible_candidate_identity(
+    event: &ValidationEvent,
+    inspection: &ValidationInspection,
+) -> Result<CandidateIdentity, ReferenceForkTrackError> {
+    if inspection.outcome != event.outcome {
+        return Err(ReferenceForkTrackError::InspectionMismatch);
+    }
+    if !inspection.view_snapshot_trusted || !inspection.rest_book_trusted {
+        return Err(ReferenceForkTrackError::UntrustedInspection);
+    }
+    let top = inspection
+        .view_top
+        .as_ref()
+        .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+    let snapshot = inspection
+        .view_snapshot
+        .as_ref()
+        .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+    let rest = inspection
+        .rest_book
+        .as_ref()
+        .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+    let asset_id = event.outcome.asset_id.as_str();
+    if top.asset_id != asset_id || snapshot.asset_id != asset_id || rest.asset_id != asset_id {
+        return Err(ReferenceForkTrackError::CandidateAssociationMismatch);
+    }
+    if top.condition_id != snapshot.condition_id || top.condition_id != rest.market {
+        return Err(ReferenceForkTrackError::CandidateAssociationMismatch);
+    }
+    let top_timestamp = top
+        .timestamp
+        .as_deref()
+        .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+    if top_timestamp != snapshot.timestamp
+        || top_timestamp != rest.timestamp
+        || event.outcome.view_timestamp.as_deref() != Some(top_timestamp)
+        || event.outcome.rest_timestamp.as_deref() != Some(top_timestamp)
+    {
+        return Err(ReferenceForkTrackError::CandidateAssociationMismatch);
+    }
+    if top.view_version != snapshot.view_version
+        || event.outcome.view_version != Some(top.view_version)
+    {
+        return Err(ReferenceForkTrackError::CandidateAssociationMismatch);
+    }
+    let ws_hash = top
+        .last_verified_hash
+        .as_deref()
+        .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+    let hashes = &event.outcome.hashes;
+    if snapshot.last_verified_hash != ws_hash
+        || hashes.view_top_hash.as_deref() != Some(ws_hash)
+        || hashes.view_snapshot_hash.as_deref() != Some(ws_hash)
+        || hashes.view_top_snapshot_match != Some(true)
+        || hashes.rest_reported_hash.as_deref() != Some(rest.hash.as_str())
+        || hashes.rest_calculated_hash.as_deref() != Some(rest.hash.as_str())
+        || hashes.rest_reported_calculated_match != Some(true)
+        || hashes.all_three_match != Some(false)
+        || ws_hash == rest.hash
+    {
+        return Err(ReferenceForkTrackError::UntrustedInspection);
+    }
+    Ok(CandidateIdentity {
+        condition_id: top.condition_id.clone(),
+        exchange_timestamp: top_timestamp.to_owned(),
+    })
+}
+
+fn validate_reconciliation_payload(
+    candidate: &ReferenceForkCandidate,
+    reconciliation: &ReferenceForkReconciliation,
+) -> Result<(), ReferenceForkTrackError> {
+    match reconciliation.status {
+        ReferenceForkStatus::Reconciled => {
+            let proof = reconciliation
+                .proof
+                .as_ref()
+                .ok_or(ReferenceForkTrackError::MissingProof)?;
+            let ws_hash = candidate
+                .inspection
+                .view_top
+                .as_ref()
+                .and_then(|top| top.last_verified_hash.as_deref())
+                .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+            let rest_hash = candidate
+                .inspection
+                .rest_book
+                .as_ref()
+                .map(|rest| rest.hash.as_str())
+                .ok_or(ReferenceForkTrackError::IncompleteInspection)?;
+            let candidate_timestamp = candidate
+                .exchange_timestamp
+                .parse::<u64>()
+                .map_err(|_| ReferenceForkTrackError::InvalidProof)?;
+            let convergence_timestamp = proof
+                .convergence_timestamp
+                .parse::<u64>()
+                .map_err(|_| ReferenceForkTrackError::InvalidProof)?;
+            let convergence_rest_hash =
+                generate_orderbook_summary_hash(&proof.convergence_rest_book)
+                    .map_err(|_| ReferenceForkTrackError::InvalidProof)?;
+            let evidence_tail_hash = generate_orderbook_summary_hash(&proof.evidence_tail_book)
+                .map_err(|_| ReferenceForkTrackError::InvalidProof)?;
+            if proof.candidate_timestamp != candidate.exchange_timestamp
+                || proof.ws_hash != ws_hash
+                || proof.rest_hash != rest_hash
+                || candidate.inspection.outcome.view_version != Some(proof.candidate_view_version)
+                || proof.convergence_view_version <= proof.candidate_view_version
+                || proof.ws_hash == proof.rest_hash
+                || proof.convergence_event_id.is_empty()
+                || proof.candidate_view_version == 0
+                || proof.convergence_sequence <= candidate.original_sequence
+                || proof.convergence_round <= candidate.original_round
+                || proof.convergence_checked_at_ms <= candidate.inspection.outcome.checked_at_ms
+                || reconciliation.decided_at_ms < proof.convergence_checked_at_ms
+                || proof.convergence_rest_book.asset_id != candidate.asset_id
+                || proof.convergence_rest_book.market != candidate.condition_id
+                || proof.convergence_rest_book.timestamp != proof.convergence_timestamp
+                || proof.convergence_rest_book.hash != proof.convergence_hash
+                || convergence_rest_hash != proof.convergence_hash
+                || proof.evidence_tail_book.asset_id != candidate.asset_id
+                || proof.evidence_tail_book.market != candidate.condition_id
+                || proof.evidence_tail_book.timestamp != proof.evidence_tail_timestamp
+                || proof.evidence_tail_book.hash != proof.evidence_tail_hash
+                || evidence_tail_hash != proof.evidence_tail_hash
+                || convergence_timestamp <= candidate_timestamp
+                || proof.convergence_hash.is_empty()
+                || proof.producer_instance_id.is_empty()
+                || proof.root_causal_seq > proof.candidate_causal_seq
+                || proof.candidate_causal_seq >= proof.convergence_causal_seq
+                || proof.convergence_causal_seq > proof.evidence_tail_causal_seq
+                || proof.root_raw_record_id > proof.max_raw_record_id
+                || proof.evidence_tail_raw_record_id < proof.root_raw_record_id
+                || proof.evidence_tail_raw_record_id > proof.max_raw_record_id
+                || proof.evidence_view_version <= proof.convergence_view_version
+                || !reference_evidence_manifest_matches(
+                    candidate,
+                    proof,
+                    reconciliation.decided_at_ms,
+                )
+            {
+                return Err(ReferenceForkTrackError::InvalidProof);
+            }
+        }
+        ReferenceForkStatus::Pending
+        | ReferenceForkStatus::Invalid
+        | ReferenceForkStatus::Unresolved => {
+            if reconciliation.proof.is_some() {
+                return Err(ReferenceForkTrackError::UnexpectedProof);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reference_evidence_manifest_matches(
+    candidate: &ReferenceForkCandidate,
+    proof: &ReferenceForkProof,
+    decided_at_ms: u64,
+) -> bool {
+    let manifest = &proof.evidence_manifest;
+    let Ok(gate_first) =
+        serde_json::from_value::<ReferenceEvidenceGate>(manifest.gate_first.clone())
+    else {
+        return false;
+    };
+    let Ok(gate_second) =
+        serde_json::from_value::<ReferenceEvidenceGate>(manifest.gate_second.clone())
+    else {
+        return false;
+    };
+    let Ok(asset_first) =
+        serde_json::from_value::<ReferenceAssetRead>(manifest.asset_first.clone())
+    else {
+        return false;
+    };
+    let Ok(asset_second) =
+        serde_json::from_value::<ReferenceAssetRead>(manifest.asset_second.clone())
+    else {
+        return false;
+    };
+    let (Some(top), Some(snapshot), Some(evidence)) = (
+        asset_first.top.as_ref(),
+        asset_first.snapshot.as_ref(),
+        asset_first.evidence.as_ref(),
+    ) else {
+        return false;
+    };
+    let (Some(root_state), Some(tail_state)) = (
+        evidence.lineage.root_state.as_ref(),
+        evidence.lineage.tail_state.as_ref(),
+    ) else {
+        return false;
+    };
+    let prefix_valid = |prefix: &crate::model::ReferenceForkPrefixWitness| {
+        prefix.first_device == prefix.second_device
+            && prefix.first_inode == prefix.second_inode
+            && prefix.captured_prefix_len > 0
+            && prefix.captured_prefix_records > 0
+            && prefix.first_file_len >= prefix.captured_prefix_len
+            && prefix.second_file_len >= prefix.captured_prefix_len
+            && valid_sha1_hex(&prefix.first_prefix_sha1)
+            && prefix.first_prefix_sha1 == prefix.second_prefix_sha1
+    };
+    let state_verified = |state: &crate::reconciliation::ReferenceBookState,
+                          timestamp: Option<&str>,
+                          hash: Option<&str>| {
+        state.timestamp.as_deref() == timestamp
+            && state.calculated_hash.as_deref() == hash
+            && state.last_verified_hash.as_deref() == hash
+            && matches!(
+                (&state.sync_state, hash),
+                (
+                    ReferenceSyncState::Synced { last_verified_hash },
+                    Some(expected)
+                ) if last_verified_hash == expected
+            )
+            && state.recovery_incarnation == proof.recovery_incarnation
+            && state.recovery_revision == proof.recovery_revision
+    };
+    let raw = &evidence.journal.raw;
+    let expected_raw_name = format!("{}.jsonl", manifest.source);
+    let expected_index_name = format!("{}.jsonl.index.jsonl", manifest.source);
+    let expected_journal_name = format!("{}.reference-journal-v1.jsonl", manifest.source);
+    let paths_valid = raw.base_path.is_absolute()
+        && raw.index_path.is_absolute()
+        && evidence.journal.path.is_absolute()
+        && raw.base_path.parent() == raw.index_path.parent()
+        && raw.base_path.parent() == evidence.journal.path.parent()
+        && raw.base_path.file_name().and_then(|name| name.to_str())
+            == Some(expected_raw_name.as_str())
+        && raw.index_path.file_name().and_then(|name| name.to_str())
+            == Some(expected_index_name.as_str())
+        && evidence
+            .journal
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some(expected_journal_name.as_str());
+    let source_valid = !manifest.source.is_empty()
+        && manifest.source.len() <= 64
+        && manifest
+            .source
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    manifest.schema_version == 1
+        && source_valid
+        && manifest.gate_freshness_ms > 0
+        && manifest.verified_at_ms >= proof.convergence_checked_at_ms
+        && decided_at_ms >= manifest.verified_at_ms
+        && manifest.asset_first == manifest.asset_second
+        && asset_first == asset_second
+        && gate_first.schema_version == 1
+        && gate_second.schema_version == 1
+        && gate_first.source == manifest.source
+        && gate_second.source == manifest.source
+        && gate_first.state == ReferenceEvidenceGateState::Ready
+        && gate_second.state == ReferenceEvidenceGateState::Ready
+        && gate_first.writers_healthy == Some(true)
+        && gate_second.writers_healthy == Some(true)
+        && gate_first.producer_instance_id == proof.producer_instance_id
+        && gate_second.producer_instance_id == proof.producer_instance_id
+        && gate_first.global_invalidation_epoch == proof.global_invalidation_epoch
+        && gate_second.global_invalidation_epoch == proof.global_invalidation_epoch
+        && gate_first.raw_gap_epoch == Some(proof.raw_gap_epoch)
+        && gate_second.raw_gap_epoch == Some(proof.raw_gap_epoch)
+        && gate_first.published_at_ms >= proof.convergence_checked_at_ms
+        && gate_second.published_at_ms >= gate_first.published_at_ms
+        && gate_second.published_at_ms <= manifest.verified_at_ms
+        && manifest
+            .verified_at_ms
+            .saturating_sub(gate_first.published_at_ms)
+            <= manifest.gate_freshness_ms
+        && manifest
+            .verified_at_ms
+            .saturating_sub(gate_second.published_at_ms)
+            <= manifest.gate_freshness_ms
+        && top.schema_version == 2
+        && snapshot.schema_version == 2
+        && evidence.schema_version == 1
+        && top.asset_id == candidate.asset_id
+        && snapshot.asset_id == candidate.asset_id
+        && evidence.asset_id == candidate.asset_id
+        && top.condition_id == candidate.condition_id
+        && snapshot.condition_id == candidate.condition_id
+        && evidence.condition_id == candidate.condition_id
+        && top.view_version == proof.evidence_view_version
+        && snapshot.view_version == proof.evidence_view_version
+        && evidence.view_version == proof.evidence_view_version
+        && top.sync_state == crate::model::ViewSyncState::Synced
+        && snapshot.sync_state == crate::model::ViewSyncState::Synced
+        && top.timestamp.as_deref() == Some(proof.evidence_tail_timestamp.as_str())
+        && snapshot.timestamp == proof.evidence_tail_timestamp
+        && evidence.timestamp == proof.evidence_tail_timestamp
+        && top.last_verified_hash.as_deref() == Some(proof.evidence_tail_hash.as_str())
+        && snapshot.last_verified_hash == proof.evidence_tail_hash
+        && evidence.last_verified_hash == proof.evidence_tail_hash
+        && snapshot.bids == proof.evidence_tail_book.bids
+        && snapshot.asks == proof.evidence_tail_book.asks
+        && top.best_bid == proof.evidence_tail_book.bids.first().cloned()
+        && top.best_ask == proof.evidence_tail_book.asks.first().cloned()
+        && top.published_at_ms == snapshot.published_at_ms
+        && top.published_at_ms == evidence.published_at_ms
+        && evidence.published_at_ms >= evidence.ingress_fence.started_at_ms
+        && evidence.ingress_fence.started_at_ms > proof.convergence_checked_at_ms
+        && gate_first.published_at_ms >= evidence.published_at_ms
+        && gate_second.published_at_ms >= evidence.published_at_ms
+        && evidence.producer_instance_id == proof.producer_instance_id
+        && evidence.global_invalidation_epoch == proof.global_invalidation_epoch
+        && evidence.recovery_token.incarnation == proof.recovery_incarnation
+        && evidence.recovery_token.revision == proof.recovery_revision
+        && matches!(evidence.lineage.status, ReferenceLineageStatus::Complete)
+        && !evidence.lineage.lineage_truncated
+        && evidence.lineage.run_id == proof.producer_instance_id
+        && evidence.lineage.connection_generation.is_some()
+        && evidence.lineage.root_causal_seq == Some(proof.root_causal_seq)
+        && evidence.lineage.tail_causal_seq == Some(proof.evidence_tail_causal_seq)
+        && evidence.lineage.root_raw_record_id == Some(proof.root_raw_record_id)
+        && evidence.lineage.tail_raw_record_id == Some(proof.evidence_tail_raw_record_id)
+        && evidence.lineage.max_raw_record_id == Some(proof.max_raw_record_id)
+        && evidence.lineage.raw_gap_epoch == Some(proof.raw_gap_epoch)
+        && state_verified(
+            root_state,
+            root_state.timestamp.as_deref(),
+            root_state.last_verified_hash.as_deref(),
+        )
+        && state_verified(
+            tail_state,
+            Some(proof.evidence_tail_timestamp.as_str()),
+            Some(proof.evidence_tail_hash.as_str()),
+        )
+        && evidence.journal.run_id == proof.producer_instance_id
+        && raw.run_id == proof.producer_instance_id
+        && evidence.journal.writer_alive
+        && raw.writer_alive
+        && evidence.journal.accepted_causal_seq == evidence.journal.persisted_causal_seq
+        && raw.accepted_record_id == raw.persisted_record_id
+        && raw.ingress_started_seq == evidence.ingress_fence.ingress_seq
+        && raw.ingress_completed_seq == evidence.ingress_fence.ingress_seq
+        && evidence.journal.persisted_causal_seq >= proof.evidence_tail_causal_seq
+        && raw.persisted_record_id >= proof.max_raw_record_id
+        && raw.gap_epoch == proof.raw_gap_epoch
+        && raw.persisted_record_id == manifest.raw_index_scanned_through
+        && evidence.journal.persisted_causal_seq == manifest.journal_scanned_through
+        && paths_valid
+        && manifest.raw_index_sequence_complete
+        && manifest.journal_sequence_complete
+        && manifest.raw_index_retained_mapping_records > 0
+        && manifest.raw_index_retained_target_records > 0
+        && manifest.journal_retained_target_records > 0
+        && manifest.raw_index_retained_target_records <= manifest.raw_index_retained_mapping_records
+        && manifest.raw_index_retained_mapping_records <= manifest.raw_index_scanned_through
+        && manifest.journal_retained_target_records <= manifest.journal_scanned_through
+        && manifest.raw_index_prefix.captured_prefix_records >= manifest.raw_index_scanned_through
+        && manifest.journal_prefix.captured_prefix_records >= manifest.journal_scanned_through
+        && prefix_valid(&manifest.raw_index_prefix)
+        && prefix_valid(&manifest.journal_prefix)
+        && !manifest.raw_segment_prefixes.is_empty()
+        && manifest.raw_segment_prefixes.values().all(prefix_valid)
+}
+
+fn valid_sha1_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// Fail-closed validation error for reference-fork append-only records.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum ReferenceForkTrackError {
+    #[error("reference-fork record belongs to another run")]
+    RunMismatch,
+    #[error("reference-fork candidate record is malformed")]
+    InvalidCandidateRecord,
+    #[error("reference-fork candidate duplicates an observed event")]
+    DuplicateCandidate,
+    #[error("reference-fork candidate inspection differs from its validation event")]
+    InspectionMismatch,
+    #[error("reference-fork candidate source documents are incomplete")]
+    IncompleteInspection,
+    #[error("reference-fork candidate source documents are not independently trusted")]
+    UntrustedInspection,
+    #[error("reference-fork record does not match its immutable candidate")]
+    CandidateAssociationMismatch,
+    #[error("reference-fork candidate does not exist")]
+    UnknownCandidate,
+    #[error("reference-fork reconciliation record is malformed or has an unknown schema")]
+    InvalidReconciliationRecord,
+    #[error("reference-fork reconciliation ID has already been applied")]
+    DuplicateReconciliation,
+    #[error("reference-fork candidate has already reached a terminal state")]
+    AlreadyFinalized,
+    #[error("reference-fork record predates the observation it refers to")]
+    StaleRecord,
+    #[error("RECONCILED requires a proof payload")]
+    MissingProof,
+    #[error("only RECONCILED may carry a proof payload")]
+    UnexpectedProof,
+    #[error("reference-fork proof does not match its immutable candidate")]
+    InvalidProof,
+}
+
 /// Failure while serializing or appending a JSONL record.
 #[derive(Debug, Error)]
 pub enum JsonlWriteError {
@@ -389,5 +1112,647 @@ where
     #[must_use]
     pub fn into_inner(self) -> W {
         self.writer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pm_core::types::rest::OrderBookResponse;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::model::{
+        BookDiff, HashComparison, ReferenceForkEvidenceManifest, ReferenceForkPrefixWitness,
+        Severity, SourceError, StateContinuity, VerifiedWsHashEntry, ViewSnapshotDocument,
+        ViewSyncState, ViewTopDocument,
+    };
+    use crate::reconciliation::{
+        RawRecordingCheckpoint, ReferenceBookState, ReferenceEvidenceDocument,
+        ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceLineageDescriptor,
+        ReferenceLineageStatus, ReferenceRecoveryToken, ReferenceSyncState,
+    };
+
+    const RUN_ID: &str = "reference-fork-run";
+    const ASSET_ID: &str = "asset-1";
+    const CONDITION_ID: &str = "condition-1";
+    const CANDIDATE_TIMESTAMP: &str = "1000";
+    const WS_HASH: &str = "ws-hash";
+    const REST_HASH: &str = "rest-hash";
+
+    fn drift_inspection(checked_at_ms: u64) -> ValidationInspection {
+        let outcome = ValidationOutcome {
+            asset_id: ASSET_ID.to_owned(),
+            started_at_ms: checked_at_ms,
+            checked_at_ms,
+            elapsed_ms: 1,
+            verdict: Verdict::Drift,
+            content_comparison: ContentComparison::Mismatch,
+            severity: Severity::Critical,
+            reason_codes: vec!["content_mismatch".to_owned()],
+            timestamp_delta_ms: Some(0),
+            exchange_freshness_limit_ms: 5_000,
+            publication_freshness_limit_ms: 5_000,
+            race_tolerance_ms: 200,
+            view_sync_state: Some(ViewSyncState::Synced),
+            view_sync_reason: None,
+            view_version: Some(42),
+            view_timestamp: Some(CANDIDATE_TIMESTAMP.to_owned()),
+            view_published_at_ms: Some(checked_at_ms),
+            view_snapshot_published_at_ms: Some(checked_at_ms),
+            rest_timestamp: Some(CANDIDATE_TIMESTAMP.to_owned()),
+            hashes: HashComparison {
+                view_top_hash: Some(WS_HASH.to_owned()),
+                view_snapshot_hash: Some(WS_HASH.to_owned()),
+                rest_reported_hash: Some(REST_HASH.to_owned()),
+                rest_calculated_hash: Some(REST_HASH.to_owned()),
+                view_top_snapshot_match: Some(true),
+                rest_reported_calculated_match: Some(true),
+                view_rest_reported_match: Some(false),
+                view_rest_calculated_match: Some(false),
+                all_three_match: Some(false),
+            },
+            diff: BookDiff::default(),
+            source_errors: Vec::<SourceError>::new(),
+        };
+        let mut value = json!({
+            "outcome": outcome,
+            "view_snapshot_trusted": true,
+            "rest_book_trusted": true,
+            "view_top": {
+                "schema_version": 2,
+                "view_version": 42,
+                "asset_id": ASSET_ID,
+                "condition_id": CONDITION_ID,
+                "timestamp": CANDIDATE_TIMESTAMP,
+                "published_at_ms": checked_at_ms,
+                "sync_state": "Synced",
+                "sync_reason": null,
+                "dirty_for_ms": null,
+                "last_verified_hash": WS_HASH,
+                "best_bid": {"price": "0.49", "size": "9"},
+                "best_ask": {"price": "0.51", "size": "8"},
+                "spread": "0.02"
+            },
+            "view_snapshot": {
+                "schema_version": 2,
+                "view_version": 42,
+                "asset_id": ASSET_ID,
+                "condition_id": CONDITION_ID,
+                "timestamp": CANDIDATE_TIMESTAMP,
+                "published_at_ms": checked_at_ms,
+                "sync_state": "Synced",
+                "last_verified_hash": WS_HASH,
+                "verified_ws_hash_chain": [],
+                "bids": [{"price": "0.49", "size": "9"}],
+                "asks": [{"price": "0.51", "size": "8"}]
+            },
+            "rest_book": {
+                "market": CONDITION_ID,
+                "asset_id": ASSET_ID,
+                "timestamp": CANDIDATE_TIMESTAMP,
+                "hash": REST_HASH,
+                "bids": [{"price": "0.49", "size": "7"}],
+                "asks": [{"price": "0.51", "size": "8"}],
+                "min_order_size": "1",
+                "tick_size": "0.01",
+                "neg_risk": false,
+                "last_trade_price": "0.5"
+            }
+        });
+        value["outcome"] = serde_json::to_value(outcome).expect("outcome serializes");
+        serde_json::from_value(value).expect("valid reference-fork inspection")
+    }
+
+    fn validation_event(inspection: &ValidationInspection) -> ValidationEvent {
+        ValidationEvent {
+            record_type: "validation".to_owned(),
+            run_id: RUN_ID.to_owned(),
+            event_id: format!("{RUN_ID}:1"),
+            sequence: 1,
+            round: 1,
+            continuity: StateContinuity {
+                transition: StateTransition::Started,
+                state_first_seen_at_ms: inspection.outcome.checked_at_ms,
+                state_duration_ms: 0,
+                consecutive_checks: 1,
+                previous_verdict: None,
+                previous_state_first_seen_at_ms: None,
+                previous_state_duration_ms: None,
+                recovered_from: None,
+                recovered_at_ms: None,
+            },
+            outcome: inspection.outcome.clone(),
+        }
+    }
+
+    fn reference_fork_proof() -> ReferenceForkProof {
+        let mut convergence_rest_book: OrderBookResponse = serde_json::from_value(json!({
+            "market": CONDITION_ID,
+            "asset_id": ASSET_ID,
+            "timestamp": "1001",
+            "hash": "",
+            "bids": [{"price": "0.49", "size": "9"}],
+            "asks": [{"price": "0.51", "size": "8"}],
+            "min_order_size": "1",
+            "tick_size": "0.01",
+            "neg_risk": false,
+            "last_trade_price": "0.5"
+        }))
+        .expect("valid convergence REST book");
+        convergence_rest_book.hash = generate_orderbook_summary_hash(&convergence_rest_book)
+            .expect("convergence REST book is hashable");
+        let convergence_hash = convergence_rest_book.hash.clone();
+        let published_at_ms = 3_001;
+        let top = ViewTopDocument {
+            schema_version: 2,
+            view_version: 44,
+            asset_id: ASSET_ID.to_owned(),
+            condition_id: CONDITION_ID.to_owned(),
+            timestamp: Some("1001".to_owned()),
+            published_at_ms,
+            sync_state: ViewSyncState::Synced,
+            sync_reason: None,
+            dirty_for_ms: None,
+            last_verified_hash: Some(convergence_hash.clone()),
+            best_bid: convergence_rest_book.bids.first().cloned(),
+            best_ask: convergence_rest_book.asks.first().cloned(),
+            spread: Some("0.02".parse().expect("valid spread")),
+        };
+        let snapshot = ViewSnapshotDocument {
+            schema_version: 2,
+            view_version: 44,
+            asset_id: ASSET_ID.to_owned(),
+            condition_id: CONDITION_ID.to_owned(),
+            timestamp: "1001".to_owned(),
+            published_at_ms,
+            sync_state: ViewSyncState::Synced,
+            last_verified_hash: convergence_hash.clone(),
+            verified_ws_hash_chain: Vec::<VerifiedWsHashEntry>::new(),
+            bids: convergence_rest_book.bids.clone(),
+            asks: convergence_rest_book.asks.clone(),
+        };
+        let state = ReferenceBookState {
+            sync_state: ReferenceSyncState::Synced {
+                last_verified_hash: convergence_hash.clone(),
+            },
+            timestamp: Some("1001".to_owned()),
+            calculated_hash: Some(convergence_hash.clone()),
+            last_verified_hash: Some(convergence_hash.clone()),
+            recovery_incarnation: 2,
+            recovery_revision: 7,
+        };
+        let evidence = ReferenceEvidenceDocument {
+            schema_version: 1,
+            view_version: 44,
+            producer_instance_id: "producer-1".to_owned(),
+            asset_id: ASSET_ID.to_owned(),
+            condition_id: CONDITION_ID.to_owned(),
+            published_at_ms,
+            timestamp: "1001".to_owned(),
+            last_verified_hash: convergence_hash.clone(),
+            recovery_token: ReferenceRecoveryToken {
+                incarnation: 2,
+                revision: 7,
+            },
+            global_invalidation_epoch: 3,
+            ingress_fence: ReferenceIngressFence {
+                started_at_ms: 3_001,
+                ingress_seq: 23,
+            },
+            lineage: ReferenceLineageDescriptor {
+                status: ReferenceLineageStatus::Complete,
+                lineage_truncated: false,
+                run_id: "producer-1".to_owned(),
+                connection_generation: Some(9),
+                root_causal_seq: Some(10),
+                tail_causal_seq: Some(12),
+                root_raw_record_id: Some(20),
+                tail_raw_record_id: Some(22),
+                max_raw_record_id: Some(22),
+                raw_gap_epoch: Some(0),
+                root_state: Some(state.clone()),
+                tail_state: Some(state),
+            },
+            journal: ReferenceJournalCheckpoint {
+                run_id: "producer-1".to_owned(),
+                path: "/evidence/crypto-hourly.reference-journal-v1.jsonl".into(),
+                accepted_causal_seq: 12,
+                persisted_causal_seq: 12,
+                writer_alive: true,
+                raw: RawRecordingCheckpoint {
+                    run_id: "producer-1".to_owned(),
+                    base_path: "/evidence/crypto-hourly.jsonl".into(),
+                    index_path: "/evidence/crypto-hourly.jsonl.index.jsonl".into(),
+                    accepted_record_id: 23,
+                    persisted_record_id: 23,
+                    ingress_started_seq: 23,
+                    ingress_completed_seq: 23,
+                    gap_epoch: 0,
+                    writer_alive: true,
+                },
+            },
+        };
+        let asset = ReferenceAssetRead {
+            top: Some(top),
+            snapshot: Some(snapshot),
+            evidence: Some(evidence),
+        };
+        let gate = ReferenceEvidenceGate {
+            schema_version: 1,
+            source: "crypto-hourly".to_owned(),
+            producer_instance_id: "producer-1".to_owned(),
+            published_at_ms,
+            state: ReferenceEvidenceGateState::Ready,
+            global_invalidation_epoch: 3,
+            raw_gap_epoch: Some(0),
+            writers_healthy: Some(true),
+        };
+        let prefix = ReferenceForkPrefixWitness {
+            first_device: 1,
+            first_inode: 2,
+            second_device: 1,
+            second_inode: 2,
+            captured_prefix_len: 100,
+            first_file_len: 100,
+            second_file_len: 100,
+            captured_prefix_records: 23,
+            first_prefix_sha1: "1111111111111111111111111111111111111111".to_owned(),
+            second_prefix_sha1: "1111111111111111111111111111111111111111".to_owned(),
+        };
+        let evidence_manifest = ReferenceForkEvidenceManifest {
+            schema_version: 1,
+            source: "crypto-hourly".to_owned(),
+            verified_at_ms: 3_001,
+            gate_freshness_ms: 90_000,
+            gate_first: serde_json::to_value(&gate).expect("gate serializes"),
+            gate_second: serde_json::to_value(&gate).expect("gate serializes"),
+            asset_first: serde_json::to_value(&asset).expect("asset serializes"),
+            asset_second: serde_json::to_value(&asset).expect("asset serializes"),
+            raw_index_prefix: prefix.clone(),
+            journal_prefix: ReferenceForkPrefixWitness {
+                captured_prefix_records: 12,
+                ..prefix.clone()
+            },
+            raw_segment_prefixes: BTreeMap::from([(0, prefix)]),
+            raw_index_scanned_through: 23,
+            raw_index_sequence_complete: true,
+            raw_index_retained_mapping_records: 3,
+            raw_index_retained_target_records: 2,
+            journal_scanned_through: 12,
+            journal_sequence_complete: true,
+            journal_retained_target_records: 3,
+        };
+        ReferenceForkProof {
+            producer_instance_id: "producer-1".to_owned(),
+            global_invalidation_epoch: 3,
+            raw_gap_epoch: 0,
+            candidate_view_version: 42,
+            convergence_view_version: 43,
+            evidence_view_version: 44,
+            recovery_incarnation: 2,
+            recovery_revision: 7,
+            root_causal_seq: 10,
+            candidate_causal_seq: 11,
+            convergence_causal_seq: 12,
+            evidence_tail_causal_seq: 12,
+            root_raw_record_id: 20,
+            max_raw_record_id: 22,
+            evidence_tail_raw_record_id: 22,
+            evidence_tail_timestamp: "1001".to_owned(),
+            evidence_tail_hash: convergence_hash.clone(),
+            evidence_tail_book: convergence_rest_book.clone(),
+            candidate_timestamp: CANDIDATE_TIMESTAMP.to_owned(),
+            ws_hash: WS_HASH.to_owned(),
+            rest_hash: REST_HASH.to_owned(),
+            convergence_event_id: format!("{RUN_ID}:2"),
+            convergence_sequence: 2,
+            convergence_round: 2,
+            convergence_checked_at_ms: 3_000,
+            convergence_timestamp: "1001".to_owned(),
+            convergence_hash: convergence_rest_book.hash.clone(),
+            convergence_rest_book,
+            evidence_manifest,
+        }
+    }
+
+    fn raw_summary_with_recovered_latest_round() -> SummaryReport {
+        let inspection = drift_inspection(2_000);
+        let mut history = HistoryTracker::new(RUN_ID, 1_000);
+        history.begin_round(1, 1_900, vec![ASSET_ID.to_owned()], true);
+        let _ = history.record(1, inspection.outcome.clone());
+        let _ = history.complete_round(1, 2_100);
+
+        let mut exact = inspection.outcome;
+        exact.started_at_ms = 3_000;
+        exact.checked_at_ms = 3_000;
+        exact.verdict = Verdict::Exact;
+        exact.content_comparison = ContentComparison::Exact;
+        history.begin_round(2, 2_900, vec![ASSET_ID.to_owned()], true);
+        let _ = history.record(2, exact);
+        let _ = history.complete_round(2, 3_100);
+        history.summary(4_000, 2, ReportKind::Final)
+    }
+
+    fn assert_reference_proof_rejected(proof: ReferenceForkProof) {
+        let inspection = drift_inspection(2_000);
+        let event = validation_event(&inspection);
+        let mut tracker = ReferenceForkTracker::new(RUN_ID, 1_000);
+        let candidate = tracker
+            .observe_validation(&event, &inspection, 2_001)
+            .expect("eligible observation")
+            .expect("candidate created");
+        assert_eq!(
+            tracker.record_reconciliation(
+                &candidate.candidate_id,
+                4_002,
+                ReferenceForkStatus::Reconciled,
+                Vec::new(),
+                Some(proof),
+            ),
+            Err(ReferenceForkTrackError::InvalidProof)
+        );
+    }
+
+    #[test]
+    fn evidence_manifest_and_tail_tampering_cannot_upgrade_a_candidate() {
+        let mut tail = reference_fork_proof();
+        tail.evidence_tail_book.asks[0].size = "999".parse().expect("valid size");
+        assert_reference_proof_rejected(tail);
+
+        let mut gate = reference_fork_proof();
+        gate.evidence_manifest.gate_second["producer_instance_id"] = json!("other-producer");
+        assert_reference_proof_rejected(gate);
+
+        let mut fence = reference_fork_proof();
+        for asset in [
+            &mut fence.evidence_manifest.asset_first,
+            &mut fence.evidence_manifest.asset_second,
+        ] {
+            asset["evidence"]["ingress_fence"]["started_at_ms"] = json!(3_000);
+        }
+        assert_reference_proof_rejected(fence);
+
+        let mut prefix = reference_fork_proof();
+        prefix.evidence_manifest.raw_index_prefix.first_prefix_sha1 =
+            "2222222222222222222222222222222222222222".to_owned();
+        assert_reference_proof_rejected(prefix);
+    }
+
+    #[test]
+    fn reconciled_projection_never_rewrites_raw_drift_or_strict_acceptance() {
+        let inspection = drift_inspection(2_000);
+        let event = validation_event(&inspection);
+        let raw_summary = raw_summary_with_recovered_latest_round();
+        let original_raw_summary = raw_summary.clone();
+        let original_event = event.clone();
+        let mut tracker = ReferenceForkTracker::new(RUN_ID, 1_000);
+
+        let candidate = tracker
+            .observe_validation(&event, &inspection, 2_001)
+            .expect("eligible observation")
+            .expect("candidate created");
+        assert_eq!(candidate.status, ReferenceForkStatus::Pending);
+        assert_eq!(candidate.original_event_id, event.event_id);
+        assert_eq!(candidate.original_sequence, event.sequence);
+        assert_eq!(candidate.inspection, inspection);
+
+        let pending = tracker.summary(&raw_summary, 4_001);
+        let pending_acceptance = pending.acceptance_v2.expect("v2 acceptance exists");
+        assert_eq!(pending.counts.pending, 1);
+        assert_eq!(pending_acceptance.effective_non_resync_true_drift_count, 1);
+        assert!(!pending_acceptance.pass);
+
+        let decision = tracker
+            .record_reconciliation(
+                &candidate.candidate_id,
+                4_002,
+                ReferenceForkStatus::Reconciled,
+                vec!["independent_replay_converged".to_owned()],
+                Some(reference_fork_proof()),
+            )
+            .expect("proof finalizes candidate");
+        assert_eq!(decision.original_event_id, original_event.event_id);
+        let reconciled = tracker.summary(&raw_summary, 4_003);
+        let acceptance = reconciled.acceptance_v2.expect("v2 acceptance exists");
+
+        assert_eq!(raw_summary, original_raw_summary);
+        assert_eq!(event, original_event);
+        assert_eq!(raw_summary.counts.drift, 1);
+        assert_eq!(raw_summary.true_drift_checks, 1);
+        assert_eq!(raw_summary.soak.non_resync_true_drift_count, 1);
+        assert!(!raw_summary.soak.pass);
+        assert_eq!(reconciled.counts.reconciled, 1);
+        assert_eq!(reconciled.counts.pending, 0);
+        assert_eq!(acceptance.raw_non_resync_true_drift_count, 1);
+        assert_eq!(acceptance.reconciled_reference_fork_count, 1);
+        assert_eq!(acceptance.effective_non_resync_true_drift_count, 0);
+        assert!(acceptance.raw_summary_bound);
+        assert!(acceptance.pass);
+    }
+
+    #[test]
+    fn duplicate_wrong_asset_and_stale_records_cannot_upgrade_candidate() {
+        let inspection = drift_inspection(2_000);
+        let event = validation_event(&inspection);
+        let mut tracker = ReferenceForkTracker::new(RUN_ID, 1_000);
+        let candidate = tracker
+            .observe_validation(&event, &inspection, 2_001)
+            .expect("eligible observation")
+            .expect("candidate created");
+        assert_eq!(
+            tracker.observe_validation(&event, &inspection, 2_002),
+            Err(ReferenceForkTrackError::DuplicateCandidate)
+        );
+
+        let pending = tracker
+            .record_reconciliation(
+                &candidate.candidate_id,
+                2_002,
+                ReferenceForkStatus::Pending,
+                vec!["awaiting_higher_timestamp_convergence".to_owned()],
+                None,
+            )
+            .expect("pending record is appendable");
+        let mut wrong_asset = pending.clone();
+        wrong_asset.reconciliation_id.push_str(":wrong-asset");
+        wrong_asset.asset_id = "other-asset".to_owned();
+        wrong_asset.status = ReferenceForkStatus::Reconciled;
+        wrong_asset.proof = Some(reference_fork_proof());
+        assert_eq!(
+            tracker.apply_reconciliation(&wrong_asset),
+            Err(ReferenceForkTrackError::CandidateAssociationMismatch)
+        );
+
+        let mut stale = pending;
+        stale.reconciliation_id.push_str(":stale");
+        stale.decided_at_ms = 2_000;
+        stale.status = ReferenceForkStatus::Reconciled;
+        stale.proof = Some(reference_fork_proof());
+        assert_eq!(
+            tracker.apply_reconciliation(&stale),
+            Err(ReferenceForkTrackError::StaleRecord)
+        );
+
+        let terminal = tracker
+            .record_reconciliation(
+                &candidate.candidate_id,
+                3_001,
+                ReferenceForkStatus::Reconciled,
+                Vec::new(),
+                Some(reference_fork_proof()),
+            )
+            .expect("valid proof closes candidate");
+        let mut duplicate_terminal = terminal;
+        duplicate_terminal.reconciliation_id.push_str(":duplicate");
+        duplicate_terminal.decided_at_ms = 3_002;
+        assert_eq!(
+            tracker.apply_reconciliation(&duplicate_terminal),
+            Err(ReferenceForkTrackError::AlreadyFinalized)
+        );
+    }
+
+    #[test]
+    fn pending_query_is_asset_scoped_unfinalized_and_sequence_sorted() {
+        let inspection = drift_inspection(2_000);
+        let mut sequence_ten = validation_event(&inspection);
+        sequence_ten.sequence = 10;
+        sequence_ten.event_id = format!("{RUN_ID}:10");
+        let mut sequence_two = validation_event(&inspection);
+        sequence_two.sequence = 2;
+        sequence_two.event_id = format!("{RUN_ID}:2");
+        let mut tracker = ReferenceForkTracker::new(RUN_ID, 1_000);
+        let candidate_ten = tracker
+            .observe_validation(&sequence_ten, &inspection, 2_001)
+            .expect("eligible observation")
+            .expect("candidate created");
+        let candidate_two = tracker
+            .observe_validation(&sequence_two, &inspection, 2_002)
+            .expect("eligible observation")
+            .expect("candidate created");
+
+        assert!(tracker
+            .pending_candidates_for_asset("other-asset")
+            .is_empty());
+        assert_eq!(
+            tracker
+                .pending_candidates_for_asset(ASSET_ID)
+                .iter()
+                .map(|candidate| candidate.original_sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 10]
+        );
+
+        tracker
+            .record_reconciliation(
+                &candidate_two.candidate_id,
+                2_003,
+                ReferenceForkStatus::Invalid,
+                vec!["invalid_fixture".to_owned()],
+                None,
+            )
+            .expect("candidate finalized");
+        assert_eq!(
+            tracker.pending_candidates_for_asset(ASSET_ID),
+            vec![candidate_ten]
+        );
+    }
+
+    #[test]
+    fn invalid_unresolved_and_legacy_summaries_remain_fail_closed() {
+        let raw_summary = raw_summary_with_recovered_latest_round();
+        for status in [
+            ReferenceForkStatus::Invalid,
+            ReferenceForkStatus::Unresolved,
+        ] {
+            let inspection = drift_inspection(2_000);
+            let event = validation_event(&inspection);
+            let mut tracker = ReferenceForkTracker::new(RUN_ID, 1_000);
+            let candidate = tracker
+                .observe_validation(&event, &inspection, 2_001)
+                .expect("eligible observation")
+                .expect("candidate created");
+            tracker
+                .record_reconciliation(
+                    &candidate.candidate_id,
+                    2_002,
+                    status,
+                    vec!["proof_not_complete".to_owned()],
+                    None,
+                )
+                .expect("terminal failure record is appendable");
+            let summary = tracker.summary(&raw_summary, 4_001);
+            let acceptance = summary.acceptance_v2.expect("v2 acceptance exists");
+            assert_eq!(acceptance.reconciled_reference_fork_count, 0);
+            assert_eq!(acceptance.effective_non_resync_true_drift_count, 1);
+            assert!(!acceptance.pass);
+        }
+
+        let inspection = drift_inspection(2_000);
+        let event = validation_event(&inspection);
+        let mut tracker = ReferenceForkTracker::new(RUN_ID, 1_000);
+        let candidate = tracker
+            .observe_validation(&event, &inspection, 2_001)
+            .expect("eligible observation")
+            .expect("candidate created");
+        tracker
+            .record_reconciliation(
+                &candidate.candidate_id,
+                3_001,
+                ReferenceForkStatus::Reconciled,
+                Vec::new(),
+                Some(reference_fork_proof()),
+            )
+            .expect("valid proof closes candidate");
+
+        let mut old_raw_summary = raw_summary.clone();
+        old_raw_summary.generated_at_ms = 2_000;
+        old_raw_summary.total_checks = 0;
+        let stale_projection = tracker.summary(&old_raw_summary, 4_001);
+        let stale_acceptance = stale_projection
+            .acceptance_v2
+            .as_ref()
+            .expect("generated projection has acceptance");
+        assert!(!stale_acceptance.raw_summary_bound);
+        assert_eq!(stale_acceptance.reconciled_reference_fork_count, 0);
+        assert_eq!(stale_acceptance.effective_non_resync_true_drift_count, 1);
+        assert!(!stale_acceptance.pass);
+
+        let mut legacy_value =
+            serde_json::to_value(tracker.summary(&raw_summary, 4_001)).expect("summary serializes");
+        legacy_value
+            .as_object_mut()
+            .expect("summary object")
+            .remove("acceptance_v2");
+        let legacy: ReferenceForkSummary =
+            serde_json::from_value(legacy_value).expect("legacy projection remains readable");
+        assert!(legacy.acceptance_v2.is_none());
+        assert!(!legacy
+            .acceptance_v2
+            .is_some_and(|acceptance| acceptance.pass));
+    }
+
+    #[test]
+    fn wrong_inspection_asset_is_rejected_without_candidate_or_benefit() {
+        let mut inspection = drift_inspection(2_000);
+        inspection
+            .view_snapshot
+            .as_mut()
+            .expect("snapshot exists")
+            .asset_id = "wrong-asset".to_owned();
+        let event = validation_event(&inspection);
+        let mut original_inspection = inspection.clone();
+        original_inspection.outcome = event.outcome.clone();
+        assert_eq!(
+            ReferenceForkTracker::new(RUN_ID, 1_000).observe_validation(
+                &event,
+                &original_inspection,
+                2_001
+            ),
+            Err(ReferenceForkTrackError::CandidateAssociationMismatch)
+        );
+
+        let value: Value = serde_json::to_value(event).expect("raw event remains serializable");
+        assert_eq!(value["verdict"], "DRIFT");
+        assert_eq!(value["content_comparison"], "MISMATCH");
     }
 }

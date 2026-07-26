@@ -837,6 +837,9 @@ where
             }
             result.rest_attempts = result.rest_attempts.saturating_add(1);
             self.metrics.increment(Counter::ResyncRestAttempts);
+            // A recovery request may change the causal lineage on either transport failure or a
+            // returned snapshot, so fence the complete request-to-decision interval.
+            let ingress = self.recording.begin_ingress();
             let response = self.client.get_book(&request.asset_id).await;
             let payload = match response {
                 Ok(payload) => payload,
@@ -854,6 +857,7 @@ where
                     self.ensure_dirty(&request);
                     let retry_after = self.retry_after(attempt, false);
                     self.log_retry(&request, attempt, retry_after, &last_error);
+                    drop(ingress);
                     if let Some(retry_after) = retry_after {
                         sleep(retry_after).await;
                     }
@@ -906,6 +910,7 @@ where
                 self.ensure_dirty(&request);
                 let retry_after = self.retry_after(attempt, false);
                 self.log_retry(&request, attempt, retry_after, &last_error);
+                drop(ingress);
                 if let Some(retry_after) = retry_after {
                     sleep(retry_after).await;
                 }
@@ -954,6 +959,7 @@ where
                     last_error = error;
                     let retry_after = self.retry_after(attempt, true);
                     self.log_retry(&request, attempt, retry_after, &last_error);
+                    drop(ingress);
                     if let Some(retry_after) = retry_after {
                         sleep(retry_after).await;
                     }
@@ -979,6 +985,7 @@ where
                     self.ensure_dirty(&request);
                     let retry_after = self.retry_after(attempt, snapshot_rollback);
                     self.log_retry(&request, attempt, retry_after, &last_error);
+                    drop(ingress);
                     if let Some(retry_after) = retry_after {
                         sleep(retry_after).await;
                     }

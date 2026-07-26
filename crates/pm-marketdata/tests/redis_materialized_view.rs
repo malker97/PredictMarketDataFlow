@@ -1832,8 +1832,9 @@ async fn reference_evidence_is_set_only_for_persisted_lineage_and_deleted_on_bar
     )
     .await
     .unwrap();
+    let raw_status = recorder.status();
     let (journal, journal_writer) =
-        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+        ReferenceJournalHandle::create(&journal_path, 16, raw_status.clone())
             .await
             .unwrap();
 
@@ -1887,7 +1888,42 @@ async fn reference_evidence_is_set_only_for_persisted_lineage_and_deleted_on_bar
     assert_eq!(evidence["producer_instance_id"], "test-marketdata-1");
     assert_eq!(evidence["lineage"]["status"]["kind"], "complete");
 
+    let ingress = raw_status.ingress_guard();
     let baseline = startup.len();
+    let _ = handle.notify_asset(YES_ASSET, RedisPublishChange::StateChanged);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+    let writes = fake.asset_writes_for(&top_key);
+    assert!(matches!(
+        writes.last().unwrap().reference_evidence,
+        RedisReferenceEvidenceWrite::Delete { .. }
+    ));
+
+    let pending_baseline = writes.len();
+    drop(ingress);
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .skip(pending_baseline)
+            .any(|write| {
+                matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+            })
+    })
+    .await;
+
+    let baseline = fake.asset_writes_for(&top_key).len();
     drop(recorder);
     raw_writer.await.unwrap().unwrap();
     fake.wait_until(|state| {

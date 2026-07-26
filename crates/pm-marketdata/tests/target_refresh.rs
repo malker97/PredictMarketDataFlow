@@ -3,15 +3,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::events::{BookEvent, MarketEvent, PriceChange, PriceChangeEvent, Side};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
-    BackoffPolicy, BookSet, DiscoveredMarket, EventDisposition, MarketSource, MarketWsProtocol,
-    MetricsRegistry, SubscriptionDiff, TargetRefreshCause, TargetRefreshError, TargetRefreshFloor,
-    TargetRefreshRequest, TargetRefreshWorker, TargetSnapshotClient,
+    AsyncJsonlRecorder, BackoffPolicy, BookSet, DiscoveredMarket, EventDisposition, MarketSource,
+    MarketWsProtocol, MetricsRegistry, SubscriptionDiff, TargetRefreshCause, TargetRefreshError,
+    TargetRefreshFloor, TargetRefreshRequest, TargetRefreshWorker, TargetSnapshotClient,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, BatchFinalizeOutcome,
@@ -625,6 +625,68 @@ impl TargetSnapshotClient for BlockingTargetClient {
             Ok(self.snapshot.clone())
         })
     }
+}
+
+#[tokio::test]
+async fn isolated_request_holds_raw_ingress_fence_through_commit() {
+    let initial = initial_snapshots(1, "1000");
+    let protocol = protocol_with_snapshots(&initial);
+    let rest_conflict = signed_snapshot("market-0", "asset-0-yes", "1000", "120");
+    let request = persistent_mismatch_request(&protocol, &rest_conflict);
+    let fresh = signed_snapshot("market-0", "asset-0-yes", "1000", "130");
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let client = BlockingTargetClient {
+        snapshot: websocket_snapshot(&fresh),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let raw_path = std::env::temp_dir().join(format!(
+        "pm-target-refresh-ingress-{}-{unique}.jsonl",
+        std::process::id()
+    ));
+    let (recorder, writer) =
+        AsyncJsonlRecorder::create_rotating_with_run_id(&raw_path, 4, 1024, "target-run")
+            .await
+            .unwrap();
+    let status = recorder.status();
+    let worker = TargetRefreshWorker::new(
+        client,
+        protocol.shared_books(),
+        protocol.shared_connection_state(),
+    )
+    .with_ingress_status(status.clone())
+    .with_limits(1, Duration::ZERO, Duration::from_secs(1), Duration::ZERO);
+    let (sender, receiver) = mpsc::channel(1);
+    sender.send(request).await.unwrap();
+    drop(sender);
+    let run = tokio::spawn(worker.run(receiver));
+
+    started.notified().await;
+    let active = status.checkpoint();
+    assert_eq!(active.ingress_started_seq, 1);
+    assert_eq!(active.ingress_completed_seq, 0);
+
+    release.notify_one();
+    let report = run.await.unwrap();
+    assert_eq!(report.succeeded, 1);
+    let completed = status.checkpoint();
+    assert_eq!(completed.ingress_started_seq, 1);
+    assert_eq!(completed.ingress_completed_seq, 1);
+
+    drop(recorder);
+    writer.await.unwrap().unwrap();
+    let _ = tokio::fs::remove_file(&raw_path).await;
+    let _ = tokio::fs::remove_file(raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    )))
+    .await;
 }
 
 #[tokio::test]

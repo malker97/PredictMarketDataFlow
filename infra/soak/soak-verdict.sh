@@ -4,6 +4,7 @@ set -eu
 TEST_MODE=${SOAK_TEST_MODE:-0}
 if [ "$TEST_MODE" = 1 ]; then
     F=${SOAK_VALIDATION_FILE:-}
+    REFERENCE_FORK_FILE=${SOAK_REFERENCE_FORK_FILE:-}
     OUT=${SOAK_VERDICT_FILE:-}
     START_FILE=${SOAK_START_FILE:-/home/zhengmao/soak/SOAK-START.txt}
     RUN_FILE=${SOAK_RUN_ID_FILE:-/home/zhengmao/soak/SOAK-RUN-ID.txt}
@@ -14,7 +15,7 @@ if [ "$TEST_MODE" = 1 ]; then
     JOURNALCTL=${SOAK_JOURNALCTL_BIN:-journalctl}
     LOCK_DIR=${SOAK_VERDICT_LOCK_DIR:-${OUT}.lock}
     TEST_ROOT=${SOAK_TEST_ROOT:-}
-    if ! python3 - "$TEST_ROOT" "$F" "$OUT" "$MARKETDATA_PROOF_FILE" "$BREACH_FILE" "$LOCK_DIR" <<'PY'
+    if ! python3 - "$TEST_ROOT" "$F" "$REFERENCE_FORK_FILE" "$OUT" "$MARKETDATA_PROOF_FILE" "$BREACH_FILE" "$LOCK_DIR" <<'PY'
 import os
 import sys
 
@@ -36,6 +37,7 @@ PY
     fi
 else
     F=/home/zhengmao/soak/validation.jsonl
+    REFERENCE_FORK_FILE=/home/zhengmao/soak/reference-fork.jsonl
     OUT=/home/zhengmao/soak/SOAK-VERDICT.txt
     START_FILE=/home/zhengmao/soak/SOAK-START.txt
     RUN_FILE=/home/zhengmao/soak/SOAK-RUN-ID.txt
@@ -49,7 +51,7 @@ fi
 
 OVERRIDE_REJECTED=false
 if [ "$TEST_MODE" != 1 ] && env | grep -Eq \
-    '^(SOAK_(TEST_ROOT|VALIDATION_FILE|VERDICT_FILE|START_FILE|RUN_ID_FILE|MARKETDATA_PROOF_FILE|CONTINUITY_BREACH_FILE|MARKETDATA_UNIT|MARKETDATA_BINARY|VERDICT_LOCK_DIR|START_OVERRIDE|EXPECTED_RUN_ID|MARKETDATA_PROOF_JSON_OVERRIDE|BEFORE_FINAL_PROBE_DELAY_SECONDS|HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|VALIDATOR_STATUS|DASHBOARD_STATUS|VALIDATOR_MAIN_PID|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|POST_(HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|VALIDATOR_STATUS|DASHBOARD_STATUS|VALIDATOR_MAIN_PID|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK)|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK|JOURNALCTL_BIN))='; then
+    '^(SOAK_(TEST_ROOT|VALIDATION_FILE|REFERENCE_FORK_FILE|VERDICT_FILE|START_FILE|RUN_ID_FILE|MARKETDATA_PROOF_FILE|CONTINUITY_BREACH_FILE|MARKETDATA_UNIT|MARKETDATA_BINARY|VERDICT_LOCK_DIR|START_OVERRIDE|EXPECTED_RUN_ID|MARKETDATA_PROOF_JSON_OVERRIDE|BEFORE_FINAL_PROBE_DELAY_SECONDS|HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|VALIDATOR_STATUS|DASHBOARD_STATUS|VALIDATOR_MAIN_PID|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|POST_(HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|VALIDATOR_STATUS|DASHBOARD_STATUS|VALIDATOR_MAIN_PID|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK)|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK|JOURNALCTL_BIN))='; then
     OVERRIDE_REJECTED=true
 fi
 
@@ -121,13 +123,13 @@ EXPECTED_RUN_ID=${SOAK_EXPECTED_RUN_ID:-$(head -1 "$RUN_FILE" 2>/dev/null || tru
 MARKETDATA_PROOF_JSON=${SOAK_MARKETDATA_PROOF_JSON_OVERRIDE:-$(cat "$MARKETDATA_PROOF_FILE" 2>/dev/null || true)}
 
 input_witness() {
-    python3 - "$F" "$START_FILE" "$RUN_FILE" "$MARKETDATA_PROOF_FILE" "$1" "$2" "$3" <<'PY'
+    python3 - "$F" "$REFERENCE_FORK_FILE" "$START_FILE" "$RUN_FILE" "$MARKETDATA_PROOF_FILE" "$1" "$2" "$3" <<'PY'
 import hashlib
 import json
 import os
 import sys
 
-validation_path, start_path, run_path, proof_path, start, run_id, proof = sys.argv[1:]
+validation_path, reference_path, start_path, run_path, proof_path, start, run_id, proof = sys.argv[1:]
 
 def path_identity(path):
     try:
@@ -143,9 +145,96 @@ def path_identity(path):
     ]
 
 
+def prefix_identity(path, witness):
+    if not isinstance(witness, dict):
+        return ["invalid_witness"]
+    captured_len = witness.get("captured_prefix_len")
+    if type(captured_len) is not int or captured_len <= 0:
+        return ["invalid_witness"]
+    try:
+        with open(path, "rb") as source:
+            opened = os.fstat(source.fileno())
+            remaining = captured_len
+            digest = hashlib.sha1()
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    return ["short_prefix"]
+                digest.update(chunk)
+                remaining -= len(chunk)
+        current = os.stat(path)
+    except (OSError, TypeError, ValueError, OverflowError):
+        return ["missing"]
+    return [
+        opened.st_dev,
+        opened.st_ino,
+        current.st_dev,
+        current.st_ino,
+        digest.hexdigest(),
+    ]
+
+
+def reference_evidence_prefixes(path):
+    evidence_prefixes = {}
+    try:
+        with open(path, "r", encoding="utf-8") as source:
+            records = [json.loads(line) for line in source if line.strip()]
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return []
+    for record in records:
+        if not isinstance(record, dict) or record.get("status") != "RECONCILED":
+            continue
+        proof = record.get("proof")
+        manifest = proof.get("evidence_manifest") if isinstance(proof, dict) else None
+        asset = manifest.get("asset_first") if isinstance(manifest, dict) else None
+        evidence = asset.get("evidence") if isinstance(asset, dict) else None
+        journal = evidence.get("journal") if isinstance(evidence, dict) else None
+        raw = journal.get("raw") if isinstance(journal, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        raw_base = raw.get("base_path")
+        raw_index = raw.get("index_path")
+        journal_path = journal.get("path")
+        for evidence_path, witness in (
+            (raw_index, manifest.get("raw_index_prefix")),
+            (journal_path, manifest.get("journal_prefix")),
+        ):
+            if isinstance(evidence_path, str) and os.path.isabs(evidence_path):
+                witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
+                evidence_prefixes[(evidence_path, witness_json)] = witness
+        segments = manifest.get("raw_segment_prefixes")
+        if isinstance(raw_base, str) and isinstance(segments, dict):
+            for segment_key, witness in segments.items():
+                if not isinstance(segment_key, str) or not segment_key.isdigit():
+                    continue
+                segment = int(segment_key)
+                evidence_path = (
+                    raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
+                )
+                witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
+                evidence_prefixes[(evidence_path, witness_json)] = witness
+    return [
+        (evidence_path, witness_json, evidence_prefixes[(evidence_path, witness_json)])
+        for evidence_path, witness_json in sorted(evidence_prefixes)
+    ]
+
+
 payload = json.dumps(
     [
-        [path_identity(path) for path in (validation_path, start_path, run_path, proof_path)],
+        [
+            path_identity(path)
+            for path in (
+                validation_path,
+                reference_path,
+                start_path,
+                run_path,
+                proof_path,
+            )
+        ],
+        [
+            [evidence_path, witness_json, prefix_identity(evidence_path, witness)]
+            for evidence_path, witness_json, witness in reference_evidence_prefixes(reference_path)
+        ],
         start,
         run_id,
         proof,
@@ -159,6 +248,11 @@ PY
 
 INPUT_WITNESS_BEFORE=$(input_witness "$START" "$EXPECTED_RUN_ID" "$MARKETDATA_PROOF_JSON")
 N=$(wc -l < "$F" 2>/dev/null || echo 0)
+if [ -r "$REFERENCE_FORK_FILE" ]; then
+    REFERENCE_N=$(wc -l < "$REFERENCE_FORK_FILE")
+else
+    REFERENCE_N=0
+fi
 CH=${SOAK_CRYPTO_STATUS:-$(systemctl is-active pm-marketdata@crypto-hourly 2>/dev/null || true)}
 TH=${SOAK_TEMPERATURE_STATUS:-$(systemctl is-active pm-marketdata@daily-temperature 2>/dev/null || true)}
 VD=${SOAK_VALIDATOR_STATUS:-$(systemctl is-active pm-soak-validator 2>/dev/null || true)}
@@ -278,14 +372,16 @@ if jq -e \
 fi
 TMP=$(mktemp "${OUT}.tmp.XXXXXX")
 
-if python3 - "$F" "$START" "$EXPECTED_RUN_ID" "$N" "$CH" "$TH" "$VD" "$DB" "$VPID" \
+if python3 - "$F" "$REFERENCE_FORK_FILE" "$START" "$EXPECTED_RUN_ID" "$N" "$REFERENCE_N" "$CH" "$TH" "$VD" "$DB" "$VPID" \
     "$MARKETDATA_PROOF_JSON" "$MDBOOTID" "$MDPID" "$MDINVOCATION" "$MDSTARTMS" "$MDSTARTMONO" \
     "$MDRESTARTS" "$MDBINSHA" "$DAILYJOURNALCOUNT" "$RELEASEMANIFESTSHA" \
     "$RELEASEBINSHA" "$BREACHLATCHED" "$JOURNALVISIBILITYOK" > "$TMP" <<'PY'
 import collections
 import datetime
+import hashlib
 import json
 import os
+import stat
 import sys
 import time
 
@@ -302,9 +398,11 @@ VALID_CONTENT = {"EXACT", "REFERENCE_STALE", "MISMATCH", "NOT_COMPARABLE"}
 
 (
     path,
+    reference_path,
     start,
     expected_run_id,
     record_count,
+    reference_record_count,
     crypto,
     temperature,
     validator,
@@ -338,6 +436,448 @@ validation_snapshot_stable = False
 snapshot_size_bytes = 0
 window_validations = []
 window_sequences = []
+reference_snapshot_stable = False
+reference_snapshot_size_bytes = 0
+reference_read_failed = False
+reference_malformed_record_count = 0
+reference_run_ids = set()
+reference_candidates = {}
+reference_original_event_ids = set()
+reference_reconciliation_ids = set()
+reference_terminal_statuses = {}
+latest_reference_summary = None
+latest_reference_summary_index = None
+last_reference_data_index = None
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def orderbook_summary_hash(book):
+    if not isinstance(book, dict):
+        return None
+    scalar_strings = (
+        "market",
+        "asset_id",
+        "timestamp",
+        "hash",
+        "min_order_size",
+        "tick_size",
+        "last_trade_price",
+    )
+    if not all(isinstance(book.get(field), str) for field in scalar_strings):
+        return None
+    if type(book.get("neg_risk")) is not bool:
+        return None
+    for side in ("bids", "asks"):
+        levels = book.get(side)
+        if not isinstance(levels, list) or not all(
+            isinstance(level, dict)
+            and set(level) == {"price", "size"}
+            and isinstance(level.get("price"), str)
+            and isinstance(level.get("size"), str)
+            for level in levels
+        ):
+            return None
+    payload = {
+        "market": book["market"],
+        "asset_id": book["asset_id"],
+        "timestamp": book["timestamp"],
+        "hash": "",
+        "bids": book["bids"],
+        "asks": book["asks"],
+        "min_order_size": book["min_order_size"],
+        "tick_size": book["tick_size"],
+        "neg_risk": book["neg_risk"],
+        "last_trade_price": book["last_trade_price"],
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha1(encoded).hexdigest()
+
+
+def is_uint(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def valid_sha1_hex(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def prefix_witness_valid(witness):
+    if not isinstance(witness, dict):
+        return False
+    integer_fields = (
+        "first_device",
+        "first_inode",
+        "second_device",
+        "second_inode",
+        "captured_prefix_len",
+        "first_file_len",
+        "second_file_len",
+        "captured_prefix_records",
+    )
+    if not all(is_uint(witness.get(field)) for field in integer_fields):
+        return False
+    captured_len = witness["captured_prefix_len"]
+    return (
+        witness["first_device"] == witness["second_device"]
+        and witness["first_inode"] == witness["second_inode"]
+        and captured_len > 0
+        and witness["captured_prefix_records"] > 0
+        and witness["first_file_len"] >= captured_len
+        and witness["second_file_len"] >= captured_len
+        and valid_sha1_hex(witness.get("first_prefix_sha1"))
+        and witness.get("first_prefix_sha1") == witness.get("second_prefix_sha1")
+    )
+
+
+def stable_prefix_matches(path, witness):
+    """Re-hash one exact captured prefix without rejecting later appends."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return False
+    if not prefix_witness_valid(witness):
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = None
+    try:
+        descriptor = os.open(path, flags)
+        opened = os.fstat(descriptor)
+        captured_len = witness["captured_prefix_len"]
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_dev != witness["first_device"]
+            or opened.st_dev != witness["second_device"]
+            or opened.st_ino != witness["first_inode"]
+            or opened.st_ino != witness["second_inode"]
+            or opened.st_size < captured_len
+            or opened.st_size < witness["first_file_len"]
+            or opened.st_size < witness["second_file_len"]
+        ):
+            return False
+        remaining = captured_len
+        digest = hashlib.sha1()
+        record_count = 0
+        final_byte = None
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 1024 * 1024))
+            if not chunk:
+                return False
+            digest.update(chunk)
+            record_count += chunk.count(b"\n")
+            final_byte = chunk[-1]
+            remaining -= len(chunk)
+        closed_over = os.fstat(descriptor)
+        current = os.stat(path, follow_symlinks=False)
+        return (
+            stat.S_ISREG(current.st_mode)
+            and closed_over.st_dev == opened.st_dev == current.st_dev
+            and closed_over.st_ino == opened.st_ino == current.st_ino
+            and closed_over.st_size >= witness["first_file_len"]
+            and closed_over.st_size >= witness["second_file_len"]
+            and current.st_size >= witness["first_file_len"]
+            and current.st_size >= witness["second_file_len"]
+            and final_byte == ord("\n")
+            and record_count == witness["captured_prefix_records"]
+            and digest.hexdigest() == witness["first_prefix_sha1"]
+            and digest.hexdigest() == witness["second_prefix_sha1"]
+        )
+    except (OSError, TypeError, ValueError, OverflowError):
+        return False
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def reference_state_valid(state, timestamp, expected_hash, incarnation, revision):
+    if not isinstance(state, dict) or not isinstance(timestamp, str):
+        return False
+    sync_state = state.get("sync_state")
+    return (
+        isinstance(sync_state, dict)
+        and sync_state.get("kind") == "synced"
+        and sync_state.get("last_verified_hash") == expected_hash
+        and state.get("timestamp") == timestamp
+        and state.get("calculated_hash") == expected_hash
+        and state.get("last_verified_hash") == expected_hash
+        and state.get("recovery_incarnation") == incarnation
+        and state.get("recovery_revision") == revision
+    )
+
+
+def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
+    """Validate and independently bind the proof's G1/A1/A2/G2 evidence."""
+    manifest = proof.get("evidence_manifest")
+    if not isinstance(manifest, dict):
+        return False
+    source = manifest.get("source")
+    source_valid = (
+        isinstance(source, str)
+        and 0 < len(source) <= 64
+        and all(character.isascii() and (character.isalnum() or character in "-_") for character in source)
+    )
+    if not source_valid or manifest.get("schema_version") != 1:
+        return False
+    verified_at_ms = manifest.get("verified_at_ms")
+    gate_freshness_ms = manifest.get("gate_freshness_ms")
+    if (
+        not is_uint(verified_at_ms)
+        or not is_uint(gate_freshness_ms, 1)
+        or verified_at_ms < proof.get("convergence_checked_at_ms", verified_at_ms + 1)
+        or decided_at_ms < verified_at_ms
+    ):
+        return False
+
+    gate_first = manifest.get("gate_first")
+    gate_second = manifest.get("gate_second")
+    if not isinstance(gate_first, dict) or not isinstance(gate_second, dict):
+        return False
+    for gate in (gate_first, gate_second):
+        if not (
+            gate.get("schema_version") == 1
+            and gate.get("source") == source
+            and gate.get("state") == "ready"
+            and gate.get("writers_healthy") is True
+            and gate.get("producer_instance_id") == proof.get("producer_instance_id")
+            and gate.get("global_invalidation_epoch")
+            == proof.get("global_invalidation_epoch")
+            and gate.get("raw_gap_epoch") == proof.get("raw_gap_epoch")
+            and is_uint(gate.get("published_at_ms"))
+            and gate.get("published_at_ms") >= proof.get("convergence_checked_at_ms")
+            and gate.get("published_at_ms") <= verified_at_ms
+            and verified_at_ms - gate.get("published_at_ms") <= gate_freshness_ms
+        ):
+            return False
+    if gate_second["published_at_ms"] < gate_first["published_at_ms"]:
+        return False
+
+    asset_first = manifest.get("asset_first")
+    asset_second = manifest.get("asset_second")
+    if not isinstance(asset_first, dict) or asset_first != asset_second:
+        return False
+    top = asset_first.get("top")
+    snapshot = asset_first.get("snapshot")
+    evidence = asset_first.get("evidence")
+    if not all(isinstance(value, dict) for value in (top, snapshot, evidence)):
+        return False
+
+    asset_id = candidate.get("asset_id")
+    condition_id = candidate.get("condition_id")
+    evidence_version = proof.get("evidence_view_version")
+    tail_timestamp = proof.get("evidence_tail_timestamp")
+    tail_hash = proof.get("evidence_tail_hash")
+    tail_book = proof.get("evidence_tail_book")
+    if not (
+        is_uint(evidence_version, 1)
+        and evidence_version > proof.get("convergence_view_version", evidence_version)
+        and isinstance(tail_timestamp, str)
+        and tail_timestamp.isdigit()
+        and valid_sha1_hex(tail_hash)
+        and isinstance(tail_book, dict)
+        and tail_book.get("asset_id") == asset_id
+        and tail_book.get("market") == condition_id
+        and tail_book.get("timestamp") == tail_timestamp
+        and tail_book.get("hash") == tail_hash
+        and orderbook_summary_hash(tail_book) == tail_hash
+    ):
+        return False
+    if not (
+        top.get("schema_version") == 2
+        and snapshot.get("schema_version") == 2
+        and evidence.get("schema_version") == 1
+        and all(document.get("asset_id") == asset_id for document in (top, snapshot, evidence))
+        and all(
+            document.get("condition_id") == condition_id
+            for document in (top, snapshot, evidence)
+        )
+        and all(
+            document.get("view_version") == evidence_version
+            for document in (top, snapshot, evidence)
+        )
+        and top.get("sync_state") == "Synced"
+        and snapshot.get("sync_state") == "Synced"
+        and top.get("timestamp") == tail_timestamp
+        and snapshot.get("timestamp") == tail_timestamp
+        and evidence.get("timestamp") == tail_timestamp
+        and top.get("last_verified_hash") == tail_hash
+        and snapshot.get("last_verified_hash") == tail_hash
+        and evidence.get("last_verified_hash") == tail_hash
+        and snapshot.get("bids") == tail_book.get("bids")
+        and snapshot.get("asks") == tail_book.get("asks")
+        and top.get("best_bid") == (tail_book.get("bids") or [None])[0]
+        and top.get("best_ask") == (tail_book.get("asks") or [None])[0]
+        and is_uint(top.get("published_at_ms"))
+        and top.get("published_at_ms") == snapshot.get("published_at_ms")
+        and top.get("published_at_ms") == evidence.get("published_at_ms")
+    ):
+        return False
+
+    ingress_fence = evidence.get("ingress_fence")
+    recovery_token = evidence.get("recovery_token")
+    lineage = evidence.get("lineage")
+    journal = evidence.get("journal")
+    if not all(
+        isinstance(value, dict)
+        for value in (ingress_fence, recovery_token, lineage, journal)
+    ):
+        return False
+    raw = journal.get("raw")
+    root_state = lineage.get("root_state")
+    tail_state = lineage.get("tail_state")
+    if not all(isinstance(value, dict) for value in (raw, root_state, tail_state)):
+        return False
+    fence_started_at_ms = ingress_fence.get("started_at_ms")
+    fence_sequence = ingress_fence.get("ingress_seq")
+    published_at_ms = evidence.get("published_at_ms")
+    if not (
+        is_uint(fence_started_at_ms)
+        and is_uint(fence_sequence)
+        and is_uint(published_at_ms)
+        and fence_started_at_ms > proof.get("convergence_checked_at_ms")
+        and published_at_ms >= fence_started_at_ms
+        and gate_first["published_at_ms"] >= published_at_ms
+        and gate_second["published_at_ms"] >= published_at_ms
+        and evidence.get("producer_instance_id") == proof.get("producer_instance_id")
+        and evidence.get("global_invalidation_epoch")
+        == proof.get("global_invalidation_epoch")
+        and recovery_token.get("incarnation") == proof.get("recovery_incarnation")
+        and recovery_token.get("revision") == proof.get("recovery_revision")
+    ):
+        return False
+
+    producer_instance_id = proof.get("producer_instance_id")
+    if not (
+        isinstance(lineage.get("status"), dict)
+        and lineage["status"].get("kind") == "complete"
+        and lineage.get("lineage_truncated") is False
+        and lineage.get("run_id") == producer_instance_id
+        and is_uint(lineage.get("connection_generation"))
+        and lineage.get("root_causal_seq") == proof.get("root_causal_seq")
+        and lineage.get("tail_causal_seq") == proof.get("evidence_tail_causal_seq")
+        and lineage.get("root_raw_record_id") == proof.get("root_raw_record_id")
+        and lineage.get("tail_raw_record_id") == proof.get("evidence_tail_raw_record_id")
+        and lineage.get("max_raw_record_id") == proof.get("max_raw_record_id")
+        and lineage.get("raw_gap_epoch") == proof.get("raw_gap_epoch")
+        and reference_state_valid(
+            root_state,
+            root_state.get("timestamp"),
+            root_state.get("last_verified_hash"),
+            proof.get("recovery_incarnation"),
+            proof.get("recovery_revision"),
+        )
+        and reference_state_valid(
+            tail_state,
+            tail_timestamp,
+            tail_hash,
+            proof.get("recovery_incarnation"),
+            proof.get("recovery_revision"),
+        )
+    ):
+        return False
+
+    if not (
+        journal.get("run_id") == producer_instance_id
+        and journal.get("writer_alive") is True
+        and is_uint(journal.get("accepted_causal_seq"))
+        and journal.get("accepted_causal_seq") == journal.get("persisted_causal_seq")
+        and journal.get("persisted_causal_seq") >= proof.get("evidence_tail_causal_seq")
+        and raw.get("run_id") == producer_instance_id
+        and raw.get("writer_alive") is True
+        and is_uint(raw.get("accepted_record_id"))
+        and raw.get("accepted_record_id") == raw.get("persisted_record_id")
+        and raw.get("persisted_record_id") >= proof.get("max_raw_record_id")
+        and raw.get("ingress_started_seq") == fence_sequence
+        and raw.get("ingress_completed_seq") == fence_sequence
+        and raw.get("gap_epoch") == proof.get("raw_gap_epoch")
+    ):
+        return False
+
+    raw_base = raw.get("base_path")
+    raw_index = raw.get("index_path")
+    journal_path = journal.get("path")
+    expected_raw_name = f"{source}.jsonl"
+    expected_index_name = f"{source}.jsonl.index.jsonl"
+    expected_journal_name = f"{source}.reference-journal-v1.jsonl"
+    if not (
+        all(isinstance(path, str) and os.path.isabs(path) for path in (raw_base, raw_index, journal_path))
+        and os.path.dirname(raw_base) == os.path.dirname(raw_index) == os.path.dirname(journal_path)
+        and os.path.basename(raw_base) == expected_raw_name
+        and os.path.basename(raw_index) == expected_index_name
+        and os.path.basename(journal_path) == expected_journal_name
+    ):
+        return False
+
+    raw_index_prefix = manifest.get("raw_index_prefix")
+    journal_prefix = manifest.get("journal_prefix")
+    segment_prefixes = manifest.get("raw_segment_prefixes")
+    retained_mapping_records = manifest.get("raw_index_retained_mapping_records")
+    retained_raw_records = manifest.get("raw_index_retained_target_records")
+    retained_journal_records = manifest.get("journal_retained_target_records")
+    raw_scanned = manifest.get("raw_index_scanned_through")
+    journal_scanned = manifest.get("journal_scanned_through")
+    if not (
+        manifest.get("raw_index_sequence_complete") is True
+        and manifest.get("journal_sequence_complete") is True
+        and is_uint(raw_scanned, 1)
+        and is_uint(journal_scanned, 1)
+        and raw_scanned == raw.get("persisted_record_id")
+        and journal_scanned == journal.get("persisted_causal_seq")
+        and is_uint(retained_mapping_records, 1)
+        and is_uint(retained_raw_records, 1)
+        and is_uint(retained_journal_records, 1)
+        and retained_raw_records <= retained_mapping_records <= raw_scanned
+        and retained_journal_records <= journal_scanned
+        and prefix_witness_valid(raw_index_prefix)
+        and prefix_witness_valid(journal_prefix)
+        and raw_index_prefix.get("captured_prefix_records") >= raw_scanned
+        and journal_prefix.get("captured_prefix_records") >= journal_scanned
+        and isinstance(segment_prefixes, dict)
+        and bool(segment_prefixes)
+        and stable_prefix_matches(raw_index, raw_index_prefix)
+        and stable_prefix_matches(journal_path, journal_prefix)
+    ):
+        return False
+    for segment_key, witness in segment_prefixes.items():
+        if (
+            not isinstance(segment_key, str)
+            or not segment_key.isdigit()
+            or str(int(segment_key)) != segment_key
+            or not prefix_witness_valid(witness)
+        ):
+            return False
+        segment = int(segment_key)
+        segment_path = raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
+        if not stable_prefix_matches(segment_path, witness):
+            return False
+    return True
+
+
+def stable_snapshot(snapshot_path):
+    with open(snapshot_path, "rb") as source:
+        opened_stat = os.fstat(source.fileno())
+        size_bytes = opened_stat.st_size
+        snapshot_bytes = source.read(size_bytes)
+    path_stat = os.stat(snapshot_path)
+    stable = (
+        len(snapshot_bytes) == size_bytes
+        and path_stat.st_dev == opened_stat.st_dev
+        and path_stat.st_ino == opened_stat.st_ino
+        and path_stat.st_size == size_bytes
+        and (not snapshot_bytes or snapshot_bytes.endswith(b"\n"))
+    )
+    text = snapshot_bytes.decode("utf-8")
+    return text.splitlines(), size_bytes, stable
 
 start_ms = None
 if start != "NOT_STARTED":
@@ -348,26 +888,13 @@ if start != "NOT_STARTED":
         pass
 
 try:
-    with open(path, "rb") as source:
-        snapshot_stat = os.fstat(source.fileno())
-        snapshot_size_bytes = snapshot_stat.st_size
-        snapshot_bytes = source.read(snapshot_size_bytes)
-    path_stat = os.stat(path)
-    validation_snapshot_stable = (
-        len(snapshot_bytes) == snapshot_size_bytes
-        and path_stat.st_dev == snapshot_stat.st_dev
-        and path_stat.st_ino == snapshot_stat.st_ino
-        and path_stat.st_size == snapshot_size_bytes
-        and (not snapshot_bytes or snapshot_bytes.endswith(b"\n"))
-    )
-    snapshot_text = snapshot_bytes.decode("utf-8")
-    snapshot_lines = snapshot_text.splitlines()
+    snapshot_lines, snapshot_size_bytes, validation_snapshot_stable = stable_snapshot(path)
     record_count = str(sum(1 for raw in snapshot_lines if raw.strip()))
     for index, raw in enumerate(snapshot_lines, start=1):
             if not raw.strip():
                 continue
             try:
-                record = json.loads(raw)
+                record = json.loads(raw, object_pairs_hook=unique_object)
             except (TypeError, ValueError):
                 malformed_record_count += 1
                 continue
@@ -434,7 +961,11 @@ try:
                             "asset_id": asset_id,
                             "round": round_number,
                             "sequence": sequence,
+                            "event_id": event_id,
+                            "checked_at_ms": timestamp_ms,
+                            "verdict": verdict,
                             "content": content,
+                            "record": record,
                         }
                     )
                     window_sequences.append(sequence)
@@ -445,6 +976,376 @@ try:
                 latest_summary_index = index
 except (OSError, UnicodeError):
     read_failed = True
+
+validation_by_event_id = {
+    validation["event_id"]: validation for validation in window_validations
+}
+if len(validation_by_event_id) != len(window_validations):
+    malformed_record_count += 1
+
+try:
+    reference_lines, reference_snapshot_size_bytes, reference_snapshot_stable = (
+        stable_snapshot(reference_path)
+    )
+    reference_record_count = str(
+        sum(1 for raw in reference_lines if raw.strip())
+    )
+    for index, raw in enumerate(reference_lines, start=1):
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw, object_pairs_hook=unique_object)
+        except (TypeError, ValueError):
+            reference_malformed_record_count += 1
+            continue
+        if not isinstance(record, dict):
+            reference_malformed_record_count += 1
+            continue
+        record_type = record.get("record_type")
+        if record_type == "reference_fork_candidate":
+            record_timestamp_ms = record.get("created_at_ms")
+        elif record_type == "reference_fork_reconciliation":
+            record_timestamp_ms = record.get("decided_at_ms")
+        elif record_type == "reference_fork_summary":
+            record_timestamp_ms = record.get("generated_at_ms")
+        else:
+            reference_malformed_record_count += 1
+            continue
+        if type(record_timestamp_ms) is not int:
+            reference_malformed_record_count += 1
+            continue
+        if start_ms is None or record_timestamp_ms < start_ms:
+            continue
+        run_id = record.get("run_id")
+        schema_valid = (
+            record.get("schema_version") == 2
+            and isinstance(run_id, str)
+            and bool(run_id)
+        )
+        if schema_valid:
+            reference_run_ids.add(run_id)
+        if record_type == "reference_fork_candidate":
+            created_at_ms = record.get("created_at_ms")
+            candidate_id = record.get("candidate_id")
+            original_event_id = record.get("original_event_id")
+            original_sequence = record.get("original_sequence")
+            original_round = record.get("original_round")
+            asset_id = record.get("asset_id")
+            condition_id = record.get("condition_id")
+            exchange_timestamp = record.get("exchange_timestamp")
+            inspection = record.get("inspection")
+            validation = validation_by_event_id.get(original_event_id)
+            outcome = inspection.get("outcome") if isinstance(inspection, dict) else None
+            raw_outcome = (
+                {
+                    key: value
+                    for key, value in validation["record"].items()
+                    if key
+                    not in {
+                        "record_type",
+                        "run_id",
+                        "event_id",
+                        "sequence",
+                        "round",
+                        "continuity",
+                    }
+                }
+                if isinstance(validation, dict)
+                else None
+            )
+            view_top = inspection.get("view_top") if isinstance(inspection, dict) else None
+            view_snapshot = (
+                inspection.get("view_snapshot") if isinstance(inspection, dict) else None
+            )
+            rest_book = inspection.get("rest_book") if isinstance(inspection, dict) else None
+            hashes = outcome.get("hashes") if isinstance(outcome, dict) else None
+            candidate_valid = (
+                schema_valid
+                and isinstance(candidate_id, str)
+                and bool(candidate_id)
+                and candidate_id not in reference_candidates
+                and isinstance(original_event_id, str)
+                and bool(original_event_id)
+                and original_event_id not in reference_original_event_ids
+                and type(original_sequence) is int
+                and original_sequence > 0
+                and type(original_round) is int
+                and original_round > 0
+                and isinstance(asset_id, str)
+                and bool(asset_id)
+                and isinstance(condition_id, str)
+                and bool(condition_id)
+                and isinstance(exchange_timestamp, str)
+                and exchange_timestamp.isdigit()
+                and type(created_at_ms) is int
+                and start_ms is not None
+                and created_at_ms >= start_ms
+                and record.get("status") == "PENDING"
+                and isinstance(inspection, dict)
+                and isinstance(outcome, dict)
+                and outcome == raw_outcome
+                and isinstance(validation, dict)
+                and validation["sequence"] == original_sequence
+                and validation["round"] == original_round
+                and validation["asset_id"] == asset_id
+                and validation["verdict"] == "DRIFT"
+                and validation["content"] == "MISMATCH"
+                and created_at_ms >= validation["checked_at_ms"]
+                and outcome.get("asset_id") == asset_id
+                and outcome.get("checked_at_ms") == validation["checked_at_ms"]
+                and outcome.get("verdict") == "DRIFT"
+                and outcome.get("content_comparison") == "MISMATCH"
+                and outcome.get("view_timestamp") == exchange_timestamp
+                and outcome.get("rest_timestamp") == exchange_timestamp
+                and outcome.get("view_version")
+                == validation["record"].get("view_version")
+                and outcome.get("hashes") == validation["record"].get("hashes")
+                and isinstance(view_top, dict)
+                and isinstance(view_snapshot, dict)
+                and isinstance(rest_book, dict)
+                and view_top.get("asset_id") == asset_id
+                and view_snapshot.get("asset_id") == asset_id
+                and rest_book.get("asset_id") == asset_id
+                and view_top.get("condition_id") == condition_id
+                and view_snapshot.get("condition_id") == condition_id
+                and rest_book.get("market") == condition_id
+                and view_top.get("timestamp") == exchange_timestamp
+                and view_snapshot.get("timestamp") == exchange_timestamp
+                and rest_book.get("timestamp") == exchange_timestamp
+                and orderbook_summary_hash(rest_book) == rest_book.get("hash")
+                and view_top.get("view_version") == outcome.get("view_version")
+                and view_snapshot.get("view_version") == outcome.get("view_version")
+                and isinstance(hashes, dict)
+                and hashes.get("view_top_hash")
+                == view_top.get("last_verified_hash")
+                and hashes.get("view_snapshot_hash")
+                == view_snapshot.get("last_verified_hash")
+                and hashes.get("rest_reported_hash") == rest_book.get("hash")
+                and hashes.get("rest_calculated_hash") == rest_book.get("hash")
+                and hashes.get("view_top_snapshot_match") is True
+                and hashes.get("rest_reported_calculated_match") is True
+                and hashes.get("all_three_match") is False
+                and view_top.get("last_verified_hash")
+                == view_snapshot.get("last_verified_hash")
+                and view_top.get("last_verified_hash") != rest_book.get("hash")
+                and inspection.get("view_snapshot_trusted") is True
+                and inspection.get("rest_book_trusted") is True
+            )
+            if not candidate_valid:
+                reference_malformed_record_count += 1
+                continue
+            reference_candidates[candidate_id] = record
+            reference_original_event_ids.add(original_event_id)
+            last_reference_data_index = index
+        elif record_type == "reference_fork_reconciliation":
+            reconciliation_id = record.get("reconciliation_id")
+            candidate_id = record.get("candidate_id")
+            candidate = reference_candidates.get(candidate_id)
+            status = record.get("status")
+            decided_at_ms = record.get("decided_at_ms")
+            proof = record.get("proof")
+            reason_codes = record.get("reason_codes")
+            association_valid = (
+                isinstance(candidate, dict)
+                and record.get("original_event_id") == candidate.get("original_event_id")
+                and record.get("original_sequence") == candidate.get("original_sequence")
+                and record.get("asset_id") == candidate.get("asset_id")
+            )
+            payload_valid = (
+                proof is None
+                if status in {"PENDING", "INVALID", "UNRESOLVED"}
+                else isinstance(proof, dict)
+            )
+            reconciliation_valid = (
+                schema_valid
+                and isinstance(reconciliation_id, str)
+                and bool(reconciliation_id)
+                and reconciliation_id not in reference_reconciliation_ids
+                and association_valid
+                and type(decided_at_ms) is int
+                and decided_at_ms >= candidate.get("created_at_ms", decided_at_ms + 1)
+                and status in {"PENDING", "RECONCILED", "INVALID", "UNRESOLVED"}
+                and isinstance(reason_codes, list)
+                and all(isinstance(reason, str) and reason for reason in reason_codes)
+                and payload_valid
+                and candidate_id not in reference_terminal_statuses
+            )
+            if reconciliation_valid and status == "RECONCILED":
+                view_top = candidate["inspection"]["view_top"]
+                rest_book = candidate["inspection"]["rest_book"]
+                candidate_outcome = candidate["inspection"]["outcome"]
+                convergence_event_id = proof.get("convergence_event_id")
+                convergence_validation = validation_by_event_id.get(
+                    convergence_event_id
+                )
+                convergence_record = (
+                    convergence_validation.get("record")
+                    if isinstance(convergence_validation, dict)
+                    else None
+                )
+                convergence_hashes = (
+                    convergence_record.get("hashes")
+                    if isinstance(convergence_record, dict)
+                    else None
+                )
+                convergence_rest_book = proof.get("convergence_rest_book")
+                computed_convergence_hash = orderbook_summary_hash(
+                    convergence_rest_book
+                )
+                evidence_tail_book = proof.get("evidence_tail_book")
+                computed_evidence_tail_hash = orderbook_summary_hash(
+                    evidence_tail_book
+                )
+                proof_valid = (
+                    isinstance(proof.get("producer_instance_id"), str)
+                    and bool(proof.get("producer_instance_id"))
+                    and all(
+                        type(proof.get(field)) is int and proof.get(field) >= 0
+                        for field in (
+                            "global_invalidation_epoch",
+                            "raw_gap_epoch",
+                            "candidate_view_version",
+                            "convergence_view_version",
+                            "evidence_view_version",
+                            "convergence_sequence",
+                            "convergence_round",
+                            "convergence_checked_at_ms",
+                            "recovery_incarnation",
+                            "recovery_revision",
+                            "root_causal_seq",
+                            "candidate_causal_seq",
+                            "convergence_causal_seq",
+                            "evidence_tail_causal_seq",
+                            "root_raw_record_id",
+                            "max_raw_record_id",
+                            "evidence_tail_raw_record_id",
+                        )
+                    )
+                    and proof.get("candidate_timestamp")
+                    == candidate.get("exchange_timestamp")
+                    and proof.get("candidate_view_version")
+                    == candidate_outcome.get("view_version")
+                    and proof.get("candidate_view_version")
+                    == view_top.get("view_version")
+                    and proof.get("ws_hash") == view_top.get("last_verified_hash")
+                    and proof.get("rest_hash") == rest_book.get("hash")
+                    and isinstance(convergence_event_id, str)
+                    and bool(convergence_event_id)
+                    and isinstance(convergence_validation, dict)
+                    and isinstance(convergence_record, dict)
+                    and proof.get("convergence_sequence")
+                    == convergence_validation.get("sequence")
+                    and proof.get("convergence_sequence")
+                    > candidate.get("original_sequence")
+                    and proof.get("convergence_round")
+                    == convergence_validation.get("round")
+                    and proof.get("convergence_round")
+                    > candidate.get("original_round")
+                    and proof.get("convergence_checked_at_ms")
+                    == convergence_validation.get("checked_at_ms")
+                    and proof.get("convergence_checked_at_ms")
+                    > candidate_outcome.get("checked_at_ms")
+                    and decided_at_ms >= proof.get("convergence_checked_at_ms")
+                    and convergence_validation.get("asset_id")
+                    == candidate.get("asset_id")
+                    and convergence_validation.get("verdict") == "EXACT"
+                    and convergence_validation.get("content") == "EXACT"
+                    and proof.get("convergence_view_version")
+                    == convergence_record.get("view_version")
+                    and proof.get("convergence_view_version")
+                    > proof.get("candidate_view_version")
+                    and isinstance(proof.get("convergence_timestamp"), str)
+                    and proof.get("convergence_timestamp", "").isdigit()
+                    and int(proof["convergence_timestamp"])
+                    > int(candidate["exchange_timestamp"])
+                    and isinstance(proof.get("convergence_hash"), str)
+                    and bool(proof.get("convergence_hash"))
+                    and isinstance(convergence_hashes, dict)
+                    and convergence_record.get("view_timestamp")
+                    == proof.get("convergence_timestamp")
+                    and convergence_record.get("rest_timestamp")
+                    == proof.get("convergence_timestamp")
+                    and convergence_hashes.get("view_top_hash")
+                    == proof.get("convergence_hash")
+                    and convergence_hashes.get("view_snapshot_hash")
+                    == proof.get("convergence_hash")
+                    and convergence_hashes.get("rest_reported_hash")
+                    == proof.get("convergence_hash")
+                    and convergence_hashes.get("rest_calculated_hash")
+                    == proof.get("convergence_hash")
+                    and convergence_hashes.get("view_top_snapshot_match") is True
+                    and convergence_hashes.get("rest_reported_calculated_match")
+                    is True
+                    and convergence_hashes.get("all_three_match") is True
+                    and isinstance(convergence_rest_book, dict)
+                    and convergence_rest_book.get("asset_id")
+                    == candidate.get("asset_id")
+                    and convergence_rest_book.get("market")
+                    == candidate.get("condition_id")
+                    and convergence_rest_book.get("timestamp")
+                    == proof.get("convergence_timestamp")
+                    and convergence_rest_book.get("hash")
+                    == proof.get("convergence_hash")
+                    and computed_convergence_hash == proof.get("convergence_hash")
+                    and isinstance(proof.get("evidence_tail_timestamp"), str)
+                    and proof.get("evidence_tail_timestamp", "").isdigit()
+                    and isinstance(proof.get("evidence_tail_hash"), str)
+                    and bool(proof.get("evidence_tail_hash"))
+                    and isinstance(evidence_tail_book, dict)
+                    and evidence_tail_book.get("asset_id")
+                    == candidate.get("asset_id")
+                    and evidence_tail_book.get("market")
+                    == candidate.get("condition_id")
+                    and evidence_tail_book.get("timestamp")
+                    == proof.get("evidence_tail_timestamp")
+                    and evidence_tail_book.get("hash")
+                    == proof.get("evidence_tail_hash")
+                    and computed_evidence_tail_hash
+                    == proof.get("evidence_tail_hash")
+                    and reason_codes == ["independent_reference_fork_proof"]
+                    and proof.get("root_causal_seq")
+                    <= proof.get("candidate_causal_seq")
+                    < proof.get("convergence_causal_seq")
+                    <= proof.get("evidence_tail_causal_seq")
+                    and proof.get("root_raw_record_id")
+                    <= proof.get("max_raw_record_id")
+                    and proof.get("root_raw_record_id")
+                    <= proof.get("evidence_tail_raw_record_id")
+                    <= proof.get("max_raw_record_id")
+                    and proof.get("evidence_view_version")
+                    > proof.get("convergence_view_version")
+                    and reference_evidence_manifest_valid(
+                        candidate, proof, decided_at_ms
+                    )
+                )
+                reconciliation_valid = reconciliation_valid and proof_valid
+            if not reconciliation_valid:
+                reference_malformed_record_count += 1
+                continue
+            reference_reconciliation_ids.add(reconciliation_id)
+            if status != "PENDING":
+                reference_terminal_statuses[candidate_id] = status
+            last_reference_data_index = index
+        elif record_type == "reference_fork_summary":
+            generated_at_ms = record.get("generated_at_ms")
+            summary_valid = (
+                schema_valid
+                and type(generated_at_ms) is int
+                and start_ms is not None
+                and generated_at_ms >= start_ms
+                and type(record.get("started_at_ms")) is int
+                and type(record.get("raw_summary_generated_at_ms")) is int
+                and record.get("report_kind") in {"PERIODIC", "FINAL"}
+                and isinstance(record.get("counts"), dict)
+                and isinstance(record.get("acceptance_v2"), dict)
+            )
+            if not summary_valid:
+                reference_malformed_record_count += 1
+                continue
+            latest_reference_summary = record
+            latest_reference_summary_index = index
+except (OSError, UnicodeError):
+    reference_read_failed = True
 
 now_ms = int(time.time() * 1000)
 now = datetime.datetime.fromtimestamp(now_ms / 1000, datetime.timezone.utc)
@@ -460,6 +1361,11 @@ print(f"records:      {record_count}")
 print(
     f"validation snapshot: bytes={snapshot_size_bytes}  "
     f"stable_boundary={validation_snapshot_stable}"
+)
+print(
+    f"reference-fork records: {reference_record_count}  "
+    f"bytes={reference_snapshot_size_bytes}  "
+    f"stable_boundary={reference_snapshot_stable}"
 )
 print(
     f"window records: {window_record_count}  validations={window_validation_count}  "
@@ -499,25 +1405,20 @@ if read_failed:
     reasons.append("validation_jsonl_read_failed")
 if not validation_snapshot_stable:
     reasons.append("validation_jsonl_snapshot_unstable")
+if reference_read_failed:
+    reasons.append("reference_fork_jsonl_read_failed")
+if not reference_snapshot_stable:
+    reasons.append("reference_fork_jsonl_snapshot_unstable")
+if reference_malformed_record_count > 0:
+    reasons.append("reference_fork_jsonl_malformed_or_unknown_record")
+if len(reference_run_ids) != 1 or reference_run_ids != {expected_run_id}:
+    reasons.append("reference_fork_run_binding_invalid")
 if window_validation_count == 0:
     reasons.append("window_has_no_validations")
 if len(window_run_ids) != 1:
     reasons.append("window_does_not_have_exactly_one_validator_run")
-if verdict_counts["DRIFT"] != 0:
-    reasons.append("window_contains_raw_drift")
-if content_counts["MISMATCH"] != 0:
-    reasons.append("window_contains_content_mismatch")
 
 marketdata_proof = None
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
 try:
     decoded_proof = json.loads(marketdata_proof_json, object_pairs_hook=unique_object)
     if isinstance(decoded_proof, dict):
@@ -900,12 +1801,115 @@ else:
         and type(summary_started_at_ms) is int
         and summary_run_id == f"{summary_started_at_ms}-{current_validator_pid}"
     )
-    strict_soak_valid = (
-        type(soak.get("non_resync_true_drift_count")) is int
-        and soak.get("non_resync_true_drift_count") == 0
-        and soak.get("drift_free") is True
-        and soak.get("pass") is True
+    raw_drift_count = soak.get("non_resync_true_drift_count")
+    raw_soak_assessment_consistent = (
+        type(raw_drift_count) is int
+        and raw_drift_count >= 0
+        and raw_drift_count == verdict_counts["DRIFT"]
+        and soak.get("drift_free") is (raw_drift_count == 0)
+        and soak.get("pass") is ((raw_drift_count == 0) and coverage_ok)
     )
+    reference_counts = {
+        "candidates": len(reference_candidates),
+        "reconciled": sum(
+            status == "RECONCILED"
+            for status in reference_terminal_statuses.values()
+        ),
+        "invalid": sum(
+            status == "INVALID"
+            for status in reference_terminal_statuses.values()
+        ),
+        "unresolved": sum(
+            status == "UNRESOLVED"
+            for status in reference_terminal_statuses.values()
+        ),
+    }
+    reference_counts["pending"] = (
+        reference_counts["candidates"]
+        - reference_counts["reconciled"]
+        - reference_counts["invalid"]
+        - reference_counts["unresolved"]
+    )
+    reference_summary_covers_tail = (
+        latest_reference_summary_index is not None
+        and (
+            last_reference_data_index is None
+            or latest_reference_summary_index > last_reference_data_index
+        )
+    )
+    acceptance_v2_valid = False
+    acceptance_v2_pass = False
+    acceptance_v2 = {}
+    if latest_reference_summary is not None:
+        reference_generated_at_ms = latest_reference_summary.get("generated_at_ms")
+        reference_summary_age_ms = (
+            now_ms - reference_generated_at_ms
+            if type(reference_generated_at_ms) is int
+            else None
+        )
+        reference_summary_fresh = (
+            reference_summary_age_ms is not None
+            and 0 <= reference_summary_age_ms <= 120_000
+        )
+        serialized_counts = latest_reference_summary.get("counts")
+        acceptance_v2 = latest_reference_summary.get("acceptance_v2")
+        expected_effective_drift = max(
+            raw_drift_count - reference_counts["reconciled"], 0
+        ) if type(raw_drift_count) is int else None
+        expected_v2_pass = (
+            expected_effective_drift == 0
+            and reference_counts["pending"] == 0
+            and reference_counts["invalid"] == 0
+            and reference_counts["unresolved"] == 0
+            and coverage_ok
+        )
+        reference_summary_bound = (
+            latest_reference_summary.get("run_id") == expected_run_id
+            and latest_reference_summary.get("run_id") == summary_run_id
+            and latest_reference_summary.get("started_at_ms")
+            == summary_started_at_ms
+            and latest_reference_summary.get("raw_summary_generated_at_ms")
+            == generated_at_ms
+            and type(reference_generated_at_ms) is int
+            and type(generated_at_ms) is int
+            and reference_generated_at_ms >= generated_at_ms
+            and latest_reference_summary.get("report_kind")
+            == latest_summary.get("report_kind")
+        )
+        reference_counts_reconciled = (
+            isinstance(serialized_counts, dict)
+            and all(
+                type(serialized_counts.get(key)) is int
+                and serialized_counts.get(key) == value
+                for key, value in reference_counts.items()
+            )
+        )
+        acceptance_v2_valid = (
+            isinstance(acceptance_v2, dict)
+            and acceptance_v2.get("criterion")
+            == "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved"
+            and acceptance_v2.get("raw_non_resync_true_drift_count")
+            == raw_drift_count
+            and acceptance_v2.get("reconciled_reference_fork_count")
+            == reference_counts["reconciled"]
+            and acceptance_v2.get("effective_non_resync_true_drift_count")
+            == expected_effective_drift
+            and acceptance_v2.get("pending_reference_fork_count")
+            == reference_counts["pending"]
+            and acceptance_v2.get("invalid_reference_fork_count")
+            == reference_counts["invalid"]
+            and acceptance_v2.get("unresolved_reference_fork_count")
+            == reference_counts["unresolved"]
+            and acceptance_v2.get("raw_summary_bound") is True
+            and acceptance_v2.get("pass") is expected_v2_pass
+            and reference_summary_bound
+            and reference_counts_reconciled
+            and reference_summary_fresh
+            and reference_summary_covers_tail
+        )
+        acceptance_v2_pass = acceptance_v2_valid and expected_v2_pass
+    else:
+        reference_summary_age_ms = None
     print(
         "latest summary: age_ms={age}  non_resync_true_drift_count={drift}  "
         "drift_free={drift_free}  soak.pass={soak_pass}".format(
@@ -956,6 +1960,28 @@ else:
             counts=summary_counts_reconciled,
         )
     )
+    print(
+        "reference-fork v2: age_ms={age}  raw_drift={raw}  candidates={candidates}  "
+        "reconciled={reconciled}  pending={pending}  invalid={invalid}  "
+        "unresolved={unresolved}  effective_drift={effective}  "
+        "acceptance.pass={acceptance_pass}".format(
+            age=(
+                reference_summary_age_ms
+                if reference_summary_age_ms is not None
+                else "NA"
+            ),
+            raw=raw_drift_count if type(raw_drift_count) is int else "NA",
+            candidates=reference_counts["candidates"],
+            reconciled=reference_counts["reconciled"],
+            pending=reference_counts["pending"],
+            invalid=reference_counts["invalid"],
+            unresolved=reference_counts["unresolved"],
+            effective=acceptance_v2.get(
+                "effective_non_resync_true_drift_count", "NA"
+            ),
+            acceptance_pass=acceptance_v2.get("pass", False),
+        )
+    )
     if not summary_fresh:
         reasons.append("latest_summary_stale_or_future")
     if not summary_covers_tail:
@@ -972,8 +1998,16 @@ else:
         reasons.append("latest_summary_not_from_current_validator_process")
     if not coverage_ok:
         reasons.append("latest_catalog_round_not_all_content_resolved")
-    if not strict_soak_valid:
-        reasons.append("strict_soak_assessment_failed")
+    if not raw_soak_assessment_consistent:
+        reasons.append("raw_soak_assessment_inconsistent")
+    if latest_reference_summary is None:
+        reasons.append("reference_fork_summary_missing")
+    elif not reference_summary_covers_tail:
+        reasons.append("reference_fork_summary_does_not_cover_tail")
+    if not acceptance_v2_valid:
+        reasons.append("reference_fork_acceptance_v2_invalid_or_unbound")
+    elif not acceptance_v2_pass:
+        reasons.append("reference_fork_acceptance_v2_failed")
 
 if crypto != "active":
     reasons.append("crypto_hourly_not_active")
@@ -990,7 +2024,7 @@ elif reasons:
     print("review reasons: " + ",".join(reasons))
     print("RESULT: REVIEW")
 else:
-    print("RESULT: PASS-SO-FAR (latest catalog round is complete and content-resolved)")
+    print("RESULT: PASS-SO-FAR (reference-fork v2 accepted; raw counters retained)")
 PY
 then
     :

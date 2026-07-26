@@ -23,7 +23,7 @@ use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBeha
 use crate::discovery::DiscoveredMarket;
 use crate::metrics::MetricsHandle;
 use crate::reference_evidence::{
-    ReferenceAssetEvidence, ReferenceBookState, ReferenceJournalCheckpoint,
+    ReferenceAssetEvidence, ReferenceBookState, ReferenceIngressFence, ReferenceJournalCheckpoint,
     ReferenceLineageDescriptor, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 use crate::ws::SharedBookSet;
@@ -293,6 +293,7 @@ pub struct RedisReferenceEvidenceDocument {
     pub last_verified_hash: String,
     pub recovery_token: RedisRecoveryToken,
     pub global_invalidation_epoch: u64,
+    pub ingress_fence: ReferenceIngressFence,
     pub lineage: ReferenceLineageDescriptor,
     pub journal: ReferenceJournalCheckpoint,
 }
@@ -1532,10 +1533,11 @@ where
         let mut evidence_checkpoint_pending_assets = BTreeSet::new();
         for asset_id in asset_ids {
             let revision = self.next_revision();
+            let fence_started_at_ms = unix_timestamp_ms();
             let materialized_source = {
                 let books = self.books.read();
                 books.get(&asset_id).cloned().map(|book| {
-                    let evidence = books.reference_evidence(&asset_id);
+                    let evidence = books.fenced_reference_evidence(&asset_id, fence_started_at_ms);
                     (book, evidence)
                 })
             };
@@ -1677,10 +1679,12 @@ where
                 self.delete_asset(&intent.asset_id).await?;
                 continue;
             }
+            let fence_started_at_ms = unix_timestamp_ms();
             let materialized_source = {
                 let books = self.books.read();
                 books.get(&intent.asset_id).cloned().map(|book| {
-                    let evidence = books.reference_evidence(&intent.asset_id);
+                    let evidence =
+                        books.fenced_reference_evidence(&intent.asset_id, fence_started_at_ms);
                     (book, evidence)
                 })
             };
@@ -2084,6 +2088,9 @@ fn materialize_asset(
                     .unwrap_or_default(),
                 recovery_token,
                 global_invalidation_epoch: evidence.global_invalidation_epoch,
+                ingress_fence: evidence
+                    .ingress_fence
+                    .expect("ready reference evidence has an ingress fence"),
                 lineage: evidence.lineage,
                 journal: evidence.journal,
             };
@@ -2133,7 +2140,14 @@ fn reference_evidence_readiness(
     if !proof_is_current {
         return ReferenceEvidenceReadiness::Unavailable;
     }
-    if evidence.journal.persisted_causal_seq < tail_seq
+    let fence_ready = evidence.ingress_fence.is_some_and(|fence| {
+        evidence.journal.raw.ingress_started_seq == fence.ingress_seq
+            && evidence.journal.raw.ingress_completed_seq == fence.ingress_seq
+    });
+    if !fence_ready
+        || evidence.journal.accepted_causal_seq != evidence.journal.persisted_causal_seq
+        || evidence.journal.raw.accepted_record_id != evidence.journal.raw.persisted_record_id
+        || evidence.journal.persisted_causal_seq < tail_seq
         || evidence.journal.raw.persisted_record_id < max_raw_id
     {
         ReferenceEvidenceReadiness::AwaitingPersistence

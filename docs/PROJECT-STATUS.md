@@ -1,6 +1,6 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-25（里程碑 1 数据层收尾阶段）。
+> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-26（里程碑 1 数据层收尾阶段）。
 
 ## 1. 背景与目标
 从零重构 Polymarket 毫秒级套利的市场数据基础设施。旧系统（AWS Ireland `/data/projects/`，Python runtime + Rust executor + Redis）的根本问题：**没有做到真正的 mirror orderbook**——WS 事件写 Redis 再读回算信号，靠 30s/120s 轮询事后发现漂移，Redis 在热路径上，效率低；hash 从不校验；漂移从不自动修复。详见 `docs/legacy-orderbook-audit.md`（12 条缺陷 D01–D12）与 `docs/marketdata-incident.md`（executor 冻结根因）。
@@ -86,6 +86,7 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3f | 2593609 | verified REST 后 buffered replay hash mismatch 的有界 fresh-session escalation |
 | T2.3g | 本提交 | 四类 cause 统一 target-scoped fresh snapshot；RecoveryToken 双重 CAS；移除自动全局 reconnect |
 | T1.4c | 本提交 | raw sidecar + lock-ordered causal journal + per-asset evidence/source gate（T3.1e-B 前置）|
+| T3.1e | 本提交 | append-only reference-fork reconciliation + ingress/filesystem proof + fail-closed soak acceptance v2 |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -119,13 +120,16 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   closed，但更新 episode 可能拿不到正确 `SnapshotRollbackStall` 原始 trigger。无 token replacement
   原型会绕过 backoff、延迟取消与 shutdown 语义，已完整撤回；不在 T2.3g 顺手扩大实现。协调 VM
   发布前须决定是否先做。卡：`docs/tasks/T2.3i-resync-request-versioning.md`。
-- **T3.1e 已选择 B、T1.4c 前置已完成，下一步实现 reconciliation**：22:17:44 UTC 唯一 non-resync DRIFT
+- **T3.1e-B 本地实现与独立验收已完成、待协调发布**：22:17:44 UTC 唯一 non-resync DRIFT
   证明为上游 WS/REST same-timestamp split-brain：WS/raw 可重建 ask `0.55=610` 且 advertised hash
   自洽，REST 独立自洽为 `620`，任何 raw prefix 都不能得到 `620`，下一轮重新收敛。当前 raw
   `DRIFT + MISMATCH` 按 fail-closed 契约正确；禁止用宽松时间窗或“WS hash 自洽”吞掉真实漏包。
-  用户已确认保留 raw strict 记录并增加独立 append-only retrospective reconciliation；T1.4c 已
-  提供 raw/index/journal、per-asset evidence 与 source-wide double-read fence，原始 DRIFT/MISMATCH
-  仍不得覆盖或删除。卡：`docs/tasks/T3.1e-upstream-same-timestamp-reference-fork.md`。
+  用户已确认保留 raw strict 记录并增加独立 append-only retrospective reconciliation。现已实现
+  primary `ROLE/G1/A1/files/A2/G2/ROLE`、WS/REST/target-refresh ingress fence、streaming raw/journal
+  replay、stable-prefix manifest 与 tracker/soak 双层 fail-closed 校验；旧/缺字段/篡改 proof 不能
+  获益，原始 DRIFT/MISMATCH 永不覆盖。全仓 offline 四门禁、continuity 正负例与
+  `39912/34/3822/0` 回放全绿。独立 evidence root 为 `/var/lib/pm-reference-evidence`；VM 尚未发布。
+  卡：`docs/tasks/T3.1e-upstream-same-timestamp-reference-fork.md`。
 - **T3.2c 当前窗口已 strict FAIL、继续只读取证**：START `2026-07-25T00:41:13Z`，RUN
   `1784940073038-98998`，continuity/breach 仍正常；22:17:44 UTC round 2594 累计唯一一条 raw
   DRIFT=1、CONTENT_MISMATCH=1、`non_resync_true_drift_count=1`，故本窗口永久不能通过。23:02 UTC

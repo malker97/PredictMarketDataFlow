@@ -85,31 +85,44 @@ impl RedisViewReaderClient {
         *self.connection.lock().await = None;
     }
 
+    /// Runs one read-only Redis command through the same timeout and connection-invalidation
+    /// boundary used by ordinary view reads.
+    pub(crate) async fn query_read<T>(
+        &self,
+        command: &mut redis::Cmd,
+        operation: &str,
+    ) -> Result<T, RedisReadError>
+    where
+        T: redis::FromRedisValue,
+    {
+        let mut connection = self.connection().await?;
+        let query = command.query_async(&mut connection);
+        let result = match timeout(self.operation_timeout, query).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.invalidate().await;
+                return Err(RedisReadError(format!("{operation} timed out")));
+            }
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.invalidate().await;
+                Err(RedisReadError(format!("{operation} failed: {error}")))
+            }
+        }
+    }
+
     async fn read_view_inner(&self, asset_id: &str) -> Result<RedisViewPayload, RedisReadError> {
         let top_key = asset_top_key(asset_id);
         let snapshot_key = asset_snapshot_key(asset_id);
-        let mut connection = self.connection().await?;
         let mut command = redis::cmd("MGET");
         command.arg(&[top_key.as_str(), snapshot_key.as_str()]);
-        let query = command.query_async(&mut connection);
-        let result: redis::RedisResult<(Option<String>, Option<String>)> =
-            match timeout(self.operation_timeout, query).await {
-                Ok(result) => result,
-                Err(_) => {
-                    self.invalidate().await;
-                    return Err(RedisReadError("MGET timed out".to_owned()));
-                }
-            };
-        match result {
-            Ok((top_json, snapshot_json)) => Ok(RedisViewPayload {
-                top_json,
-                snapshot_json,
-            }),
-            Err(error) => {
-                self.invalidate().await;
-                Err(RedisReadError(error.to_string()))
-            }
-        }
+        let (top_json, snapshot_json) = self.query_read(&mut command, "MGET view").await?;
+        Ok(RedisViewPayload {
+            top_json,
+            snapshot_json,
+        })
     }
 }
 

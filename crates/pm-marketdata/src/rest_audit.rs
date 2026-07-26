@@ -264,6 +264,9 @@ where
         report.checked = report.checked.saturating_add(1);
         self.metrics.increment(Counter::RestAuditChecked);
         self.pacer.acquire().await;
+        // Fence the full request/response/decision interval. A publisher cannot certify an old
+        // view while a REST authority observation that may create a barrier is in flight.
+        let _ingress = self.recording.begin_ingress();
         let payload = match self.client.get_book(&capture.asset_id).await {
             Ok(payload) => payload,
             Err(error) => {

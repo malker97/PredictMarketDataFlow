@@ -46,6 +46,8 @@ struct RawRecordingStatusInner {
     index_path: PathBuf,
     accepted_record_id: AtomicU64,
     persisted_record_id: AtomicU64,
+    ingress_started_seq: AtomicU64,
+    ingress_completed_seq: AtomicU64,
     gap_epoch: AtomicU64,
     writer_alive: AtomicBool,
     evidence_failure_notify: Arc<Notify>,
@@ -57,6 +59,27 @@ pub struct RawRecordingStatus {
     inner: Arc<RawRecordingStatusInner>,
 }
 
+/// RAII source-ingress interval held across raw recording, live mutation, and causal journaling.
+#[derive(Debug)]
+pub struct RawIngressGuard {
+    status: Option<RawRecordingStatus>,
+}
+
+impl RawIngressGuard {
+    #[must_use]
+    pub fn noop() -> Self {
+        Self { status: None }
+    }
+}
+
+impl Drop for RawIngressGuard {
+    fn drop(&mut self) {
+        if let Some(status) = &self.status {
+            status.complete_ingress();
+        }
+    }
+}
+
 /// Stable raw-writer checkpoint serialized into per-asset Redis evidence.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RawRecordingCheckpoint {
@@ -65,6 +88,8 @@ pub struct RawRecordingCheckpoint {
     pub index_path: PathBuf,
     pub accepted_record_id: u64,
     pub persisted_record_id: u64,
+    pub ingress_started_seq: u64,
+    pub ingress_completed_seq: u64,
     pub gap_epoch: u64,
     pub writer_alive: bool,
 }
@@ -78,6 +103,8 @@ impl RawRecordingStatus {
                 index_path,
                 accepted_record_id: AtomicU64::new(0),
                 persisted_record_id: AtomicU64::new(0),
+                ingress_started_seq: AtomicU64::new(0),
+                ingress_completed_seq: AtomicU64::new(0),
                 gap_epoch: AtomicU64::new(0),
                 writer_alive: AtomicBool::new(true),
                 evidence_failure_notify: Arc::new(Notify::new()),
@@ -101,6 +128,34 @@ impl RawRecordingStatus {
         self.inner
             .persisted_record_id
             .store(raw_record_id, Ordering::Release);
+    }
+
+    pub(crate) fn begin_ingress(&self) {
+        self.inner
+            .ingress_started_seq
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[must_use]
+    pub fn ingress_guard(&self) -> RawIngressGuard {
+        self.begin_ingress();
+        RawIngressGuard {
+            status: Some(self.clone()),
+        }
+    }
+
+    pub(crate) fn complete_ingress(&self) {
+        self.inner
+            .ingress_completed_seq
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[must_use]
+    pub(crate) fn ingress_sequences(&self) -> (u64, u64) {
+        (
+            self.inner.ingress_started_seq.load(Ordering::Acquire),
+            self.inner.ingress_completed_seq.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn record_gap(&self) {
@@ -131,6 +186,8 @@ impl RawRecordingStatus {
             index_path: self.inner.index_path.clone(),
             accepted_record_id: self.inner.accepted_record_id.load(Ordering::Acquire),
             persisted_record_id: self.inner.persisted_record_id.load(Ordering::Acquire),
+            ingress_started_seq: self.inner.ingress_started_seq.load(Ordering::Acquire),
+            ingress_completed_seq: self.inner.ingress_completed_seq.load(Ordering::Acquire),
             gap_epoch: self.inner.gap_epoch.load(Ordering::Acquire),
             writer_alive: self.inner.writer_alive.load(Ordering::Acquire),
         }
@@ -357,6 +414,14 @@ pub struct ReferenceAssetEvidence {
     pub global_invalidation_epoch: u64,
     pub lineage: ReferenceLineageDescriptor,
     pub journal: ReferenceJournalCheckpoint,
+    pub ingress_fence: Option<ReferenceIngressFence>,
+}
+
+/// Stable source-ingress boundary captured around one publisher snapshot.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceIngressFence {
+    pub started_at_ms: u64,
+    pub ingress_seq: u64,
 }
 
 /// Allowlisted source taxonomy for mutation and barrier records.
@@ -563,6 +628,11 @@ impl ReferenceJournalHandle {
             writer_alive: self.status.writer_alive.load(Ordering::Acquire),
             raw: self.status.raw.checkpoint(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn ingress_sequences(&self) -> (u64, u64) {
+        self.status.raw.ingress_sequences()
     }
 
     pub(crate) fn evidence_failure_notify(&self) -> Arc<Notify> {

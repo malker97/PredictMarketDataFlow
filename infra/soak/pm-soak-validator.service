@@ -6,11 +6,12 @@ Requires=pm-marketdata@crypto-hourly.service
 [Service]
 Type=simple
 User=zhengmao
+SupplementaryGroups=pm-reference-audit
 WorkingDirectory=/home/zhengmao/soak
 EnvironmentFile=/etc/pm-validator/crypto-hourly.env
 ExecStart=/usr/local/bin/pm-validator
+ReadOnlyPaths=/var/lib/pm-reference-evidence
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=30
 KillSignal=SIGTERM
-

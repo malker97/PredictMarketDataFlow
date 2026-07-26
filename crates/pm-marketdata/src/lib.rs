@@ -46,12 +46,12 @@ pub use redis::{
     RedisViewFuture,
 };
 pub use reference_evidence::{
-    new_evidence_run_id, RawRecordingCheckpoint, RawRecordingReceipt, RawRecordingStatus,
-    ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
-    ReferenceJournalCheckpoint, ReferenceJournalError, ReferenceJournalHandle,
-    ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
-    ReferenceMutationSource, ReferenceSyncState, ReferenceTransition, RestCausalContext,
-    WsCausalContext, REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    new_evidence_run_id, RawIngressGuard, RawRecordingCheckpoint, RawRecordingReceipt,
+    RawRecordingStatus, ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext,
+    ReferenceDisposition, ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceJournalError,
+    ReferenceJournalHandle, ReferenceJournalRecord, ReferenceLineageDescriptor,
+    ReferenceLineageStatus, ReferenceMutationSource, ReferenceSyncState, ReferenceTransition,
+    RestCausalContext, WsCausalContext, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 pub use rest_audit::{
     RestAuditConfig, RestAuditConfigError, RestAuditRecoveryChannels, RestAuditReport,

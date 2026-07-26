@@ -7,9 +7,9 @@ use thiserror::Error;
 use crate::discovery::{DiscoveredMarket, SubscriptionDiff, SubscriptionSet};
 use crate::reference_evidence::{
     ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
-    ReferenceJournalHandle, ReferenceJournalRecord, ReferenceLineageDescriptor,
-    ReferenceLineageStatus, ReferenceMutationSource, ReferenceTransition,
-    REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    ReferenceIngressFence, ReferenceJournalHandle, ReferenceJournalRecord,
+    ReferenceLineageDescriptor, ReferenceLineageStatus, ReferenceMutationSource,
+    ReferenceTransition, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 
 /// A validated change to the asset ids represented by a [`BookSet`].
@@ -213,6 +213,33 @@ impl BookSet {
             global_invalidation_epoch: self.reference_evidence.global_invalidation_epoch,
             lineage,
             journal: journal.checkpoint(),
+            ingress_fence: None,
+        })
+    }
+
+    /// Captures a publisher-only ingress fence around the book/lineage/checkpoint snapshot.
+    /// The caller samples `fence_started_at_ms` before acquiring this `BookSet` read lock.
+    #[must_use]
+    pub(crate) fn fenced_reference_evidence(
+        &self,
+        asset_id: &str,
+        fence_started_at_ms: u64,
+    ) -> Option<ReferenceAssetEvidence> {
+        let journal = self.reference_evidence.journal.as_ref()?;
+        let first = journal.ingress_sequences();
+        let lineage = self.reference_evidence.lineages.get(asset_id)?.clone();
+        let checkpoint = journal.checkpoint();
+        let second = journal.ingress_sequences();
+        let ingress_fence =
+            (first == second && first.0 == first.1).then_some(ReferenceIngressFence {
+                started_at_ms: fence_started_at_ms,
+                ingress_seq: first.0,
+            });
+        Some(ReferenceAssetEvidence {
+            global_invalidation_epoch: self.reference_evidence.global_invalidation_epoch,
+            lineage,
+            journal: checkpoint,
+            ingress_fence,
         })
     }
 

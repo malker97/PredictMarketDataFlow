@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price};
 use serde::{Deserialize, Serialize};
@@ -5,6 +7,9 @@ use serde_json::Value;
 
 /// Redis materialized-view schema understood by this validator.
 pub const VIEW_SCHEMA_VERSION: u8 = 2;
+
+/// Append-only reference-fork report schema emitted beside strict validation records.
+pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 2;
 
 /// Synchronization state carried by the Redis top document.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -246,6 +251,183 @@ pub struct ValidationEvent {
     pub continuity: StateContinuity,
     #[serde(flatten)]
     pub outcome: ValidationOutcome,
+}
+
+/// State of one append-only retrospective reference-fork decision.
+///
+/// `PENDING` is the only non-terminal state. Every other state is terminal and a later record may
+/// not upgrade or otherwise replace it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReferenceForkStatus {
+    Reconciled,
+    Pending,
+    Invalid,
+    Unresolved,
+}
+
+impl ReferenceForkStatus {
+    /// Whether the status permanently closes the candidate.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// Immutable observation retained before any retrospective proof is attempted.
+///
+/// The complete inspection is intentionally duplicated into this append-only record. A later
+/// verifier must not reconstruct the original candidate from mutable Redis state or a newer REST
+/// response.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkCandidate {
+    pub record_type: String,
+    pub schema_version: u8,
+    pub run_id: String,
+    pub candidate_id: String,
+    pub created_at_ms: u64,
+    pub original_event_id: String,
+    pub original_sequence: u64,
+    pub original_round: u64,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub exchange_timestamp: String,
+    pub status: ReferenceForkStatus,
+    pub inspection: ValidationInspection,
+}
+
+/// Stable-prefix coordinates retained so an offline auditor can re-hash the exact bytes used by
+/// a reconciliation proof. Appends beyond `captured_prefix_len` remain allowed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkPrefixWitness {
+    pub first_device: u64,
+    pub first_inode: u64,
+    pub second_device: u64,
+    pub second_inode: u64,
+    pub captured_prefix_len: u64,
+    pub first_file_len: u64,
+    pub second_file_len: u64,
+    pub captured_prefix_records: u64,
+    pub first_prefix_sha1: String,
+    pub second_prefix_sha1: String,
+}
+
+/// Bounded, append-only manifest of the mutable Redis fences and immutable file prefixes that
+/// authorized one proof. Full A1/A2 documents are retained because Redis may later retire them.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkEvidenceManifest {
+    pub schema_version: u8,
+    pub source: String,
+    pub verified_at_ms: u64,
+    pub gate_freshness_ms: u64,
+    pub gate_first: Value,
+    pub gate_second: Value,
+    pub asset_first: Value,
+    pub asset_second: Value,
+    pub raw_index_prefix: ReferenceForkPrefixWitness,
+    pub journal_prefix: ReferenceForkPrefixWitness,
+    pub raw_segment_prefixes: BTreeMap<u64, ReferenceForkPrefixWitness>,
+    pub raw_index_scanned_through: u64,
+    pub raw_index_sequence_complete: bool,
+    pub raw_index_retained_mapping_records: u64,
+    pub raw_index_retained_target_records: u64,
+    pub journal_scanned_through: u64,
+    pub journal_sequence_complete: bool,
+    pub journal_retained_target_records: u64,
+}
+
+/// Independently replayable proof coordinates for one reconciled reference fork.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkProof {
+    pub producer_instance_id: String,
+    pub global_invalidation_epoch: u64,
+    pub raw_gap_epoch: u64,
+    pub candidate_view_version: u64,
+    pub convergence_view_version: u64,
+    pub evidence_view_version: u64,
+    pub recovery_incarnation: u64,
+    pub recovery_revision: u64,
+    pub root_causal_seq: u64,
+    pub candidate_causal_seq: u64,
+    pub convergence_causal_seq: u64,
+    pub evidence_tail_causal_seq: u64,
+    pub root_raw_record_id: u64,
+    pub max_raw_record_id: u64,
+    pub evidence_tail_raw_record_id: u64,
+    pub evidence_tail_timestamp: String,
+    pub evidence_tail_hash: String,
+    pub evidence_tail_book: OrderBookResponse,
+    pub candidate_timestamp: String,
+    pub ws_hash: String,
+    pub rest_hash: String,
+    /// Immutable identity of the later raw validator event that supplied convergence.
+    pub convergence_event_id: String,
+    pub convergence_sequence: u64,
+    pub convergence_round: u64,
+    pub convergence_checked_at_ms: u64,
+    pub convergence_timestamp: String,
+    pub convergence_hash: String,
+    /// Full independently hashable REST observation used by the proof.
+    pub convergence_rest_book: OrderBookResponse,
+    pub evidence_manifest: ReferenceForkEvidenceManifest,
+}
+
+/// One append-only status record referring to an immutable reference-fork candidate.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkReconciliation {
+    pub record_type: String,
+    pub schema_version: u8,
+    pub run_id: String,
+    pub reconciliation_id: String,
+    pub candidate_id: String,
+    pub original_event_id: String,
+    pub original_sequence: u64,
+    pub asset_id: String,
+    pub decided_at_ms: u64,
+    pub status: ReferenceForkStatus,
+    pub reason_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<ReferenceForkProof>,
+}
+
+/// Candidate counts used only by the independent v2 acceptance projection.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkCounts {
+    pub candidates: u64,
+    pub reconciled: u64,
+    pub pending: u64,
+    pub invalid: u64,
+    pub unresolved: u64,
+}
+
+/// Reference-fork-aware acceptance kept separate from the original strict soak assessment.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkAcceptanceV2 {
+    pub criterion: String,
+    pub raw_non_resync_true_drift_count: u64,
+    pub reconciled_reference_fork_count: u64,
+    pub effective_non_resync_true_drift_count: u64,
+    pub pending_reference_fork_count: u64,
+    pub invalid_reference_fork_count: u64,
+    pub unresolved_reference_fork_count: u64,
+    /// False unless this projection was built from the same, sufficiently recent raw summary.
+    pub raw_summary_bound: bool,
+    pub pass: bool,
+}
+
+/// Periodic or final append-only v2 projection. Missing `acceptance_v2` is fail-closed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceForkSummary {
+    pub record_type: String,
+    pub schema_version: u8,
+    pub report_kind: ReportKind,
+    pub run_id: String,
+    pub started_at_ms: u64,
+    pub generated_at_ms: u64,
+    pub raw_summary_generated_at_ms: u64,
+    pub counts: ReferenceForkCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_v2: Option<ReferenceForkAcceptanceV2>,
 }
 
 /// Explicit counters for every mutually exclusive validator result.
