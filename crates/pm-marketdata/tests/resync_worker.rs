@@ -12,15 +12,17 @@ use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
     AsyncJsonlRecorder, BackoffPolicy, BookSet, ConnectionBackoff, DiscoveredMarket,
     DiscoveryHealth, EventDisposition, HealthPolicy, MarketSource, MarketWsProtocol,
-    MetricsRegistry, RecordingHook, RecordingHookError, RestBookClient, RestBookPayload,
-    RestClientError, RestRateLimit, ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker,
-    ResyncWorkerConfig, RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState,
-    TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
+    MetricsRegistry, RecordingHook, RecordingHookError, ReferenceJournalHandle,
+    ReferenceLineageStatus, RestBookClient, RestBookPayload, RestClientError, RestRateLimit,
+    ResyncAssetOutcome, ResyncRequest, ResyncTrigger, ResyncWorker, ResyncWorkerConfig,
+    RuntimeHealthSnapshot, SharedBookSet, SharedConnectionState, TargetRefreshCause,
+    TargetRefreshFloor, TargetRefreshRequest,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, RecoveryToken,
     SyncState, SyncStateKind,
 };
+use sha1::Digest;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::Instant;
 
@@ -495,6 +497,88 @@ async fn successful_resync_uses_t13_hash_path_and_records_rest_book() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].kind, RecordingKind::RestBook);
     assert_eq!(lines[0].payload["asset_id"], snapshot.asset_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn self_contained_recorded_rest_resync_establishes_reference_root() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-marketdata-rest-reference-root-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        16,
+        1024 * 1024,
+        "rest-reference-root-run",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+            .await
+            .unwrap();
+
+    let (books, mappings) = shared_books(1);
+    books.write().install_reference_journal(journal.clone());
+    let (asset_id, market) = &mappings[0];
+    let snapshot = signed_snapshot(market, asset_id, "100", "0.4");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        asset_id.clone(),
+        response_queue([RestBookPayload::from_snapshot(snapshot)]),
+    );
+    let worker = ResyncWorker::new_assuming_connected(
+        MockRestClient::new(responses),
+        books.clone(),
+        recorder.clone(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request(asset_id, market)).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { .. }]
+    ));
+    let evidence = books
+        .read()
+        .reference_evidence(asset_id)
+        .expect("reference journal is installed");
+    assert!(matches!(
+        evidence.lineage.status,
+        ReferenceLineageStatus::Complete
+    ));
+    assert_eq!(evidence.lineage.connection_generation, Some(1));
+    assert_eq!(evidence.lineage.root_raw_record_id, Some(1));
+
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let records = tokio::fs::read_to_string(&journal_path).await.unwrap();
+    assert!(records.lines().any(|line| {
+        let record = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        record["source"] == "rest_resync"
+            && record["disposition"] == "verified_root"
+            && record["context"]["kind"] == "rest"
+    }));
+
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -3371,12 +3455,35 @@ async fn cloned_recorder_unifies_ws_and_rest_lines_and_rotates_whole_records() {
         .expect("writer task must not panic")
         .expect("writer must flush");
 
+    let (mut reopened, reopened_writer) =
+        AsyncJsonlRecorder::create_rotating_with_run_id(&path, 4, 1, "clean-reopen-run")
+            .await
+            .expect("clean recorder restart must open");
+    reopened
+        .try_record(RecordingLine::new(
+            3,
+            RecordingKind::WsEvent,
+            serde_json::json!({"event_type": "book"}),
+        ))
+        .expect("reopened line must enqueue");
+    drop(reopened);
+    reopened_writer
+        .await
+        .expect("reopened writer task must not panic")
+        .expect("reopened writer must flush");
+
     let mut rotated_name = path
         .file_name()
         .expect("test path must name a file")
         .to_os_string();
     rotated_name.push(".000001");
     let rotated_path = path.with_file_name(rotated_name);
+    let mut second_rotated_name = path
+        .file_name()
+        .expect("test path must name a file")
+        .to_os_string();
+    second_rotated_name.push(".000002");
+    let second_rotated_path = path.with_file_name(second_rotated_name);
     let first: RecordingLine = serde_json::from_str(
         tokio::fs::read_to_string(&path)
             .await
@@ -3394,10 +3501,57 @@ async fn cloned_recorder_unifies_ws_and_rest_lines_and_rotates_whole_records() {
     assert_eq!(first.kind, RecordingKind::WsEvent);
     assert_eq!(second.kind, RecordingKind::RestBook);
 
+    let index_path = path.with_file_name(format!(
+        "{}.index.jsonl",
+        path.file_name()
+            .expect("test path must name a file")
+            .to_string_lossy()
+    ));
+    let indexes = tokio::fs::read_to_string(&index_path)
+        .await
+        .expect("sidecar index must exist")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("index row must decode"))
+        .collect::<Vec<_>>();
+    assert_eq!(indexes.len(), 3);
+    for (ordinal, index) in indexes.iter().enumerate() {
+        let segment = index["segment"].as_u64().unwrap();
+        let segment_path = match segment {
+            0 => &path,
+            1 => &rotated_path,
+            2 => &second_rotated_path,
+            _ => panic!("unexpected segment {segment}"),
+        };
+        let physical_line = index["line"].as_u64().unwrap();
+        let raw = tokio::fs::read_to_string(segment_path)
+            .await
+            .expect("indexed segment must exist");
+        let raw = raw
+            .lines()
+            .nth(usize::try_from(physical_line - 1).unwrap())
+            .expect("indexed physical line must exist");
+        assert_eq!(
+            index["raw_sha1"],
+            hex::encode(sha1::Sha1::digest(raw.as_bytes()))
+        );
+        if ordinal < 2 {
+            assert_ne!(index["run_id"], "clean-reopen-run");
+            assert_eq!(index["raw_record_id"], u64::try_from(ordinal + 1).unwrap());
+        } else {
+            assert_eq!(index["run_id"], "clean-reopen-run");
+            assert_eq!(index["raw_record_id"], 1);
+        }
+    }
     tokio::fs::remove_file(path)
         .await
         .expect("base test segment must be removable");
     tokio::fs::remove_file(rotated_path)
         .await
         .expect("rotated test segment must be removable");
+    tokio::fs::remove_file(second_rotated_path)
+        .await
+        .expect("second rotated test segment must be removable");
+    tokio::fs::remove_file(index_path)
+        .await
+        .expect("sidecar index must be removable");
 }

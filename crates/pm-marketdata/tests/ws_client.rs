@@ -3,7 +3,9 @@ use std::future::{pending, Future};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pm_core::types::events::{MarketEvent, PriceChange, PriceChangeEvent, Side};
+use pm_core::types::events::{
+    LastTradePriceEvent, MarketEvent, PriceChange, PriceChangeEvent, Side,
+};
 use pm_core::types::recording::{RecordingKind, RecordingLine, RECORDING_SCHEMA_VERSION};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
@@ -11,13 +13,15 @@ use pm_marketdata::{
     initial_subscription_message, subscription_update_message, BackoffPolicy, BookSet,
     ConnectionBackoff, ConnectionHealth, DiscoveredMarket, EventDisposition, InboundMessage,
     LatencyObservation, LatencyObserver, MarketSource, MarketWsClient, MarketWsConfig,
-    MarketWsProtocol, NoopLatencyObserver, NoopRecordingHook, OutboundMessage, RecordingHook,
-    ResyncTrigger, SubscriptionOperation, SubscriptionOptions, SubscriptionSet, TransportError,
+    MarketWsProtocol, NoopLatencyObserver, NoopRecordingHook, OutboundMessage, RawRecordingReceipt,
+    RecordingHook, ReferenceBookState, ReferenceDisposition, ReferenceJournalHandle,
+    ReferenceLineageStatus, ReferenceMutationSource, ReferenceTransition, ResyncTrigger,
+    SubscriptionOperation, SubscriptionOptions, SubscriptionSet, TransportError, WsCausalContext,
     WsCommand, WsTransport,
 };
 use pm_orderbook::{
-    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
-    SyncStateKind,
+    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, OrderBook,
+    SyncState, SyncStateKind,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
@@ -1064,13 +1068,14 @@ async fn async_jsonl_recorder_writes_t14_v1_without_blocking_the_caller() {
     let (mut recorder, writer) = pm_marketdata::AsyncJsonlRecorder::create(&path, 4)
         .await
         .unwrap();
-    recorder
-        .try_record(RecordingLine::new(
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
             123,
             RecordingKind::WsEvent,
             json!({"event_type": "best_bid_ask"}),
         ))
-        .unwrap();
+        .unwrap()
+        .expect("async recorder must return a sidecar receipt");
     drop(recorder);
     writer.await.unwrap().unwrap();
 
@@ -1079,5 +1084,753 @@ async fn async_jsonl_recorder_writes_t14_v1_without_blocking_the_caller() {
     assert_eq!(line.v, RECORDING_SCHEMA_VERSION);
     assert_eq!(line.recv_ts_us, 123);
     assert_eq!(line.kind, RecordingKind::WsEvent);
+    let index_path = path.with_file_name(format!(
+        "{}.index.jsonl",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    let index: Value =
+        serde_json::from_str(tokio::fs::read_to_string(&index_path).await.unwrap().trim()).unwrap();
+    assert_eq!(index["schema_version"], 1);
+    assert_eq!(index["run_id"], receipt.run_id);
+    assert_eq!(index["raw_record_id"], receipt.raw_record_id);
+    assert_eq!(index["gap_epoch"], 0);
+    assert_eq!(index["segment"], 0);
+    assert_eq!(index["line"], 1);
+    assert_eq!(index["raw_sha1"].as_str().unwrap().len(), 40);
     tokio::fs::remove_file(path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloned_raw_receipts_follow_physical_writer_order() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "pm-marketdata-concurrent-receipts-{}-{unique}.jsonl",
+        std::process::id()
+    ));
+    let (recorder, writer) = pm_marketdata::AsyncJsonlRecorder::create(&path, 64)
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for ordinal in 0_u64..32 {
+        let mut clone = recorder.clone();
+        tasks.push(tokio::spawn(async move {
+            clone
+                .try_record_with_receipt(RecordingLine::new(
+                    ordinal,
+                    RecordingKind::WsEvent,
+                    json!({"event_type": "best_bid_ask", "ordinal": ordinal}),
+                ))
+                .unwrap()
+                .unwrap()
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    drop(recorder);
+    writer.await.unwrap().unwrap();
+
+    let index_path = path.with_file_name(format!(
+        "{}.index.jsonl",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    let indexes = tokio::fs::read_to_string(&index_path).await.unwrap();
+    let raw_ids = indexes
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["raw_record_id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(raw_ids, (1_u64..=32).collect::<Vec<_>>());
+
+    tokio::fs::remove_file(path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-marketdata-causal-raw-order-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (recorder, raw_writer) = pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        8,
+        1024 * 1024,
+        "causal-raw-order-run",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 8, recorder.status())
+            .await
+            .unwrap();
+    let mut books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]).unwrap();
+    books.install_reference_journal(journal.clone());
+    let snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let before = ReferenceBookState::capture(books.get(ASSET_A_YES).unwrap());
+    *books.get_mut(ASSET_A_YES).unwrap() = OrderBook::from_book_snapshot(&snapshot);
+    let after = ReferenceBookState::capture(books.get(ASSET_A_YES).unwrap());
+    let context = |raw_record_id| WsCausalContext {
+        raw: RawRecordingReceipt {
+            run_id: "causal-raw-order-run".to_owned(),
+            raw_record_id,
+            gap_epoch: 0,
+        },
+        connection_generation: 1,
+        frame_ordinal: raw_record_id,
+        event_ordinal: 0,
+        asset_ordinal: 0,
+    };
+    books.record_reference_ws_mutation(
+        ASSET_A_YES,
+        ReferenceTransition {
+            source: ReferenceMutationSource::WsBook,
+            disposition: ReferenceDisposition::VerifiedRoot,
+            connection_generation: None,
+            context: Some(context(2).into()),
+            before,
+            after: after.clone(),
+            barrier_reason: None,
+        },
+    );
+    books.record_reference_ws_mutation(
+        ASSET_A_YES,
+        ReferenceTransition {
+            source: ReferenceMutationSource::WsPriceChange,
+            disposition: ReferenceDisposition::VerifiedMutation,
+            connection_generation: None,
+            context: Some(context(1).into()),
+            before: after.clone(),
+            after,
+            barrier_reason: None,
+        },
+    );
+    let lineage = books.reference_evidence(ASSET_A_YES).unwrap().lineage;
+    assert_eq!(lineage.root_raw_record_id, Some(2));
+    assert_eq!(lineage.tail_raw_record_id, Some(1));
+    assert_eq!(lineage.max_raw_record_id, Some(2));
+
+    drop(books);
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+
+    let duplicate_path = base.with_extension("duplicate.jsonl");
+    let (mut first_run, first_writer) =
+        pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+            &duplicate_path,
+            4,
+            1024,
+            "duplicate-run-id",
+        )
+        .await
+        .unwrap();
+    first_run
+        .try_record(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            json!({"event_type": "book"}),
+        ))
+        .unwrap();
+    drop(first_run);
+    first_writer.await.unwrap().unwrap();
+    let error = pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+        &duplicate_path,
+        4,
+        1024,
+        "duplicate-run-id",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    let duplicate_index = duplicate_path.with_file_name(format!(
+        "{}.index.jsonl",
+        duplicate_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(duplicate_path).await.unwrap();
+    tokio::fs::remove_file(duplicate_index).await.unwrap();
+}
+
+#[tokio::test]
+async fn evidence_writers_refuse_crash_truncated_jsonl_tails() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-marketdata-truncated-evidence-{}-{unique}",
+        std::process::id()
+    ));
+
+    let raw_path = base.with_extension("raw.jsonl");
+    tokio::fs::write(&raw_path, b"{\"v\":1}").await.unwrap();
+    let error = pm_marketdata::AsyncJsonlRecorder::create(&raw_path, 4)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    tokio::fs::remove_file(&raw_path).await.unwrap();
+
+    tokio::fs::write(&raw_path, b"{\"v\":1}\n").await.unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::write(&index_path, b"{\"schema_version\":1}")
+        .await
+        .unwrap();
+    let error = pm_marketdata::AsyncJsonlRecorder::create(&raw_path, 4)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    tokio::fs::remove_file(&index_path).await.unwrap();
+
+    let (mut recorder, raw_writer) = pm_marketdata::AsyncJsonlRecorder::create(&raw_path, 4)
+        .await
+        .unwrap();
+    let journal_path = base.with_extension("journal.jsonl");
+    tokio::fs::write(&journal_path, b"{\"schema_version\":1}")
+        .await
+        .unwrap();
+    let error = ReferenceJournalHandle::create(&journal_path, 4, recorder.status())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+    raw_writer.abort();
+    let _ = raw_writer.await;
+    assert_eq!(
+        recorder
+            .try_record_with_receipt(RecordingLine::new(
+                1,
+                RecordingKind::WsEvent,
+                json!({"event_type": "best_bid_ask"}),
+            ))
+            .unwrap_err(),
+        pm_marketdata::RecordingHookError::WriterClosed
+    );
+    assert_eq!(recorder.status().checkpoint().gap_epoch, 1);
+    drop(recorder);
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn reference_lineage_requires_receipted_ws_root_and_journals_barriers() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-marketdata-reference-evidence-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) =
+        pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+            &raw_path,
+            16,
+            1024 * 1024,
+            "reference-test-run",
+        )
+        .await
+        .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+            .await
+            .unwrap();
+
+    let mut protocol = protocol_with_market();
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let payload = book_event_value(&root);
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let report = protocol.handle_recorded_json_value(payload, Some(receipt.clone()));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    let evidence = protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .expect("journal is installed");
+    assert!(matches!(
+        evidence.lineage.status,
+        ReferenceLineageStatus::Complete
+    ));
+    assert_eq!(
+        evidence.lineage.root_raw_record_id,
+        Some(receipt.raw_record_id)
+    );
+    assert!(evidence.lineage.root_causal_seq.is_some_and(|seq| seq > 0));
+    assert_eq!(
+        evidence.lineage.root_causal_seq,
+        evidence.lineage.tail_causal_seq
+    );
+
+    protocol.record_recording_failure();
+    assert_eq!(
+        protocol
+            .books()
+            .reference_evidence(ASSET_A_YES)
+            .unwrap()
+            .lineage
+            .status,
+        ReferenceLineageStatus::Incomplete {
+            reason: "raw_recording_gap".to_owned()
+        }
+    );
+    let recovered_root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let payload = book_event_value(&recovered_root);
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            2,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+    assert!(matches!(
+        protocol
+            .books()
+            .reference_evidence(ASSET_A_YES)
+            .unwrap()
+            .lineage
+            .status,
+        ReferenceLineageStatus::Complete
+    ));
+
+    let last_trade = MarketEvent::LastTradePrice(LastTradePriceEvent {
+        asset_id: ASSET_A_YES.to_owned(),
+        market: MARKET_A.to_owned(),
+        price: price("0.5"),
+        size: size("1"),
+        fee_rate_bps: Some("0".to_owned()),
+        side: Side::Buy,
+        timestamp: "1001".to_owned(),
+        transaction_hash: None,
+    });
+    let payload = serde_json::to_value(last_trade).unwrap();
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            3,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let inherited_metadata = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1002",
+        vec![level("0.41", "100")],
+        vec![level("0.59", "100")],
+    );
+    let mut payload = book_event_value(&inherited_metadata);
+    let object = payload.as_object_mut().unwrap();
+    for inherited_field in [
+        "min_order_size",
+        "tick_size",
+        "neg_risk",
+        "last_trade_price",
+    ] {
+        object.remove(inherited_field);
+    }
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            4,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let report = protocol.handle_recorded_json_value(payload, Some(receipt));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    let evidence = protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .expect("journal is installed");
+    assert_eq!(
+        evidence.lineage.status,
+        ReferenceLineageStatus::Incomplete {
+            reason: "ws_book_not_self_contained".to_owned()
+        }
+    );
+
+    let unreceipted = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1003",
+        vec![level("0.42", "100")],
+        vec![level("0.58", "100")],
+    );
+    let _ = protocol.handle_json_value(book_event_value(&unreceipted));
+
+    protocol.on_disconnected(Duration::from_secs(3));
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+
+    let journal_lines = tokio::fs::read_to_string(&journal_path).await.unwrap();
+    let records = journal_lines
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(records.len() >= 4);
+    assert!(records
+        .iter()
+        .any(|record| record["disposition"] == "verified_root"));
+    assert!(records.iter().any(|record| {
+        record["source"] == "ws_last_trade_price" && record["disposition"] == "pending_mutation"
+    }));
+    assert!(records
+        .iter()
+        .any(|record| record["barrier_reason"] == "raw_recording_gap"));
+    assert!(records
+        .iter()
+        .any(|record| record["barrier_reason"] == "ws_book_not_self_contained"));
+    assert!(records
+        .iter()
+        .any(|record| record["barrier_reason"] == "ws_book_missing_raw_context"));
+    assert!(records
+        .iter()
+        .any(|record| record["barrier_reason"] == "main_ws_disconnected"));
+
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn reference_lineage_rejects_a_transition_that_skips_an_unjournaled_state() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-marketdata-reference-chain-gap-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) =
+        pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+            &raw_path,
+            16,
+            1024 * 1024,
+            "reference-chain-gap-run",
+        )
+        .await
+        .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+            .await
+            .unwrap();
+    let mut protocol = protocol_with_market();
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+
+    let root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let payload = book_event_value(&root);
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let hidden = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.41", "100")],
+        vec![level("0.59", "100")],
+    );
+    let hidden_outcome = protocol
+        .books_mut()
+        .get_mut(ASSET_A_YES)
+        .unwrap()
+        .apply_book_snapshot_checked(&hidden);
+    assert!(matches!(
+        hidden_outcome,
+        ApplyOutcome::Applied { verified: true, .. }
+    ));
+
+    let final_snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1002",
+        vec![level("0.42", "100"), level("0.41", "100")],
+        vec![level("0.59", "100")],
+    );
+    let change = MarketEvent::PriceChange(PriceChangeEvent {
+        market: MARKET_A.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: ASSET_A_YES.to_owned(),
+            price: price("0.42"),
+            size: size("100"),
+            side: Side::Buy,
+            hash: Some(final_snapshot.hash),
+            best_bid: Some(price("0.42")),
+            best_ask: Some(price("0.59")),
+        }],
+        timestamp: "1002".to_owned(),
+    });
+    let payload = serde_json::to_value(change).unwrap();
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            2,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let report = protocol.handle_recorded_json_value(payload, Some(receipt));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::PriceChange {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    let evidence = protocol.books().reference_evidence(ASSET_A_YES).unwrap();
+    assert_eq!(
+        evidence.lineage.status,
+        ReferenceLineageStatus::Incomplete {
+            reason: "mutation_before_state_did_not_match_lineage_tail".to_owned()
+        }
+    );
+
+    protocol.on_intentional_disconnect(Duration::from_secs(3));
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn same_session_resync_replay_cannot_replace_lineage_with_snapshot_only_root() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-marketdata-reference-resync-replay-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) =
+        pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+            &raw_path,
+            32,
+            1024 * 1024,
+            "reference-resync-replay-run",
+        )
+        .await
+        .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, recorder.status())
+            .await
+            .unwrap();
+    let mut protocol = protocol_with_market();
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+
+    let root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "600",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let payload = book_event_value(&root);
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+    {
+        let mut books = protocol.books_mut();
+        let book = books.get_mut(ASSET_A_YES).unwrap();
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("600").unwrap();
+    }
+
+    let final_snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "620",
+        vec![level("0.5", "80"), level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let buffered = MarketEvent::PriceChange(PriceChangeEvent {
+        market: MARKET_A.to_owned(),
+        price_changes: vec![PriceChange {
+            asset_id: ASSET_A_YES.to_owned(),
+            price: price("0.5"),
+            size: size("80"),
+            side: Side::Buy,
+            hash: Some(final_snapshot.hash.clone()),
+            best_bid: Some(price("0.5")),
+            best_ask: Some(price("0.6")),
+        }],
+        timestamp: "620".to_owned(),
+    });
+    let payload = serde_json::to_value(buffered).unwrap();
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            2,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let base_snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "610",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let payload = book_event_value(&base_snapshot);
+    let snapshot_receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            3,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let report = protocol.handle_recorded_json_value(payload, Some(snapshot_receipt.clone()));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    {
+        let books = protocol.books();
+        assert_eq!(books.get(ASSET_A_YES).unwrap().timestamp(), Some("620"));
+        assert!(matches!(
+            books
+                .reference_evidence(ASSET_A_YES)
+                .unwrap()
+                .lineage
+                .status,
+            ReferenceLineageStatus::Incomplete { .. }
+        ));
+    }
+
+    protocol.on_intentional_disconnect(Duration::from_secs(3));
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let records = tokio::fs::read_to_string(&journal_path).await.unwrap();
+    assert!(records.lines().any(|line| {
+        let record = serde_json::from_str::<Value>(line).unwrap();
+        record["context"]["value"]["raw"]["raw_record_id"] == snapshot_receipt.raw_record_id
+            && record["disposition"] == "barrier"
+            && record["barrier_reason"] == "ws_recovery_snapshot_not_direct_root"
+    }));
+
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
 }

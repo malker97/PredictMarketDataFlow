@@ -8,6 +8,7 @@ pub mod gamma;
 pub mod metrics;
 pub mod observability;
 pub mod redis;
+pub mod reference_evidence;
 pub mod rest_audit;
 pub mod resync;
 pub mod runner;
@@ -32,13 +33,25 @@ pub use observability::{
     init_tracing, init_tracing_from_env, LogFormat, LOG_FORMAT_ENV, TRACING_FIELD_CONVENTIONS,
 };
 pub use redis::{
-    asset_snapshot_key, asset_top_key, runtime_health_key, source_catalog_key, HealthComponent,
+    asset_reference_evidence_key, asset_snapshot_key, asset_top_key, runtime_health_key,
+    source_catalog_key, source_reference_evidence_health_key, HealthComponent, RedisAssetDelete,
     RedisAssetWrite, RedisCatalogDocument, RedisCatalogMarket, RedisCatalogOutcome,
     RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite, RedisMaterializedViewClient,
     RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
-    RedisPublisherHandle, RedisPublisherMetrics, RedisPublisherReport, RedisRuntimeHealth,
-    RedisSnapshotDocument, RedisSnapshotWrite, RedisSyncReason, RedisSyncState, RedisTopDocument,
-    RedisViewClient, RedisViewError, RedisViewFuture,
+    RedisPublisherHandle, RedisPublisherMetrics, RedisPublisherReport, RedisRecoveryToken,
+    RedisReferenceEvidenceDocument, RedisReferenceEvidenceHealthDocument,
+    RedisReferenceEvidenceHealthState, RedisReferenceEvidenceHealthWrite,
+    RedisReferenceEvidenceWrite, RedisRuntimeHealth, RedisSnapshotDocument, RedisSnapshotWrite,
+    RedisSyncReason, RedisSyncState, RedisTopDocument, RedisViewClient, RedisViewError,
+    RedisViewFuture,
+};
+pub use reference_evidence::{
+    new_evidence_run_id, RawRecordingCheckpoint, RawRecordingReceipt, RawRecordingStatus,
+    ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
+    ReferenceJournalCheckpoint, ReferenceJournalError, ReferenceJournalHandle,
+    ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
+    ReferenceMutationSource, ReferenceSyncState, ReferenceTransition, RestCausalContext,
+    WsCausalContext, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 pub use rest_audit::{
     RestAuditConfig, RestAuditConfigError, RestAuditRecoveryChannels, RestAuditReport,

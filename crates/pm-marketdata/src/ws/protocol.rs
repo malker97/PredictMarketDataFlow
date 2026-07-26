@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use pm_core::types::events::{LastTradePriceEvent, MarketEvent, PriceChangeEvent};
-use pm_orderbook::{ApplyOutcome, DirtyReason, RecoveryToken, SyncState, SyncStateKind};
+use pm_orderbook::{ApplyOutcome, DirtyReason, OrderBook, RecoveryToken, SyncState, SyncStateKind};
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -11,6 +11,10 @@ use thiserror::Error;
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
+use crate::reference_evidence::{
+    RawRecordingReceipt, ReferenceBookState, ReferenceDisposition, ReferenceJournalHandle,
+    ReferenceMutationSource, ReferenceTransition, WsCausalContext,
+};
 
 use super::book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
 
@@ -749,6 +753,16 @@ pub struct MarketWsProtocol {
     redis_publisher: Option<RedisPublisherHandle>,
     metrics: MetricsHandle,
     pending_frame_publications: Option<BTreeMap<String, RedisPublishChange>>,
+    next_reference_frame_ordinal: u64,
+    active_reference_frame: Option<ActiveReferenceFrame>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveReferenceFrame {
+    raw: Option<RawRecordingReceipt>,
+    connection_generation: u64,
+    frame_ordinal: u64,
+    event_ordinal: u32,
 }
 
 impl MarketWsProtocol {
@@ -778,6 +792,8 @@ impl MarketWsProtocol {
             redis_publisher: None,
             metrics,
             pending_frame_publications: None,
+            next_reference_frame_ordinal: 0,
+            active_reference_frame: None,
         }
     }
 
@@ -803,6 +819,11 @@ impl MarketWsProtocol {
     /// Installs or replaces the non-blocking T2.4 publication hook.
     pub fn set_redis_publisher(&mut self, publisher: RedisPublisherHandle) {
         self.redis_publisher = Some(publisher);
+    }
+
+    /// Installs the append-only causal journal used by T3.1e reference-fork proof.
+    pub fn install_reference_journal(&mut self, journal: ReferenceJournalHandle) {
+        self.books.write().install_reference_journal(journal);
     }
 
     /// Sets the interval used for sampled parse/mapping/unknown-event logs.
@@ -850,25 +871,56 @@ impl MarketWsProtocol {
     /// resync path as a boundary-triggered mismatch.
     pub fn finalize_quiet_batches(&mut self, finalize_after: Duration) -> usize {
         let metrics = self.metrics.clone();
+        let connection_generation = self.connection_state.snapshot().generation;
         let finalized = {
             let mut books = self.books.write();
-            books
-                .iter_mut()
-                .filter_map(|(asset_id, book)| {
+            let mut finalized = Vec::new();
+            for asset_id in books.asset_ids() {
+                let transition = {
+                    let book = books
+                        .get_mut(&asset_id)
+                        .expect("asset id came from the same locked book set");
                     if book
                         .pending_batch_for()
                         .is_none_or(|age| age < finalize_after)
                     {
-                        return None;
+                        None
+                    } else {
+                        let state_before = ReferenceBookState::capture(book);
+                        let counters_before = book.counters().clone();
+                        let before = book.sync_state().kind();
+                        let _ = book.finalize_pending_batch();
+                        let reason = newly_dirty_reason(book, before);
+                        metrics.record_orderbook_delta(&counters_before, book.counters());
+                        let state_after = ReferenceBookState::capture(book);
+                        Some((state_before, state_after, reason))
                     }
-                    let counters_before = book.counters().clone();
-                    let before = book.sync_state().kind();
-                    let _ = book.finalize_pending_batch();
-                    let reason = newly_dirty_reason(book, before);
-                    metrics.record_orderbook_delta(&counters_before, book.counters());
-                    Some((asset_id.to_owned(), reason))
-                })
-                .collect::<Vec<_>>()
+                };
+                let Some((state_before, state_after, reason)) = transition else {
+                    continue;
+                };
+                let disposition = if reason.is_some() {
+                    ReferenceDisposition::Barrier
+                } else if state_after.is_verified() {
+                    ReferenceDisposition::VerifiedMutation
+                } else {
+                    ReferenceDisposition::PendingMutation
+                };
+                books.record_reference_ws_mutation(
+                    &asset_id,
+                    ReferenceTransition {
+                        source: ReferenceMutationSource::WsQuietFinalize,
+                        disposition,
+                        connection_generation: Some(connection_generation),
+                        context: None,
+                        before: state_before,
+                        after: state_after,
+                        barrier_reason: reason.as_ref().map(|_| "quiet_finalize_failed".to_owned()),
+                    },
+                );
+                finalized.push((asset_id, reason));
+            }
+            finalized
         };
 
         for (asset_id, reason) in &finalized {
@@ -891,6 +943,11 @@ impl MarketWsProtocol {
         }
         self.fresh_session_snapshot_assets
             .extend(update.added_assets.iter().cloned());
+        if let Some(publisher) = &self.redis_publisher {
+            for asset_id in &update.removed_assets {
+                let _ = publisher.retire_asset(asset_id);
+            }
+        }
         self.notify_assets(&update.added_assets, RedisPublishChange::StateChanged);
         if !diff.is_empty() {
             if let Some(publisher) = &self.redis_publisher {
@@ -903,8 +960,18 @@ impl MarketWsProtocol {
     /// Records an opened transport.
     pub fn on_connected(&mut self, now: Duration) {
         self.connection_state.on_connected();
-        let assets = self.books.read().asset_ids();
+        let assets = {
+            let mut books = self.books.write();
+            books.record_reference_barriers_for_all(
+                ReferenceMutationSource::WsContinuityBarrier,
+                "connection_generation_started",
+            );
+            books.asset_ids()
+        };
         self.fresh_session_snapshot_assets = assets.into_iter().collect();
+        if let Some(publisher) = &self.redis_publisher {
+            let _ = publisher.request_full_resync();
+        }
         self.connection.on_connected(now);
     }
 
@@ -933,7 +1000,11 @@ impl MarketWsProtocol {
         let affected = self
             .books
             .write()
-            .mark_all_dirty_after_continuity_gap(DirtyReason::Disconnected);
+            .mark_all_dirty_after_continuity_gap_with_reference(
+                DirtyReason::Disconnected,
+                ReferenceMutationSource::WsContinuityBarrier,
+                "main_ws_disconnected",
+            );
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected, ResyncTrigger::Disconnected);
         self.connection.on_failure(now)
@@ -943,6 +1014,13 @@ impl MarketWsProtocol {
     pub fn on_intentional_disconnect(&mut self, now: Duration) {
         self.connection_state.on_disconnected();
         self.fresh_session_snapshot_assets.clear();
+        self.books.write().record_reference_barriers_for_all(
+            ReferenceMutationSource::WsContinuityBarrier,
+            "intentional_disconnect",
+        );
+        if let Some(publisher) = &self.redis_publisher {
+            let _ = publisher.request_full_resync();
+        }
         self.connection.on_intentional_disconnect(now);
     }
 
@@ -954,6 +1032,13 @@ impl MarketWsProtocol {
     /// Accounts for a recording hook failure without changing connection state.
     pub fn record_recording_failure(&mut self) {
         self.increment_counter(Counter::WsRecordingFailures);
+        self.books.write().record_reference_barriers_for_all(
+            ReferenceMutationSource::WsContinuityBarrier,
+            "raw_recording_gap",
+        );
+        if let Some(publisher) = &self.redis_publisher {
+            let _ = publisher.request_full_resync();
+        }
     }
 
     /// Accounts for a closed T2.3 resync hook without changing book or connection state.
@@ -982,7 +1067,11 @@ impl MarketWsProtocol {
         let affected = self
             .books
             .write()
-            .mark_all_dirty_after_continuity_gap(DirtyReason::ExternalMark);
+            .mark_all_dirty_after_continuity_gap_with_reference(
+                DirtyReason::ExternalMark,
+                ReferenceMutationSource::WsContinuityBarrier,
+                "json_parse_failure",
+            );
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(affected.clone(), ResyncTrigger::MalformedEvent(None));
         if self.should_sample(parse_failures) {
@@ -1007,9 +1096,34 @@ impl MarketWsProtocol {
 
     /// Routes one parsed JSON event object or array and accounts for every element.
     pub fn handle_json_value(&mut self, payload: Value) -> FrameReport {
+        self.handle_json_value_with_receipt(payload, None)
+    }
+
+    /// Routes a parsed frame bound to one writer-assigned raw-record receipt.
+    pub fn handle_recorded_json_value(
+        &mut self,
+        payload: Value,
+        receipt: Option<RawRecordingReceipt>,
+    ) -> FrameReport {
+        self.handle_json_value_with_receipt(payload, receipt)
+    }
+
+    fn handle_json_value_with_receipt(
+        &mut self,
+        payload: Value,
+        receipt: Option<RawRecordingReceipt>,
+    ) -> FrameReport {
         self.increment_counter(Counter::WsJsonFrames);
+        self.next_reference_frame_ordinal = self.next_reference_frame_ordinal.saturating_add(1);
+        self.active_reference_frame = Some(ActiveReferenceFrame {
+            raw: receipt,
+            connection_generation: self.connection_state.snapshot().generation,
+            frame_ordinal: self.next_reference_frame_ordinal,
+            event_ordinal: 0,
+        });
         let events = match payload {
             Value::Array(events) if events.is_empty() => {
+                self.active_reference_frame = None;
                 return self.handle_control(ControlMessage::EmptyBatch);
             }
             Value::Array(events) => events,
@@ -1018,12 +1132,27 @@ impl MarketWsProtocol {
 
         self.begin_frame_publications();
         let mut report = FrameReport::default();
-        for event in events {
+        for (event_ordinal, event) in events.into_iter().enumerate() {
+            if let Some(active) = &mut self.active_reference_frame {
+                active.event_ordinal = u32::try_from(event_ordinal).unwrap_or(u32::MAX);
+            }
             self.increment_counter(Counter::WsEventsSeen);
             self.handle_event_value(event, &mut report.dispositions);
         }
         report.apply_to_publish_intent_us = self.finish_frame_publications();
+        self.active_reference_frame = None;
         report
+    }
+
+    fn reference_context(&self, asset_ordinal: u32) -> Option<WsCausalContext> {
+        let active = self.active_reference_frame.as_ref()?;
+        Some(WsCausalContext {
+            raw: active.raw.clone()?,
+            connection_generation: active.connection_generation,
+            frame_ordinal: active.frame_ordinal,
+            event_ordinal: active.event_ordinal,
+            asset_ordinal,
+        })
     }
 
     /// Marks all books dirty for a non-decodable binary or unsupported transport message.
@@ -1033,7 +1162,11 @@ impl MarketWsProtocol {
         let affected = self
             .books
             .write()
-            .mark_all_dirty_after_continuity_gap(DirtyReason::ExternalMark);
+            .mark_all_dirty_after_continuity_gap_with_reference(
+                DirtyReason::ExternalMark,
+                ReferenceMutationSource::WsContinuityBarrier,
+                "unsupported_transport_message",
+            );
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_assets(
             affected.clone(),
@@ -1133,17 +1266,46 @@ impl MarketWsProtocol {
                     return;
                 }
 
+                let context = self.reference_context(0);
                 let (applied, dirty_reason) = {
                     let mut books = self.books.write();
-                    let book = books
-                        .get_mut(&asset_id)
-                        .expect("mapping was checked immediately above");
-                    let counters_before = book.counters().clone();
-                    let before = book.sync_state().kind();
-                    let applied = book.apply_tick_size_change(&event);
-                    let dirty_reason = newly_dirty_reason(book, before);
-                    self.metrics
-                        .record_orderbook_delta(&counters_before, book.counters());
+                    let (applied, dirty_reason, state_before, state_after) = {
+                        let book = books
+                            .get_mut(&asset_id)
+                            .expect("mapping was checked immediately above");
+                        let state_before = ReferenceBookState::capture(book);
+                        let counters_before = book.counters().clone();
+                        let before = book.sync_state().kind();
+                        let applied = book.apply_tick_size_change(&event);
+                        let dirty_reason = newly_dirty_reason(book, before);
+                        self.metrics
+                            .record_orderbook_delta(&counters_before, book.counters());
+                        let state_after = ReferenceBookState::capture(book);
+                        (applied, dirty_reason, state_before, state_after)
+                    };
+                    let disposition = if dirty_reason.is_some() {
+                        ReferenceDisposition::Barrier
+                    } else if !applied {
+                        ReferenceDisposition::Rejected
+                    } else if state_after.is_verified() {
+                        ReferenceDisposition::VerifiedMutation
+                    } else {
+                        ReferenceDisposition::PendingMutation
+                    };
+                    books.record_reference_ws_mutation(
+                        &asset_id,
+                        ReferenceTransition {
+                            source: ReferenceMutationSource::WsTickSize,
+                            disposition,
+                            connection_generation: None,
+                            context: context.clone().map(Into::into),
+                            before: state_before,
+                            after: state_after,
+                            barrier_reason: dirty_reason
+                                .as_ref()
+                                .map(|_| "tick_size_integrity_fault".to_owned()),
+                        },
+                    );
                     (applied, dirty_reason)
                 };
                 if applied {
@@ -1185,9 +1347,11 @@ impl MarketWsProtocol {
                 }
                 let (affected, missing) = {
                     let mut books = self.books.write();
-                    let affected = books.mark_assets_dirty_after_continuity_gap(
+                    let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                         &targets,
                         DirtyReason::ExternalMark,
+                        ReferenceMutationSource::WsContinuityBarrier,
+                        "market_resolved",
                     );
                     let missing = targets
                         .iter()
@@ -1220,35 +1384,107 @@ impl MarketWsProtocol {
         }
 
         let fresh_session_snapshot = self.fresh_session_snapshot_assets.remove(&asset_id);
+        let context = self.reference_context(0);
+        let has_raw_context = context.is_some();
+        let isolated_root = context.as_ref().and_then(|_| {
+            let isolated = OrderBook::from_book_snapshot(&snapshot);
+            isolated.verified_view().is_ok().then_some(isolated)
+        });
         let (outcome, dirty_reason, transition_error) = {
             let mut books = self.books.write();
-            let book = books
-                .get_mut(&asset_id)
-                .expect("mapping was checked immediately above");
-            let counters_before = book.counters().clone();
-            let before = book.sync_state().kind();
-            let result = if fresh_session_snapshot
-                && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
-            {
-                book.complete_ws_session_snapshot(&snapshot)
-                    .map_err(|error| error.to_string())
-            } else if before == SyncStateKind::Resyncing {
-                book.complete_resync(&snapshot)
-                    .map_err(|error| error.to_string())
-            } else {
-                Ok(book.apply_book_snapshot_checked(&snapshot))
+            let (
+                outcome,
+                dirty_reason,
+                transition_error,
+                state_before,
+                state_after,
+                recovery_snapshot,
+                root_replay_equivalent,
+            ) = {
+                let book = books
+                    .get_mut(&asset_id)
+                    .expect("mapping was checked immediately above");
+                let state_before = ReferenceBookState::capture(book);
+                let counters_before = book.counters().clone();
+                let before = book.sync_state().kind();
+                // A fresh-session snapshot clears the disconnected session's recovery buffer and
+                // is a valid new root. Same-session `complete_resync`, however, may replay earlier
+                // buffered frames after this raw snapshot, so that snapshot cannot stand alone as
+                // the resulting state's audit root.
+                let recovery_snapshot =
+                    !fresh_session_snapshot && before == SyncStateKind::Resyncing;
+                let result = if fresh_session_snapshot
+                    && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
+                {
+                    book.complete_ws_session_snapshot(&snapshot)
+                        .map_err(|error| error.to_string())
+                } else if before == SyncStateKind::Resyncing {
+                    book.complete_resync(&snapshot)
+                        .map_err(|error| error.to_string())
+                } else {
+                    Ok(book.apply_book_snapshot_checked(&snapshot))
+                };
+                let result = match result {
+                    Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
+                    Err(error) => {
+                        book.invalidate_resync_replay_proof();
+                        book.mark_dirty(DirtyReason::ExternalMark);
+                        (None, dirty_reason(book), Some(error))
+                    }
+                };
+                self.metrics
+                    .record_orderbook_delta(&counters_before, book.counters());
+                let state_after = ReferenceBookState::capture(book);
+                let root_replay_equivalent = isolated_root
+                    .as_ref()
+                    .is_some_and(|isolated| isolated.reference_replay_equivalent(book));
+                (
+                    result.0,
+                    result.1,
+                    result.2,
+                    state_before,
+                    state_after,
+                    recovery_snapshot,
+                    root_replay_equivalent,
+                )
             };
-            let result = match result {
-                Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
-                Err(error) => {
-                    book.invalidate_resync_replay_proof();
-                    book.mark_dirty(DirtyReason::ExternalMark);
-                    (None, dirty_reason(book), Some(error))
+            let verified_root = context.is_some()
+                && !recovery_snapshot
+                && outcome.as_ref().is_some_and(|outcome| {
+                    matches!(outcome, ApplyOutcome::Applied { verified: true, .. })
+                })
+                && state_after.is_verified()
+                && root_replay_equivalent
+                && dirty_reason.is_none()
+                && transition_error.is_none();
+            let root_barrier_reason = (!verified_root).then(|| {
+                if !has_raw_context {
+                    "ws_book_missing_raw_context".to_owned()
+                } else if recovery_snapshot {
+                    "ws_recovery_snapshot_not_direct_root".to_owned()
+                } else if !root_replay_equivalent {
+                    "ws_book_not_self_contained".to_owned()
+                } else {
+                    "ws_book_did_not_establish_verified_root".to_owned()
                 }
-            };
-            self.metrics
-                .record_orderbook_delta(&counters_before, book.counters());
-            result
+            });
+            books.record_reference_ws_mutation(
+                &asset_id,
+                ReferenceTransition {
+                    source: ReferenceMutationSource::WsBook,
+                    disposition: if verified_root {
+                        ReferenceDisposition::VerifiedRoot
+                    } else {
+                        ReferenceDisposition::Barrier
+                    },
+                    connection_generation: None,
+                    context: context.map(Into::into),
+                    before: state_before,
+                    after: state_after,
+                    barrier_reason: root_barrier_reason,
+                },
+            );
+            (outcome, dirty_reason, transition_error)
         };
 
         if let Some(reason) = dirty_reason {
@@ -1283,7 +1519,12 @@ impl MarketWsProtocol {
             let affected = {
                 let mut books = self.books.write();
                 let assets = books.assets_for_market(&event.market);
-                books.mark_assets_dirty_after_continuity_gap(assets, DirtyReason::ExternalMark)
+                books.mark_assets_dirty_after_continuity_gap_with_reference(
+                    assets,
+                    DirtyReason::ExternalMark,
+                    ReferenceMutationSource::WsContinuityBarrier,
+                    "empty_price_change",
+                )
             };
             self.enqueue_resync_assets(
                 affected.clone(),
@@ -1296,22 +1537,55 @@ impl MarketWsProtocol {
             return;
         }
 
-        for asset_id in target_assets {
+        for (asset_ordinal, asset_id) in target_assets.into_iter().enumerate() {
             if !self.mapping_matches("price_change", &asset_id, &event.market, dispositions) {
                 continue;
             }
 
+            let context = self.reference_context(u32::try_from(asset_ordinal).unwrap_or(u32::MAX));
             let (outcome, dirty_reason) = {
                 let mut books = self.books.write();
-                let book = books
-                    .get_mut(&asset_id)
-                    .expect("mapping was checked immediately above");
-                let counters_before = book.counters().clone();
-                let before = book.sync_state().kind();
-                let outcome = book.apply_price_change_checked(&event);
-                let dirty_reason = newly_dirty_reason(book, before);
-                self.metrics
-                    .record_orderbook_delta(&counters_before, book.counters());
+                let (outcome, dirty_reason, state_before, state_after) = {
+                    let book = books
+                        .get_mut(&asset_id)
+                        .expect("mapping was checked immediately above");
+                    let state_before = ReferenceBookState::capture(book);
+                    let counters_before = book.counters().clone();
+                    let before = book.sync_state().kind();
+                    let outcome = book.apply_price_change_checked(&event);
+                    let dirty_reason = newly_dirty_reason(book, before);
+                    self.metrics
+                        .record_orderbook_delta(&counters_before, book.counters());
+                    let state_after = ReferenceBookState::capture(book);
+                    (outcome, dirty_reason, state_before, state_after)
+                };
+                let disposition = if dirty_reason.is_some() {
+                    ReferenceDisposition::Barrier
+                } else {
+                    match &outcome {
+                        ApplyOutcome::Rejected { .. } | ApplyOutcome::Ignored => {
+                            ReferenceDisposition::Rejected
+                        }
+                        ApplyOutcome::Applied { .. } if state_after.is_verified() => {
+                            ReferenceDisposition::VerifiedMutation
+                        }
+                        ApplyOutcome::Applied { .. } => ReferenceDisposition::PendingMutation,
+                    }
+                };
+                books.record_reference_ws_mutation(
+                    &asset_id,
+                    ReferenceTransition {
+                        source: ReferenceMutationSource::WsPriceChange,
+                        disposition,
+                        connection_generation: None,
+                        context: context.map(Into::into),
+                        before: state_before,
+                        after: state_after,
+                        barrier_reason: dirty_reason
+                            .as_ref()
+                            .map(|_| "price_change_integrity_fault".to_owned()),
+                    },
+                );
                 (outcome, dirty_reason)
             };
             if let Some(reason) = dirty_reason {
@@ -1338,18 +1612,47 @@ impl MarketWsProtocol {
             return;
         }
 
-        let affected_assets = {
+        let targets = self.books.read().assets_for_market(&event.market);
+        let mut affected_assets = Vec::new();
+        {
             let mut books = self.books.write();
-            let targets = books.assets_for_market(&event.market);
-            targets
-                .into_iter()
-                .filter(|asset_id| {
-                    books
-                        .get_mut(asset_id)
-                        .is_some_and(|book| book.observe_last_trade_price(&event))
-                })
-                .collect::<Vec<_>>()
-        };
+            for (asset_ordinal, asset_id) in targets.into_iter().enumerate() {
+                let transition = {
+                    let Some(book) = books.get_mut(&asset_id) else {
+                        continue;
+                    };
+                    let state_before = ReferenceBookState::capture(book);
+                    if !book.observe_last_trade_price(&event) {
+                        None
+                    } else {
+                        let state_after = ReferenceBookState::capture(book);
+                        Some((state_before, state_after))
+                    }
+                };
+                let Some((state_before, state_after)) = transition else {
+                    continue;
+                };
+                books.record_reference_ws_mutation(
+                    &asset_id,
+                    ReferenceTransition {
+                        source: ReferenceMutationSource::WsLastTradePrice,
+                        // A last-trade notification carries no summary hash. Even when the
+                        // currently visible depth remains Synced, candidate staging is authorized
+                        // only by a later hash-bearing event.
+                        disposition: ReferenceDisposition::PendingMutation,
+                        connection_generation: None,
+                        context: self
+                            .reference_context(u32::try_from(asset_ordinal).unwrap_or(u32::MAX))
+                            .map(Into::into),
+                        before: state_before,
+                        after: state_after,
+                        barrier_reason: None,
+                    },
+                );
+                affected_assets.push(asset_id);
+            }
+        }
+        self.notify_assets(&affected_assets, RedisPublishChange::StateChanged);
         dispositions.push(EventDisposition::LastTradePrice { affected_assets });
     }
 
@@ -1393,7 +1696,12 @@ impl MarketWsProtocol {
         let mapping_mismatches = self.increment_counter(Counter::WsMappingMismatches);
         self.books
             .write()
-            .mark_assets_dirty_after_continuity_gap([asset_id], DirtyReason::ExternalMark);
+            .mark_assets_dirty_after_continuity_gap_with_reference(
+                [asset_id],
+                DirtyReason::ExternalMark,
+                ReferenceMutationSource::WsContinuityBarrier,
+                "asset_market_mapping_mismatch",
+            );
         self.notify_asset(asset_id, RedisPublishChange::StateChanged);
         self.enqueue_resync_asset(
             asset_id,
@@ -1496,7 +1804,12 @@ impl MarketWsProtocol {
         let affected = self
             .books
             .write()
-            .mark_assets_dirty_after_continuity_gap(targets, reason);
+            .mark_assets_dirty_after_continuity_gap_with_reference(
+                targets,
+                reason,
+                ReferenceMutationSource::WsContinuityBarrier,
+                "unknown_or_malformed_event",
+            );
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         affected
     }

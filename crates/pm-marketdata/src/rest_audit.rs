@@ -15,6 +15,7 @@ use tokio::time::{interval, Instant, MissedTickBehavior};
 
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
+use crate::reference_evidence::{ReferenceBookState, ReferenceMutationSource};
 use crate::resync::{RestBookClient, RestBookPayload, RestRequestPacer};
 use crate::ws::{
     ConnectionSession, RecordingHook, ResyncRequest, ResyncTrigger, SharedBookSet,
@@ -403,22 +404,36 @@ where
             return;
         }
         let mut books = self.books.write();
-        let Some(book) = books.get_mut(&capture.asset_id) else {
-            self.record_obsolete(report, &capture, "asset_removed");
-            return;
-        };
-        if book != &capture.book
-            || !book.mark_persistent_rest_mismatch(
-                &capture.local_timestamp,
-                &capture.local_hash,
-                reference.timestamp.clone(),
-                reference.hash.clone(),
+        let (recovery_token, state_before, state_after) = {
+            let Some(book) = books.get_mut(&capture.asset_id) else {
+                self.record_obsolete(report, &capture, "asset_removed");
+                return;
+            };
+            let state_before = ReferenceBookState::capture(book);
+            if book != &capture.book
+                || !book.mark_persistent_rest_mismatch(
+                    &capture.local_timestamp,
+                    &capture.local_hash,
+                    reference.timestamp.clone(),
+                    reference.hash.clone(),
+                )
+            {
+                self.record_obsolete(report, &capture, "book_changed");
+                return;
+            }
+            (
+                book.recovery_token(),
+                state_before,
+                ReferenceBookState::capture(book),
             )
-        {
-            self.record_obsolete(report, &capture, "book_changed");
-            return;
-        }
-        let recovery_token = book.recovery_token();
+        };
+        books.record_reference_barrier(
+            &capture.asset_id,
+            ReferenceMutationSource::RestAuditRecovery,
+            state_before,
+            state_after,
+            "persistent_rest_mismatch",
+        );
         drop(books);
         drop(connection);
 
@@ -542,6 +557,13 @@ where
         if let Err(error) = self.recording.try_record(line) {
             self.metrics.record_recording_error(error);
             self.record_failure(report);
+            self.books.write().record_reference_barriers_for_all(
+                ReferenceMutationSource::RestAuditRecovery,
+                "rest_audit_recording_gap",
+            );
+            if let Some(publisher) = &self.redis_publisher {
+                let _ = publisher.request_full_resync();
+            }
             tracing::warn!(
                 component = "recorder",
                 source = "rest_audit",

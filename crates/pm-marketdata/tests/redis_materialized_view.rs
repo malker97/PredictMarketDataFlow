@@ -1,18 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::events::{PriceChange, PriceChangeEvent, Side, TickSizeChangeEvent};
+use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
     asset_snapshot_key, asset_top_key, redis::REDIS_VIEW_SCHEMA_VERSION, source_catalog_key,
-    BackoffPolicy, BookSet, DiscoveredMarket, HealthComponent, MarketSource, MarketWsProtocol,
-    RedisAssetWrite, RedisCatalogDocument, RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite,
-    RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
-    RedisPublisherHandle, RedisRuntimeHealth, RedisViewClient, RedisViewError, RedisViewFuture,
-    SharedBookSet,
+    source_reference_evidence_health_key, AsyncJsonlRecorder, BackoffPolicy, BookSet,
+    DiscoveredMarket, HealthComponent, MarketSource, MarketWsProtocol, RecordingHook,
+    RedisAssetDelete, RedisAssetWrite, RedisCatalogDocument, RedisCatalogWrite, RedisEnqueueResult,
+    RedisHealthWrite, RedisPublishChange, RedisPublisher, RedisPublisherConfig,
+    RedisPublisherConfigError, RedisPublisherHandle, RedisReferenceEvidenceHealthWrite,
+    RedisReferenceEvidenceWrite, RedisRuntimeHealth, RedisViewClient, RedisViewError,
+    RedisViewFuture, ReferenceJournalHandle, SharedBookSet, SubscriptionDiff,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, BatchFinalizeOutcome, DirtyReason, SyncState,
@@ -138,6 +141,7 @@ fn install_both_books(books: &SharedBookSet) {
 fn test_config() -> RedisPublisherConfig {
     RedisPublisherConfig {
         source: "test-source".to_owned(),
+        producer_instance_id: "test-marketdata-1".to_owned(),
         channel_capacity: 4,
         coalesce_window: Duration::from_millis(30),
         top_ttl: Duration::from_secs(3),
@@ -163,10 +167,13 @@ struct FakeRedisState {
     asset_attempts: u64,
     health_attempts: u64,
     catalog_attempts: u64,
+    reference_evidence_health_attempts: u64,
     invalidations: u64,
     asset_writes: Vec<RedisAssetWrite>,
+    asset_deletes: Vec<RedisAssetDelete>,
     health_batches: Vec<Vec<RedisHealthWrite>>,
     catalog_writes: Vec<RedisCatalogWrite>,
+    reference_evidence_health_writes: Vec<RedisReferenceEvidenceHealthWrite>,
     snapshots: BTreeMap<String, String>,
 }
 
@@ -178,10 +185,13 @@ impl FakeRedisClient {
                 asset_attempts: 0,
                 health_attempts: 0,
                 catalog_attempts: 0,
+                reference_evidence_health_attempts: 0,
                 invalidations: 0,
                 asset_writes: Vec::new(),
+                asset_deletes: Vec::new(),
                 health_batches: Vec::new(),
                 catalog_writes: Vec::new(),
+                reference_evidence_health_writes: Vec::new(),
                 snapshots: BTreeMap::new(),
             })),
             changed: Arc::new(Notify::new()),
@@ -266,6 +276,23 @@ impl RedisViewClient for FakeRedisClient {
         })
     }
 
+    fn delete_asset<'a>(&'a self, delete: &'a RedisAssetDelete) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else {
+                    state.asset_deletes.push(delete.clone());
+                    state.snapshots.remove(&delete.snapshot_key);
+                    Ok(())
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
     fn write_health<'a>(&'a self, writes: &'a [RedisHealthWrite]) -> RedisViewFuture<'a> {
         Box::pin(async move {
             let result = {
@@ -292,6 +319,27 @@ impl RedisViewClient for FakeRedisClient {
                     Err(RedisViewError::new("fake Redis unavailable"))
                 } else {
                     state.catalog_writes.push(write.clone());
+                    Ok(())
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
+    fn write_reference_evidence_health<'a>(
+        &'a self,
+        write: &'a RedisReferenceEvidenceHealthWrite,
+    ) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                state.reference_evidence_health_attempts =
+                    state.reference_evidence_health_attempts.saturating_add(1);
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else {
+                    state.reference_evidence_health_writes.push(write.clone());
                     Ok(())
                 }
             };
@@ -332,6 +380,9 @@ struct BlockingRedisClient {
     block_next_asset_write: Arc<AtomicBool>,
     asset_write_blocked: Arc<Notify>,
     release_asset_write: Arc<Notify>,
+    block_next_asset_delete: Arc<AtomicBool>,
+    asset_delete_blocked: Arc<Notify>,
+    release_asset_delete: Arc<Notify>,
 }
 
 impl BlockingRedisClient {
@@ -341,6 +392,9 @@ impl BlockingRedisClient {
             block_next_asset_write: Arc::new(AtomicBool::new(false)),
             asset_write_blocked: Arc::new(Notify::new()),
             release_asset_write: Arc::new(Notify::new()),
+            block_next_asset_delete: Arc::new(AtomicBool::new(false)),
+            asset_delete_blocked: Arc::new(Notify::new()),
+            release_asset_delete: Arc::new(Notify::new()),
         }
     }
 
@@ -356,6 +410,20 @@ impl BlockingRedisClient {
 
     fn release_asset_write(&self) {
         self.release_asset_write.notify_one();
+    }
+
+    fn block_next_asset_delete(&self) {
+        self.block_next_asset_delete.store(true, Ordering::Release);
+    }
+
+    async fn wait_until_asset_delete_is_blocked(&self) {
+        timeout(Duration::from_secs(2), self.asset_delete_blocked.notified())
+            .await
+            .expect("publisher did not enter the blocked asset delete");
+    }
+
+    fn release_asset_delete(&self) {
+        self.release_asset_delete.notify_one();
     }
 }
 
@@ -374,8 +442,25 @@ impl RedisViewClient for BlockingRedisClient {
         self.inner.write_health(writes)
     }
 
+    fn delete_asset<'a>(&'a self, delete: &'a RedisAssetDelete) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            if self.block_next_asset_delete.swap(false, Ordering::AcqRel) {
+                self.asset_delete_blocked.notify_one();
+                self.release_asset_delete.notified().await;
+            }
+            self.inner.delete_asset(delete).await
+        })
+    }
+
     fn write_catalog<'a>(&'a self, write: &'a RedisCatalogWrite) -> RedisViewFuture<'a> {
         self.inner.write_catalog(write)
+    }
+
+    fn write_reference_evidence_health<'a>(
+        &'a self,
+        write: &'a RedisReferenceEvidenceHealthWrite,
+    ) -> RedisViewFuture<'a> {
+        self.inner.write_reference_evidence_health(write)
     }
 
     fn invalidate(&self) {
@@ -459,6 +544,37 @@ async fn source_catalog_is_published_on_startup_and_full_resync() {
     fake.wait_until(|state| state.catalog_writes.len() > baseline)
         .await;
     assert!(handle.metrics().catalog_writes_succeeded >= 2);
+    shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn retired_asset_immediately_deletes_top_snapshot_and_reference_evidence() {
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) =
+        RedisPublisher::spawn(fake.clone(), shared_books(), test_config()).unwrap();
+    fake.wait_until(|state| !state.asset_writes.is_empty())
+        .await;
+
+    let _ = handle.retire_asset(YES_ASSET);
+    fake.wait_until(|state| {
+        state
+            .asset_deletes
+            .iter()
+            .any(|delete| delete.top_key == asset_top_key(YES_ASSET))
+    })
+    .await;
+    let delete = fake
+        .lock()
+        .asset_deletes
+        .iter()
+        .find(|delete| delete.top_key == asset_top_key(YES_ASSET))
+        .cloned()
+        .unwrap();
+    assert_eq!(delete.snapshot_key, asset_snapshot_key(YES_ASSET));
+    assert_eq!(
+        delete.reference_evidence_key,
+        pm_marketdata::asset_reference_evidence_key(YES_ASSET)
+    );
     shutdown(handle, task).await;
 }
 
@@ -1254,7 +1370,8 @@ async fn redis_outage_does_not_block_or_change_book_application() {
     let fake = FakeRedisClient::new(false);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
 
-    fake.wait_until(|state| state.catalog_attempts >= 1).await;
+    fake.wait_until(|state| state.reference_evidence_health_attempts >= 1)
+        .await;
     let outcome = install_verified_snapshot(&books, YES_ASSET, "100", "0.4");
     assert!(matches!(
         outcome,
@@ -1286,7 +1403,8 @@ async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
     let fake = FakeRedisClient::new(false);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books, test_config()).unwrap();
 
-    fake.wait_until(|state| state.catalog_attempts >= 1).await;
+    fake.wait_until(|state| state.reference_evidence_health_attempts >= 1)
+        .await;
     wait_for_metric(&handle, |metrics| metrics.publish_failures >= 1).await;
     fake.set_available(true);
 
@@ -1311,6 +1429,158 @@ async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
     assert!(handle.metrics().full_resyncs_completed >= 1);
     assert_eq!(handle.metrics().recoveries_completed, 1);
     shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn redis_recovery_does_not_delete_readded_asset_with_stale_retirement_intent() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-readded-asset-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        32,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, recorder.status())
+            .await
+            .unwrap();
+
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+
+    let mut old_payload = serde_json::to_value(signed_snapshot(YES_ASSET, "100", "0.4")).unwrap();
+    old_payload
+        .as_object_mut()
+        .unwrap()
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    let old_receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            old_payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(old_payload, Some(old_receipt));
+
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::ZERO;
+    config.initial_backoff = Duration::from_secs(1);
+    config.max_backoff = Duration::from_secs(1);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+    protocol.set_redis_publisher(handle.clone());
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+
+    fake.set_available(false);
+    let failure_baseline = handle.metrics().publish_failures;
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    wait_for_metric(&handle, |metrics| {
+        metrics.publish_failures > failure_baseline
+    })
+    .await;
+
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            added: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    let mut new_payload = serde_json::to_value(signed_snapshot(YES_ASSET, "200", "0.45")).unwrap();
+    new_payload
+        .as_object_mut()
+        .unwrap()
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    let new_receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            2,
+            RecordingKind::WsEvent,
+            new_payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(new_payload, Some(new_receipt));
+
+    fake.set_available(true);
+    wait_for_metric(&handle, |metrics| metrics.recoveries_completed >= 1).await;
+    let top_key = asset_top_key(YES_ASSET);
+    fake.wait_until(|state| {
+        state.asset_writes.iter().any(|write| {
+            let top = parse_top(write);
+            write.top_key == top_key
+                && top["timestamp"] == "200"
+                && write.snapshot.is_some()
+                && matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+        })
+    })
+    .await;
+
+    {
+        let state = fake.lock();
+        let readded = state
+            .asset_writes
+            .iter()
+            .rev()
+            .find(|write| write.top_key == top_key && parse_top(write)["timestamp"] == "200")
+            .expect("re-added incarnation must be materialized");
+        let snapshot = readded
+            .snapshot
+            .as_ref()
+            .expect("re-added verified incarnation must retain its snapshot");
+        assert!(matches!(
+            readded.reference_evidence,
+            RedisReferenceEvidenceWrite::Set { .. }
+        ));
+        assert_eq!(
+            state.snapshots.get(&snapshot.key),
+            Some(&snapshot.json),
+            "stale retirement must not remove the new snapshot"
+        );
+        assert!(
+            state.asset_deletes.is_empty(),
+            "stale retirement must not delete the re-added top/snapshot/evidence keys"
+        );
+    }
+
+    drop(protocol);
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
 }
 
 #[tokio::test]
@@ -1542,6 +1812,542 @@ async fn health_heartbeats_use_legacy_source_scoped_keys_and_refresh_ttl() {
     shutdown(handle, task).await;
 }
 
+#[tokio::test]
+async fn reference_evidence_is_set_only_for_persisted_lineage_and_deleted_on_barrier() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-reference-evidence-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        16,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+            .await
+            .unwrap();
+
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let snapshot = signed_snapshot(YES_ASSET, "100", "0.4");
+    let mut payload = serde_json::to_value(&snapshot).unwrap();
+    payload
+        .as_object_mut()
+        .unwrap()
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let fake = FakeRedisClient::new(true);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
+    let top_key = asset_top_key(YES_ASSET);
+    fake.wait_until(|state| {
+        state.asset_writes.iter().any(|write| {
+            write.top_key == top_key
+                && matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+        })
+    })
+    .await;
+    let startup = fake.asset_writes_for(&top_key);
+    let latest = startup.last().unwrap();
+    let evidence_json = match &latest.reference_evidence {
+        RedisReferenceEvidenceWrite::Set { json, .. } => json,
+        RedisReferenceEvidenceWrite::Delete { .. } => panic!("complete evidence must be set"),
+    };
+    let evidence: Value = serde_json::from_str(evidence_json).unwrap();
+    assert_eq!(evidence["schema_version"], 1);
+    assert_eq!(evidence["view_version"], parse_top(latest)["view_version"]);
+    assert_eq!(evidence["producer_instance_id"], "test-marketdata-1");
+    assert_eq!(evidence["lineage"]["status"]["kind"], "complete");
+
+    let baseline = startup.len();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    fake.wait_until(|state| {
+        state
+            .asset_writes
+            .iter()
+            .filter(|write| write.top_key == top_key)
+            .count()
+            > baseline
+    })
+    .await;
+    let writes = fake.asset_writes_for(&top_key);
+    assert!(matches!(
+        writes.last().unwrap().reference_evidence,
+        RedisReferenceEvidenceWrite::Delete { .. }
+    ));
+
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn global_reference_gate_invalidates_before_per_asset_gap_sweep() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-reference-gate-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        32,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, recorder.status())
+            .await
+            .unwrap();
+
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    for (ordinal, (asset_id, bid)) in [(YES_ASSET, "0.4"), (NO_ASSET, "0.3")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut payload = serde_json::to_value(signed_snapshot(asset_id, "100", bid)).unwrap();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert("event_type".to_owned(), Value::String("book".to_owned()));
+        let receipt = recorder
+            .try_record_with_receipt(RecordingLine::new(
+                u64::try_from(ordinal + 1).unwrap(),
+                RecordingKind::WsEvent,
+                payload.clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+    }
+
+    let blocking = BlockingRedisClient::new();
+    let fake = blocking.inner.clone();
+    let mut config = test_config();
+    config.health_ttl = Duration::from_secs(1);
+    config.heartbeat_interval = Duration::from_millis(20);
+    let (handle, task) = RedisPublisher::spawn(blocking.clone(), books, config).unwrap();
+    protocol.set_redis_publisher(handle.clone());
+    fake.wait_until(|state| {
+        let gate_ready = state
+            .reference_evidence_health_writes
+            .last()
+            .is_some_and(|write| {
+                serde_json::from_str::<Value>(&write.json)
+                    .is_ok_and(|document| document["state"] == "ready")
+            });
+        let complete_assets = state
+            .asset_writes
+            .iter()
+            .filter(|write| {
+                matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+            })
+            .map(|write| write.top_key.clone())
+            .collect::<BTreeSet<_>>();
+        gate_ready
+            && complete_assets.contains(&asset_top_key(YES_ASSET))
+            && complete_assets.contains(&asset_top_key(NO_ASSET))
+    })
+    .await;
+    let initial_gate = fake
+        .lock()
+        .reference_evidence_health_writes
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        initial_gate.key,
+        source_reference_evidence_health_key("test-source")
+    );
+    let initial_gate: Value = serde_json::from_str(&initial_gate.json).unwrap();
+    let initial_gate_writes = fake.lock().reference_evidence_health_writes.len();
+    fake.wait_until(|state| {
+        state.reference_evidence_health_writes.len() > initial_gate_writes
+            && state
+                .reference_evidence_health_writes
+                .last()
+                .is_some_and(|write| {
+                    write.ttl_seconds == 1
+                        && serde_json::from_str::<Value>(&write.json).is_ok_and(|document| {
+                            document["state"] == "ready"
+                                && document["global_invalidation_epoch"]
+                                    == initial_gate["global_invalidation_epoch"]
+                        })
+                })
+    })
+    .await;
+
+    blocking.block_next_asset_write();
+    protocol.record_recording_failure();
+    blocking.wait_until_asset_write_is_blocked().await;
+    let invalid_gate = fake
+        .lock()
+        .reference_evidence_health_writes
+        .last()
+        .cloned()
+        .unwrap();
+    let invalid_gate: Value = serde_json::from_str(&invalid_gate.json).unwrap();
+    assert_eq!(invalid_gate["state"], "invalid");
+    assert!(
+        invalid_gate["global_invalidation_epoch"].as_u64()
+            > initial_gate["global_invalidation_epoch"].as_u64()
+    );
+
+    blocking.release_asset_write();
+    fake.wait_until(|state| {
+        state
+            .reference_evidence_health_writes
+            .last()
+            .is_some_and(|write| {
+                serde_json::from_str::<Value>(&write.json).is_ok_and(|document| {
+                    document["state"] == "ready"
+                        && document["global_invalidation_epoch"]
+                            == invalid_gate["global_invalidation_epoch"]
+                })
+            })
+            && [YES_ASSET, NO_ASSET].into_iter().all(|asset_id| {
+                state
+                    .asset_writes
+                    .iter()
+                    .rev()
+                    .find(|write| write.top_key == asset_top_key(asset_id))
+                    .is_some_and(|write| {
+                        matches!(
+                            write.reference_evidence,
+                            RedisReferenceEvidenceWrite::Delete { .. }
+                        )
+                    })
+            })
+    })
+    .await;
+
+    drop(protocol);
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn dedicated_retirement_survives_normal_backpressure_and_precedes_ready_gate() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-retirement-pressure-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        16,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+            .await
+            .unwrap();
+    let books = shared_books();
+    books.write().install_reference_journal(journal.clone());
+
+    let blocking = BlockingRedisClient::new();
+    let fake = blocking.inner.clone();
+    let mut config = test_config();
+    config.channel_capacity = 1;
+    config.coalesce_window = Duration::ZERO;
+    config.heartbeat_interval = Duration::from_secs(60);
+    let (handle, task) = RedisPublisher::spawn(blocking.clone(), books.clone(), config).unwrap();
+    fake.wait_until(|state| {
+        state
+            .reference_evidence_health_writes
+            .last()
+            .is_some_and(|write| {
+                serde_json::from_str::<Value>(&write.json)
+                    .is_ok_and(|document| document["state"] == "ready")
+            })
+    })
+    .await;
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+    let gate_baseline = fake.lock().reference_evidence_health_writes.len();
+    let completed_baseline = handle.metrics().full_resyncs_completed;
+
+    blocking.block_next_asset_write();
+    assert_ne!(handle.request_full_resync(), RedisEnqueueResult::Closed);
+    blocking.wait_until_asset_write_is_blocked().await;
+
+    books
+        .write()
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    assert_eq!(
+        handle.notify_asset(NO_ASSET, RedisPublishChange::StateChanged),
+        RedisEnqueueResult::Enqueued,
+        "the first stale normal intent must fill the bounded channel"
+    );
+    assert_eq!(
+        handle.report_health(
+            HealthComponent::MarketWs,
+            RedisRuntimeHealth::new("retirement_pressure"),
+        ),
+        RedisEnqueueResult::Coalesced,
+        "normal overflow must also be occupied while the writer is blocked"
+    );
+    assert_eq!(
+        handle.retire_asset(YES_ASSET),
+        RedisEnqueueResult::Enqueued,
+        "retirement must remain lossless while the bounded channel is full"
+    );
+    assert_eq!(
+        handle.notify_asset(YES_ASSET, RedisPublishChange::StateChanged),
+        RedisEnqueueResult::Coalesced,
+        "a newer post-removal normal intent must spill into overflow"
+    );
+    assert_eq!(
+        handle.request_full_resync(),
+        RedisEnqueueResult::FullResyncScheduled
+    );
+
+    blocking.block_next_asset_delete();
+    blocking.release_asset_write();
+    blocking.wait_until_asset_delete_is_blocked().await;
+    let gates_before_delete = fake.lock().reference_evidence_health_writes[gate_baseline..]
+        .iter()
+        .map(|write| {
+            serde_json::from_str::<Value>(&write.json).unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(gates_before_delete, ["invalid", "invalid"]);
+
+    blocking.release_asset_delete();
+    fake.wait_until(|state| {
+        state
+            .reference_evidence_health_writes
+            .last()
+            .is_some_and(|write| {
+                serde_json::from_str::<Value>(&write.json)
+                    .is_ok_and(|document| document["state"] == "ready")
+            })
+            && state
+                .asset_deletes
+                .iter()
+                .any(|delete| delete.top_key == asset_top_key(YES_ASSET))
+    })
+    .await;
+
+    {
+        let state = fake.lock();
+        let gate_states = state.reference_evidence_health_writes[gate_baseline..]
+            .iter()
+            .map(|write| {
+                serde_json::from_str::<Value>(&write.json).unwrap()["state"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(gate_states, ["invalid", "invalid", "ready"]);
+        let delete = state
+            .asset_deletes
+            .iter()
+            .find(|delete| delete.top_key == asset_top_key(YES_ASSET))
+            .expect("dedicated retirement must reach Redis before Ready");
+        assert_eq!(delete.snapshot_key, asset_snapshot_key(YES_ASSET));
+        assert_eq!(
+            delete.reference_evidence_key,
+            pm_marketdata::asset_reference_evidence_key(YES_ASSET)
+        );
+    }
+    assert_eq!(
+        handle.metrics().full_resyncs_completed,
+        completed_baseline + 1,
+        "only the stable replacement sweep may be counted as complete"
+    );
+
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_sweep_force_full_resync_never_reopens_old_gate() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-mid-sweep-gate-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        16,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 16, recorder.status())
+            .await
+            .unwrap();
+    let books = shared_books();
+    books.write().install_reference_journal(journal.clone());
+
+    let blocking = BlockingRedisClient::new();
+    let fake = blocking.inner.clone();
+    let mut config = test_config();
+    config.heartbeat_interval = Duration::from_secs(60);
+    let (handle, task) = RedisPublisher::spawn(blocking.clone(), books, config).unwrap();
+    fake.wait_until(|state| {
+        state
+            .reference_evidence_health_writes
+            .last()
+            .is_some_and(|write| {
+                serde_json::from_str::<Value>(&write.json)
+                    .is_ok_and(|document| document["state"] == "ready")
+            })
+    })
+    .await;
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 1).await;
+    let gate_baseline = fake.lock().reference_evidence_health_writes.len();
+    let completed_baseline = handle.metrics().full_resyncs_completed;
+
+    blocking.block_next_asset_write();
+    assert_ne!(handle.request_full_resync(), RedisEnqueueResult::Closed);
+    blocking.wait_until_asset_write_is_blocked().await;
+    assert_ne!(handle.request_full_resync(), RedisEnqueueResult::Closed);
+    assert_ne!(
+        handle.report_health(
+            HealthComponent::MarketWs,
+            RedisRuntimeHealth::new("mid_sweep_followup"),
+        ),
+        RedisEnqueueResult::Closed
+    );
+    blocking.release_asset_write();
+
+    fake.wait_until(|state| {
+        state.health_batches.iter().any(|batch| {
+            batch.iter().any(|write| {
+                write.key.ends_with(":market_ws")
+                    && write.fields.get("state").map(String::as_str) == Some("mid_sweep_followup")
+            })
+        })
+    })
+    .await;
+
+    let gate_states = fake.lock().reference_evidence_health_writes[gate_baseline..]
+        .iter()
+        .map(|write| {
+            serde_json::from_str::<Value>(&write.json).unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(gate_states, ["invalid", "invalid", "ready"]);
+    assert_eq!(
+        handle.metrics().full_resyncs_completed,
+        completed_baseline + 1,
+        "only the stable replacement sweep may be counted as complete"
+    );
+
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
 #[cfg(feature = "redis-integration")]
 #[tokio::test]
 #[ignore = "requires PM_TEST_REDIS_URL and an explicitly provisioned Redis"]
@@ -1555,6 +2361,9 @@ async fn optional_real_redis_pipeline_smoke_test() {
         top_json: r#"{"schema_version":2,"sync_state":"Dirty"}"#.to_owned(),
         top_ttl_seconds: Some(180),
         snapshot: None,
+        reference_evidence: RedisReferenceEvidenceWrite::Delete {
+            key: pm_marketdata::asset_reference_evidence_key("integration-test"),
+        },
     };
     client
         .write_asset(&write)

@@ -8,14 +8,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use pm_marketdata::{
-    discover_markets, init_tracing, parse_gamma_page, run_periodic_metrics_summary,
-    AsyncJsonlRecorder, BackoffPolicy, BookSet, ClobRestClient, ConnectionHealth, DaemonConfig,
-    DiscoveryHealth, DiscoveryRunner, DiscoveryUpdate, GammaClient, MarketSource, MarketWsClient,
-    MetricsRegistry, NoopLatencyObserver, NoopRecordingHook, RedisEnqueueResult,
-    RedisMaterializedViewClient, RedisPublisher, RedisPublisherHandle, RedisPublisherReport,
-    RestAuditRecoveryChannels, RestAuditReport, RestAuditWorker, RestRequestPacer, ResyncRunReport,
-    ResyncWorker, RunnerError, RuntimeHealthSnapshot, TargetRefreshReport, TargetRefreshWorker,
-    TungsteniteTransport, WsCommand, WsRunError, WsTargetSnapshotClient,
+    discover_markets, init_tracing, new_evidence_run_id, parse_gamma_page,
+    run_periodic_metrics_summary, AsyncJsonlRecorder, BackoffPolicy, BookSet, ClobRestClient,
+    ConnectionHealth, DaemonConfig, DiscoveryHealth, DiscoveryRunner, DiscoveryUpdate, GammaClient,
+    MarketSource, MarketWsClient, MetricsRegistry, NoopLatencyObserver, NoopRecordingHook,
+    RedisEnqueueResult, RedisMaterializedViewClient, RedisPublisher, RedisPublisherHandle,
+    RedisPublisherReport, ReferenceJournalHandle, RestAuditRecoveryChannels, RestAuditReport,
+    RestAuditWorker, RestRequestPacer, ResyncRunReport, ResyncWorker, RunnerError,
+    RuntimeHealthSnapshot, TargetRefreshReport, TargetRefreshWorker, TungsteniteTransport,
+    WsCommand, WsRunError, WsTargetSnapshotClient,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -267,13 +268,33 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         .transpose()?;
 
     tokio::fs::create_dir_all(&config.recording_dir).await?;
+    let producer_instance_id = new_evidence_run_id()?;
     let recording_path = config.recording_path();
-    let (recorder, recorder_writer) = AsyncJsonlRecorder::create_rotating(
+    let (recorder, recorder_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
         &recording_path,
         config.recording_queue_capacity,
         config.recording_rotation_bytes,
+        producer_instance_id.clone(),
     )
     .await?;
+    let reference_journal_path = config.reference_journal_path();
+    let (reference_journal, reference_journal_writer) = match ReferenceJournalHandle::create(
+        &reference_journal_path,
+        config.recording_queue_capacity,
+        recorder.status(),
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(error) => {
+            return fail_after_recorder_setup(
+                recorder,
+                recorder_writer,
+                format!("failed to create reference journal: {error}"),
+            )
+            .await;
+        }
+    };
 
     let (resync_sender, resync_receiver) = mpsc::unbounded_channel();
     let (ws_health_sender, ws_health_receiver) = watch::channel(initial_ws_health());
@@ -289,7 +310,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             .with_metrics(metrics.clone())
             .with_health_sender(ws_health_sender),
         Err(error) => {
-            return fail_after_recorder_setup(
+            return fail_after_evidence_setup(
+                reference_journal,
+                reference_journal_writer,
                 recorder,
                 recorder_writer,
                 format!("failed to construct market WebSocket client: {error}"),
@@ -297,23 +320,30 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             .await;
         }
     };
+    ws_client
+        .protocol_mut()
+        .install_reference_journal(reference_journal.clone());
     let shared_books = ws_client.protocol().shared_books();
     let shared_connection_state = ws_client.protocol().shared_connection_state();
     let (ws_command_sender, mut ws_command_receiver) = mpsc::channel(32);
     let (target_refresh_sender, target_refresh_receiver) = mpsc::channel(32);
 
+    let mut redis_publisher_config = config.redis_publisher_config();
+    redis_publisher_config.producer_instance_id = producer_instance_id;
     let (mut publisher_handle, mut publisher_task) = match redis_client {
         Some(client) => {
             match RedisPublisher::spawn_with_metrics(
                 client,
                 shared_books.clone(),
-                config.redis_publisher_config(),
+                redis_publisher_config,
                 metrics.clone(),
             ) {
                 Ok((handle, task)) => (Some(handle), Some(task)),
                 Err(error) => {
                     drop(ws_client);
-                    return fail_after_recorder_setup(
+                    return fail_after_evidence_setup(
+                        reference_journal,
+                        reference_journal_writer,
                         recorder,
                         recorder_writer,
                         format!("failed to construct Redis publisher: {error}"),
@@ -357,7 +387,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             if let Some(task) = publisher_task.take() {
                 let _ = task.await;
             }
-            return fail_after_recorder_setup(
+            return fail_after_evidence_setup(
+                reference_journal,
+                reference_journal_writer,
                 recorder,
                 recorder_writer,
                 format!("failed to construct resync worker: {error}"),
@@ -385,7 +417,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             if let Some(task) = publisher_task.take() {
                 let _ = task.await;
             }
-            return fail_after_recorder_setup(
+            return fail_after_evidence_setup(
+                reference_journal,
+                reference_journal_writer,
                 recorder,
                 recorder_writer,
                 format!("failed to construct REST audit worker: {error}"),
@@ -426,6 +460,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         source = config.source.as_str(),
         event_type = "started",
         recording_path = %recording_path.display(),
+        reference_journal_path = %reference_journal_path.display(),
         redis_enabled = publisher_handle.is_some(),
         "pm-marketdata daemon started"
     );
@@ -623,7 +658,19 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         publisher_handle.as_ref(),
     );
 
-    // 6. Every recorder clone is now gone; await both the writer task and its final flush.
+    // 6. No mutation producer remains; close and flush the causal journal.
+    if let Err(error) = reference_journal.shutdown().await {
+        errors.push(format!("reference journal shutdown failed: {error}"));
+    }
+    match reference_journal_writer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => errors.push(format!(
+            "reference journal writer failed during final write or flush: {error}"
+        )),
+        Err(error) => errors.push(format!("reference journal writer task failed: {error}")),
+    }
+
+    // 7. Every raw recorder clone is now gone; await its writer and final flush.
     match recorder_writer.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => errors.push(format!(
@@ -632,7 +679,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         Err(error) => errors.push(format!("recorder writer task failed: {error}")),
     }
 
-    // 7. Dropping the last publisher handle closes its channel; join its final drain/report.
+    // 8. Dropping the last publisher handle closes its channel; join its final drain/report.
     drop(publisher_handle.take());
     if let Some(task) = publisher_task.take() {
         match task.await {
@@ -661,6 +708,37 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
             errors.join("; ")
         )))
     }
+}
+
+async fn fail_after_evidence_setup<T>(
+    journal: ReferenceJournalHandle,
+    journal_writer: JoinHandle<io::Result<()>>,
+    recorder: AsyncJsonlRecorder,
+    recorder_writer: JoinHandle<io::Result<()>>,
+    primary_error: String,
+) -> Result<T, BoxError> {
+    let mut messages = vec![primary_error];
+    if let Err(error) = journal.shutdown().await {
+        messages.push(format!("reference journal shutdown also failed: {error}"));
+    }
+    match journal_writer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => messages.push(format!(
+            "reference journal final write or flush also failed: {error}"
+        )),
+        Err(error) => messages.push(format!("reference journal task also failed: {error}")),
+    }
+    drop(recorder);
+    match recorder_writer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            messages.push(format!(
+                "recorder final write or flush also failed: {error}"
+            ));
+        }
+        Err(error) => messages.push(format!("recorder writer task also failed: {error}")),
+    }
+    Err(boxed_error(messages.join("; ")))
 }
 
 async fn fail_after_recorder_setup<T>(

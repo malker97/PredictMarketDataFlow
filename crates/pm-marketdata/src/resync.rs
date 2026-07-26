@@ -10,8 +10,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
 use pm_orderbook::{
-    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, SyncState,
-    SyncStateKind,
+    generate_orderbook_summary_hash, ApplyOutcome, ApplyRejection, DirtyReason, OrderBook,
+    SyncState, SyncStateKind,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -20,6 +20,10 @@ use tokio::time::{sleep, sleep_until, Instant};
 
 use crate::metrics::{Counter, MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
+use crate::reference_evidence::{
+    ReferenceBookState, ReferenceDisposition, ReferenceMutationSource, ReferenceTransition,
+    RestCausalContext,
+};
 use crate::target_refresh::DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN;
 use crate::ws::{
     NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet, SharedConnectionState,
@@ -860,21 +864,32 @@ where
             let RestBookPayload { snapshot, raw } = payload;
             let mut recording = self.recording.clone();
             let line = RecordingLine::new(receive_timestamp_us(), RecordingKind::RestBook, raw);
-            if let Err(error) = recording.try_record(line) {
-                result.recording_failures = result.recording_failures.saturating_add(1);
-                self.metrics.increment(Counter::ResyncRecordingFailures);
-                self.metrics.record_recording_error(error);
-                tracing::warn!(
-                    component = "recorder",
-                    source = "clob_rest",
-                    event_type = "recording_hook_failure",
-                    asset_id = %request.asset_id,
-                    market = %request.market,
-                    attempt,
-                    error = %error,
-                    "REST book recording hook failed"
-                );
-            }
+            let raw_receipt = match recording.try_record_with_receipt(line) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    result.recording_failures = result.recording_failures.saturating_add(1);
+                    self.metrics.increment(Counter::ResyncRecordingFailures);
+                    self.metrics.record_recording_error(error);
+                    self.books.write().record_reference_barriers_for_all(
+                        ReferenceMutationSource::RestResync,
+                        "rest_resync_recording_gap",
+                    );
+                    if let Some(publisher) = &self.redis_publisher {
+                        let _ = publisher.request_full_resync();
+                    }
+                    tracing::warn!(
+                        component = "recorder",
+                        source = "clob_rest",
+                        event_type = "recording_hook_failure",
+                        asset_id = %request.asset_id,
+                        market = %request.market,
+                        attempt,
+                        error = %error,
+                        "REST book recording hook failed"
+                    );
+                    None
+                }
+            };
 
             if snapshot.asset_id != request.asset_id || snapshot.market != request.market {
                 every_attempt_was_reconnect_candidate = false;
@@ -897,7 +912,11 @@ where
                 continue;
             }
 
-            match self.complete_attempt(&request, &snapshot, connection_generation) {
+            let context = raw_receipt.map(|raw| RestCausalContext {
+                raw,
+                connection_generation,
+            });
+            match self.complete_attempt(&request, &snapshot, connection_generation, context) {
                 CompleteAttempt::Synced => {
                     result.outcome = ResyncAssetOutcome::Synced {
                         asset_id: request.asset_id,
@@ -1004,47 +1023,61 @@ where
         }
         let connection_generation = connection.generation;
         let mut books = self.books.write();
-        let Some(book) = books.get_mut(&request.asset_id) else {
-            return BeginAttempt::MissingAsset;
-        };
-        if book.market() != request.market {
-            return BeginAttempt::StaleRequest;
-        }
-        match book.sync_state().kind() {
-            SyncStateKind::Synced => return BeginAttempt::AlreadySynced,
-            SyncStateKind::Pending => return BeginAttempt::PendingHandoff,
-            SyncStateKind::Dirty => {}
-            SyncStateKind::Resyncing => {
-                // T2.2 normally emits requests only after marking Dirty. Recover conservatively
-                // from a stale in-progress state so this worker still executes the full loop.
+        let (result, state_before, state_after) = {
+            let Some(book) = books.get_mut(&request.asset_id) else {
+                return BeginAttempt::MissingAsset;
+            };
+            if book.market() != request.market {
+                return BeginAttempt::StaleRequest;
+            }
+            let state_before = ReferenceBookState::capture(book);
+            match book.sync_state().kind() {
+                SyncStateKind::Synced => return BeginAttempt::AlreadySynced,
+                SyncStateKind::Pending => return BeginAttempt::PendingHandoff,
+                SyncStateKind::Dirty => {}
+                SyncStateKind::Resyncing => {
+                    // T2.2 normally emits requests only after marking Dirty. Recover conservatively
+                    // from a stale in-progress state so this worker still executes the full loop.
+                    book.mark_dirty(DirtyReason::ExternalMark);
+                }
+            }
+            let epoch = book
+                .resync_observed_watermark()
+                .or_else(|| book.timestamp())
+                .unwrap_or_default()
+                .to_owned();
+            if let Err(error) = book.begin_resync(epoch) {
                 book.mark_dirty(DirtyReason::ExternalMark);
+                tracing::warn!(
+                    component = "resync",
+                    source = "clob_rest",
+                    event_type = "begin_resync_failed",
+                    asset_id = %request.asset_id,
+                    market = %request.market,
+                    error = %error,
+                    "failed to begin REST book resync"
+                );
             }
-        }
-        let epoch = book
-            .resync_observed_watermark()
-            .or_else(|| book.timestamp())
-            .unwrap_or_default()
-            .to_owned();
-        if let Err(error) = book.begin_resync(epoch) {
-            book.mark_dirty(DirtyReason::ExternalMark);
-            tracing::warn!(
-                component = "resync",
-                source = "clob_rest",
-                event_type = "begin_resync_failed",
-                asset_id = %request.asset_id,
-                market = %request.market,
-                error = %error,
-                "failed to begin REST book resync"
-            );
-        }
-        if book.sync_state().kind() == SyncStateKind::Resyncing {
+            let result = if book.sync_state().kind() == SyncStateKind::Resyncing {
+                BeginAttempt::Ready {
+                    connection_generation,
+                }
+            } else {
+                BeginAttempt::StaleRequest
+            };
+            (result, state_before, ReferenceBookState::capture(book))
+        };
+        books.record_reference_barrier(
+            &request.asset_id,
+            ReferenceMutationSource::RestResync,
+            state_before,
+            state_after,
+            "rest_resync_begin",
+        );
+        if matches!(result, BeginAttempt::Ready { .. }) {
             self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
-            BeginAttempt::Ready {
-                connection_generation,
-            }
-        } else {
-            BeginAttempt::StaleRequest
         }
+        result
     }
 
     fn complete_attempt(
@@ -1052,7 +1085,10 @@ where
         request: &ResyncRequest,
         snapshot: &OrderBookResponse,
         connection_generation: u64,
+        context: Option<RestCausalContext>,
     ) -> CompleteAttempt {
+        let isolated_root = OrderBook::from_book_snapshot(snapshot);
+        let isolated_root_verified = isolated_root.verified_view().is_ok();
         let connection = self.connection_state.read();
         if !connection.permits_recovery() || connection.generation != connection_generation {
             return CompleteAttempt::Superseded {
@@ -1085,6 +1121,7 @@ where
             }
             SyncStateKind::Resyncing => {}
         }
+        let state_before = ReferenceBookState::capture(book);
         let counters_before = book.counters().clone();
         let result = match book.complete_resync(snapshot) {
             Ok(ApplyOutcome::Applied { verified: true, .. })
@@ -1220,6 +1257,38 @@ where
         };
         self.metrics
             .record_orderbook_delta(&counters_before, book.counters());
+        let state_after = ReferenceBookState::capture(book);
+        let root_replay_equivalent =
+            isolated_root_verified && isolated_root.reference_replay_equivalent(book);
+        let verified_root = matches!(result, CompleteAttempt::Synced)
+            && context.is_some()
+            && state_after.is_verified()
+            && root_replay_equivalent;
+        let missing_raw_context = context.is_none();
+        books.record_reference_ws_mutation(
+            &request.asset_id,
+            ReferenceTransition {
+                source: ReferenceMutationSource::RestResync,
+                disposition: if verified_root {
+                    ReferenceDisposition::VerifiedRoot
+                } else {
+                    ReferenceDisposition::Barrier
+                },
+                connection_generation: Some(connection_generation),
+                context: context.map(Into::into),
+                before: state_before,
+                after: state_after,
+                barrier_reason: (!verified_root).then(|| {
+                    if missing_raw_context {
+                        "rest_resync_missing_raw_context".to_owned()
+                    } else if !root_replay_equivalent {
+                        "rest_resync_not_self_contained".to_owned()
+                    } else {
+                        "rest_resync_did_not_establish_verified_root".to_owned()
+                    }
+                }),
+            },
+        );
         drop(books);
         self.notify_asset(&request.asset_id, RedisPublishChange::BookChanged);
         result
@@ -1282,6 +1351,7 @@ where
                 asset_id: request.asset_id.clone(),
             });
         }
+        let mut reference_transition = None;
         let outcome = match book.sync_state().kind() {
             SyncStateKind::Synced => Some(ResyncAssetOutcome::AlreadySynced {
                 asset_id: request.asset_id.clone(),
@@ -1291,10 +1361,21 @@ where
                 attempts,
             }),
             SyncStateKind::Dirty | SyncStateKind::Resyncing => {
+                let before = ReferenceBookState::capture(book);
                 book.mark_dirty(DirtyReason::ExternalMark);
+                reference_transition = Some((before, ReferenceBookState::capture(book)));
                 None
             }
         };
+        if let Some((before, after)) = reference_transition {
+            books.record_reference_barrier(
+                &request.asset_id,
+                ReferenceMutationSource::RestResync,
+                before,
+                after,
+                "rest_resync_round_exhausted",
+            );
+        }
         drop(books);
         if outcome.is_none() {
             self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
@@ -1305,6 +1386,7 @@ where
     fn ensure_dirty(&self, request: &ResyncRequest) {
         let mut books = self.books.write();
         let mut publish = false;
+        let mut reference_transition = None;
         if let Some(book) = books.get_mut(&request.asset_id) {
             if book.market() == request.market
                 && matches!(
@@ -1312,9 +1394,20 @@ where
                     SyncStateKind::Dirty | SyncStateKind::Resyncing
                 )
             {
+                let before = ReferenceBookState::capture(book);
                 book.mark_dirty(DirtyReason::ExternalMark);
+                reference_transition = Some((before, ReferenceBookState::capture(book)));
                 publish = true;
             }
+        }
+        if let Some((before, after)) = reference_transition {
+            books.record_reference_barrier(
+                &request.asset_id,
+                ReferenceMutationSource::RestResync,
+                before,
+                after,
+                "rest_resync_ensure_dirty",
+            );
         }
         drop(books);
         if publish {

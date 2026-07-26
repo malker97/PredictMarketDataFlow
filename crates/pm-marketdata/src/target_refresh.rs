@@ -18,6 +18,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::metrics::{MetricsHandle, MetricsRegistry};
 use crate::redis::{RedisPublishChange, RedisPublisherHandle};
+use crate::reference_evidence::{ReferenceBookState, ReferenceMutationSource};
 use crate::ws::{
     initial_subscription_message, SharedBookSet, SharedConnectionState, SubscriptionOptions,
     TargetRefreshRequest, DEFAULT_MARKET_WS_ENDPOINT,
@@ -522,11 +523,20 @@ fn commit_snapshot(
         return CommitOutcome::Stale;
     }
 
+    let state_before = ReferenceBookState::capture(book);
     let counters_before = book.counters().clone();
     let result = book.complete_ws_session_snapshot(snapshot);
     metrics.record_orderbook_delta(&counters_before, book.counters());
     let succeeded = matches!(result, Ok(ApplyOutcome::Applied { verified: true, .. }))
         && book.sync_state().kind() == SyncStateKind::Synced;
+    let state_after = ReferenceBookState::capture(book);
+    books.record_reference_barrier(
+        &request.asset_id,
+        ReferenceMutationSource::TargetRefresh,
+        state_before,
+        state_after,
+        "isolated_target_refresh_commit",
+    );
     drop(books);
     drop(connection);
 

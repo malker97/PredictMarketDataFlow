@@ -5,6 +5,12 @@ use pm_orderbook::{DirtyReason, OrderBook};
 use thiserror::Error;
 
 use crate::discovery::{DiscoveredMarket, SubscriptionDiff, SubscriptionSet};
+use crate::reference_evidence::{
+    ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
+    ReferenceJournalHandle, ReferenceJournalRecord, ReferenceLineageDescriptor,
+    ReferenceLineageStatus, ReferenceMutationSource, ReferenceTransition,
+    REFERENCE_EVIDENCE_SCHEMA_VERSION,
+};
 
 /// A validated change to the asset ids represented by a [`BookSet`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,6 +72,15 @@ pub enum BookSetError {
 pub struct BookSet {
     books: BTreeMap<String, OrderBook>,
     markets: BTreeMap<String, DiscoveredMarket>,
+    reference_evidence: ReferenceEvidenceStore,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReferenceEvidenceStore {
+    journal: Option<ReferenceJournalHandle>,
+    next_causal_seq: u64,
+    global_invalidation_epoch: u64,
+    lineages: BTreeMap<String, ReferenceLineageDescriptor>,
 }
 
 /// Cloneable, synchronized access to the one live [`BookSet`] shared by WS and REST resync.
@@ -111,10 +126,11 @@ impl From<BookSet> for SharedBookSet {
 impl BookSet {
     /// Creates an empty collection.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             books: BTreeMap::new(),
             markets: BTreeMap::new(),
+            reference_evidence: ReferenceEvidenceStore::default(),
         }
     }
 
@@ -160,7 +176,287 @@ impl BookSet {
                 books.insert(asset_id.to_owned(), book);
             }
         }
-        Ok(Self { books, markets })
+        Ok(Self {
+            books,
+            markets,
+            reference_evidence: ReferenceEvidenceStore::default(),
+        })
+    }
+
+    /// Installs the companion causal journal before live mutations begin.
+    pub fn install_reference_journal(&mut self, journal: ReferenceJournalHandle) {
+        let run_id = journal.run_id().to_owned();
+        self.reference_evidence.journal = Some(journal);
+        self.reference_evidence.next_causal_seq = 0;
+        self.reference_evidence.global_invalidation_epoch = 0;
+        self.reference_evidence.lineages = self
+            .books
+            .keys()
+            .map(|asset_id| {
+                (
+                    asset_id.clone(),
+                    ReferenceLineageDescriptor::incomplete(
+                        run_id.clone(),
+                        "awaiting_verified_ws_root",
+                    ),
+                )
+            })
+            .collect();
+    }
+
+    /// Returns one atomic evidence snapshot for Redis publication.
+    #[must_use]
+    pub fn reference_evidence(&self, asset_id: &str) -> Option<ReferenceAssetEvidence> {
+        let journal = self.reference_evidence.journal.as_ref()?;
+        let lineage = self.reference_evidence.lineages.get(asset_id)?.clone();
+        Some(ReferenceAssetEvidence {
+            global_invalidation_epoch: self.reference_evidence.global_invalidation_epoch,
+            lineage,
+            journal: journal.checkpoint(),
+        })
+    }
+
+    /// Monotonic latch changed whenever one journal gap invalidates all assets or a lifecycle
+    /// boundary deliberately installs all-asset barriers. Redis uses it to force a full DEL
+    /// sweep instead of waiting for each otherwise-idle asset to emit a new publication intent.
+    #[must_use]
+    pub(crate) fn reference_global_invalidation_epoch(&self) -> u64 {
+        self.reference_evidence.global_invalidation_epoch
+    }
+
+    /// Whether both append-only evidence writers are currently able to extend a proof.
+    #[must_use]
+    pub(crate) fn reference_writers_healthy(&self) -> Option<bool> {
+        let checkpoint = self.reference_evidence.journal.as_ref()?.checkpoint();
+        Some(checkpoint.writer_alive && checkpoint.raw.writer_alive)
+    }
+
+    /// Latest process-wide raw-recording gap epoch, used as a publisher safety latch.
+    #[must_use]
+    pub(crate) fn reference_raw_gap_epoch(&self) -> Option<u64> {
+        Some(
+            self.reference_evidence
+                .journal
+                .as_ref()?
+                .checkpoint()
+                .raw
+                .gap_epoch,
+        )
+    }
+
+    pub(crate) fn reference_evidence_failure_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(
+            self.reference_evidence
+                .journal
+                .as_ref()?
+                .evidence_failure_notify(),
+        )
+    }
+
+    /// Records one WS mutation while this `BookSet` remains protected by its write lock.
+    pub fn record_reference_ws_mutation(
+        &mut self,
+        asset_id: &str,
+        transition: ReferenceTransition,
+    ) {
+        let ReferenceTransition {
+            source,
+            disposition,
+            connection_generation,
+            context,
+            before,
+            after,
+            barrier_reason,
+        } = transition;
+        let Some(journal) = self.reference_evidence.journal.clone() else {
+            return;
+        };
+        let causal_seq = self.reference_evidence.next_causal_seq.saturating_add(1);
+        self.reference_evidence.next_causal_seq = causal_seq;
+        let condition_id = self
+            .books
+            .get(asset_id)
+            .map(|book| book.market().to_owned())
+            .unwrap_or_default();
+        let connection_generation = connection_generation.or_else(|| {
+            context
+                .as_ref()
+                .map(ReferenceCausalContext::connection_generation)
+        });
+        let record = ReferenceJournalRecord {
+            schema_version: REFERENCE_EVIDENCE_SCHEMA_VERSION,
+            run_id: journal.run_id().to_owned(),
+            causal_seq,
+            asset_id: asset_id.to_owned(),
+            condition_id,
+            source,
+            disposition,
+            connection_generation,
+            context: context.clone(),
+            before: before.clone(),
+            after: after.clone(),
+            barrier_reason: barrier_reason.clone(),
+        };
+        if let Err(error) = journal.try_record(record) {
+            let reason = match error {
+                crate::reference_evidence::ReferenceJournalError::QueueFull => "journal_queue_full",
+                crate::reference_evidence::ReferenceJournalError::WriterClosed => {
+                    "journal_writer_closed"
+                }
+            };
+            for lineage in self.reference_evidence.lineages.values_mut() {
+                *lineage = ReferenceLineageDescriptor::incomplete(journal.run_id(), reason);
+            }
+            self.bump_reference_global_invalidation_epoch();
+            tracing::error!(
+                component = "reference_journal",
+                source = "pm_marketdata",
+                event_type = reason,
+                asset_id,
+                causal_seq,
+                "causal journal gap invalidated every reference lineage"
+            );
+            return;
+        }
+
+        if disposition == ReferenceDisposition::VerifiedRoot {
+            let Some(context) = context else {
+                self.invalidate_reference_lineage(
+                    asset_id,
+                    journal.run_id(),
+                    "verified_root_missing_raw_context",
+                );
+                return;
+            };
+            if context.raw().run_id != journal.run_id() || !after.is_verified() {
+                self.invalidate_reference_lineage(
+                    asset_id,
+                    journal.run_id(),
+                    "verified_root_identity_or_hash_invalid",
+                );
+                return;
+            }
+            self.reference_evidence.lineages.insert(
+                asset_id.to_owned(),
+                ReferenceLineageDescriptor {
+                    status: ReferenceLineageStatus::Complete,
+                    lineage_truncated: false,
+                    run_id: journal.run_id().to_owned(),
+                    connection_generation: Some(context.connection_generation()),
+                    root_causal_seq: Some(causal_seq),
+                    tail_causal_seq: Some(causal_seq),
+                    root_raw_record_id: Some(context.raw().raw_record_id),
+                    tail_raw_record_id: Some(context.raw().raw_record_id),
+                    max_raw_record_id: Some(context.raw().raw_record_id),
+                    raw_gap_epoch: Some(context.raw().gap_epoch),
+                    root_state: Some(after.clone()),
+                    tail_state: Some(after),
+                },
+            );
+            return;
+        }
+
+        if disposition == ReferenceDisposition::Barrier || barrier_reason.is_some() {
+            self.invalidate_reference_lineage(
+                asset_id,
+                journal.run_id(),
+                barrier_reason.as_deref().unwrap_or("explicit_barrier"),
+            );
+            return;
+        }
+
+        let Some(lineage) = self.reference_evidence.lineages.get_mut(asset_id) else {
+            return;
+        };
+        let context_is_compatible = context.as_ref().is_some_and(|context| {
+            context.raw().run_id == lineage.run_id
+                && Some(context.connection_generation()) == lineage.connection_generation
+                && Some(context.raw().gap_epoch) == lineage.raw_gap_epoch
+        });
+        let deterministic_quiet_finalize = source == ReferenceMutationSource::WsQuietFinalize
+            && context.is_none()
+            && lineage.is_complete()
+            && connection_generation == lineage.connection_generation;
+        if !lineage.is_complete() || (!context_is_compatible && !deterministic_quiet_finalize) {
+            *lineage = ReferenceLineageDescriptor::incomplete(
+                journal.run_id(),
+                "mutation_without_compatible_complete_lineage",
+            );
+            return;
+        }
+        if lineage.tail_state.as_ref() != Some(&before) {
+            *lineage = ReferenceLineageDescriptor::incomplete(
+                journal.run_id(),
+                "mutation_before_state_did_not_match_lineage_tail",
+            );
+            return;
+        }
+        lineage.tail_causal_seq = Some(causal_seq);
+        if let Some(context) = context {
+            lineage.tail_raw_record_id = Some(context.raw().raw_record_id);
+            lineage.max_raw_record_id = Some(
+                lineage
+                    .max_raw_record_id
+                    .unwrap_or_default()
+                    .max(context.raw().raw_record_id),
+            );
+        }
+        lineage.tail_state = Some(after);
+    }
+
+    /// Writes an explicit fail-closed barrier for one mapped asset.
+    pub fn record_reference_barrier(
+        &mut self,
+        asset_id: &str,
+        source: ReferenceMutationSource,
+        before: ReferenceBookState,
+        after: ReferenceBookState,
+        reason: impl Into<String>,
+    ) {
+        let reason = reason.into();
+        self.record_reference_ws_mutation(
+            asset_id,
+            ReferenceTransition {
+                source,
+                disposition: ReferenceDisposition::Barrier,
+                connection_generation: None,
+                context: None,
+                before,
+                after,
+                barrier_reason: Some(reason),
+            },
+        );
+    }
+
+    /// Invalidates every mapped asset without changing order-book state.
+    pub fn record_reference_barriers_for_all(
+        &mut self,
+        source: ReferenceMutationSource,
+        reason: &str,
+    ) {
+        self.bump_reference_global_invalidation_epoch();
+        let states = self
+            .books
+            .iter()
+            .map(|(asset_id, book)| (asset_id.clone(), ReferenceBookState::capture(book)))
+            .collect::<Vec<_>>();
+        for (asset_id, state) in states {
+            self.record_reference_barrier(&asset_id, source, state.clone(), state, reason);
+        }
+    }
+
+    fn invalidate_reference_lineage(&mut self, asset_id: &str, run_id: &str, reason: &str) {
+        self.reference_evidence.lineages.insert(
+            asset_id.to_owned(),
+            ReferenceLineageDescriptor::incomplete(run_id.to_owned(), reason.to_owned()),
+        );
+    }
+
+    fn bump_reference_global_invalidation_epoch(&mut self) {
+        self.reference_evidence.global_invalidation_epoch = self
+            .reference_evidence
+            .global_invalidation_epoch
+            .saturating_add(1);
     }
 
     /// Number of asset books.
@@ -242,6 +538,34 @@ impl BookSet {
         affected
     }
 
+    /// Marks every book dirty and atomically records a reference-lineage barrier per asset.
+    pub fn mark_all_dirty_after_continuity_gap_with_reference(
+        &mut self,
+        reason: DirtyReason,
+        source: ReferenceMutationSource,
+        barrier_reason: &str,
+    ) -> Vec<String> {
+        let before = self
+            .books
+            .iter()
+            .map(|(asset_id, book)| (asset_id.clone(), ReferenceBookState::capture(book)))
+            .collect::<BTreeMap<_, _>>();
+        let affected = self.mark_all_dirty_after_continuity_gap(reason);
+        if !affected.is_empty() {
+            self.bump_reference_global_invalidation_epoch();
+        }
+        for asset_id in &affected {
+            let Some(before) = before.get(asset_id).cloned() else {
+                continue;
+            };
+            let Some(after) = self.books.get(asset_id).map(ReferenceBookState::capture) else {
+                continue;
+            };
+            self.record_reference_barrier(asset_id, source, before, after, barrier_reason);
+        }
+        affected
+    }
+
     /// Marks the configured subset dirty and returns asset ids that had a mapping.
     pub fn mark_assets_dirty<I>(&mut self, asset_ids: I, reason: DirtyReason) -> Vec<String>
     where
@@ -279,6 +603,43 @@ impl BookSet {
             }
         }
         affected.into_iter().collect()
+    }
+
+    /// Marks a subset dirty and atomically records a reference-lineage barrier per mapped asset.
+    pub fn mark_assets_dirty_after_continuity_gap_with_reference<I>(
+        &mut self,
+        asset_ids: I,
+        reason: DirtyReason,
+        source: ReferenceMutationSource,
+        barrier_reason: &str,
+    ) -> Vec<String>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let asset_ids = asset_ids
+            .into_iter()
+            .map(|asset_id| asset_id.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        let before = asset_ids
+            .iter()
+            .filter_map(|asset_id| {
+                self.books
+                    .get(asset_id)
+                    .map(|book| (asset_id.clone(), ReferenceBookState::capture(book)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let affected = self.mark_assets_dirty_after_continuity_gap(&asset_ids, reason);
+        for asset_id in &affected {
+            let Some(before) = before.get(asset_id).cloned() else {
+                continue;
+            };
+            let Some(after) = self.books.get(asset_id).map(ReferenceBookState::capture) else {
+                continue;
+            };
+            self.record_reference_barrier(asset_id, source, before, after, barrier_reason);
+        }
+        affected
     }
 
     /// Applies one T2.1 diff atomically while retaining unchanged book state.
@@ -336,7 +697,54 @@ impl BookSet {
             .cloned()
             .collect::<Vec<_>>();
 
+        let removed_before = removed_assets
+            .iter()
+            .filter_map(|asset_id| {
+                self.books
+                    .get(asset_id)
+                    .map(|book| (asset_id.clone(), ReferenceBookState::capture(book)))
+            })
+            .collect::<BTreeMap<_, _>>();
         self.mark_assets_dirty(&removed_assets, DirtyReason::Disconnected);
+
+        if let Some(journal) = self.reference_evidence.journal.clone() {
+            for asset_id in &removed_assets {
+                let Some(before) = removed_before.get(asset_id).cloned() else {
+                    continue;
+                };
+                let Some(after) = self.books.get(asset_id).map(ReferenceBookState::capture) else {
+                    continue;
+                };
+                self.record_reference_barrier(
+                    asset_id,
+                    ReferenceMutationSource::SubscriptionChange,
+                    before,
+                    after,
+                    "asset_retired",
+                );
+            }
+            next.reference_evidence.journal = Some(journal.clone());
+            next.reference_evidence.next_causal_seq = self.reference_evidence.next_causal_seq;
+            next.reference_evidence.global_invalidation_epoch =
+                self.reference_evidence.global_invalidation_epoch;
+            next.reference_evidence.lineages = next_assets
+                .iter()
+                .map(|asset_id| {
+                    let lineage = self
+                        .reference_evidence
+                        .lineages
+                        .get(asset_id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            ReferenceLineageDescriptor::incomplete(
+                                journal.run_id(),
+                                "awaiting_verified_ws_root",
+                            )
+                        });
+                    (asset_id.clone(), lineage)
+                })
+                .collect();
+        }
 
         // Retained books came from the pre-update collection. Assign only after every validation
         // above has succeeded, so a malformed diff cannot partially mutate the live set.

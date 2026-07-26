@@ -4,13 +4,16 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use pm_core::types::recording::{RecordingKind, RecordingLine};
+use serde::Serialize;
 use serde_json::Value;
+use sha1::{Digest, Sha1};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -19,6 +22,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
 use crate::metrics::MetricsHandle;
+use crate::reference_evidence::{
+    ensure_jsonl_append_boundary, ensure_run_id_unused, new_evidence_run_id, RawRecordingReceipt,
+    RawRecordingStatus, REFERENCE_EVIDENCE_SCHEMA_VERSION,
+};
 
 use super::book_set::{BookSet, BookSetError, BookSetUpdate};
 use super::protocol::{
@@ -42,6 +49,14 @@ pub enum RecordingHookError {
 pub trait RecordingHook: Send {
     /// Attempts to enqueue one already parsed event frame without waiting for disk I/O.
     fn try_record(&mut self, line: RecordingLine) -> Result<(), RecordingHookError>;
+
+    /// Enqueues a line and returns its audit join key when this recorder supports sidecars.
+    fn try_record_with_receipt(
+        &mut self,
+        line: RecordingLine,
+    ) -> Result<Option<RawRecordingReceipt>, RecordingHookError> {
+        self.try_record(line).map(|()| None)
+    }
 }
 
 /// Recording hook that deliberately does nothing.
@@ -57,7 +72,26 @@ impl RecordingHook for NoopRecordingHook {
 /// Bounded, non-blocking JSONL producer backed by one asynchronous file-writer task.
 #[derive(Clone, Debug)]
 pub struct AsyncJsonlRecorder {
-    sender: mpsc::Sender<RecordingLine>,
+    sender: mpsc::Sender<QueuedRecording>,
+    next_raw_record_id: Arc<Mutex<u64>>,
+    status: RawRecordingStatus,
+}
+
+#[derive(Debug)]
+struct QueuedRecording {
+    receipt: RawRecordingReceipt,
+    line: RecordingLine,
+}
+
+#[derive(Serialize)]
+struct RawRecordingIndexLine<'a> {
+    schema_version: u8,
+    run_id: &'a str,
+    raw_record_id: u64,
+    gap_epoch: u64,
+    segment: u64,
+    line: u64,
+    raw_sha1: String,
 }
 
 /// Default maximum size of one JSONL recording segment (256 MiB).
@@ -85,6 +119,17 @@ impl AsyncJsonlRecorder {
         capacity: usize,
         max_segment_bytes: u64,
     ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+        let run_id = new_evidence_run_id()?;
+        Self::create_rotating_with_run_id(path, capacity, max_segment_bytes, run_id).await
+    }
+
+    /// Opens a rotating raw stream with an explicit process/run identity.
+    pub async fn create_rotating_with_run_id(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        max_segment_bytes: u64,
+        run_id: impl Into<String>,
+    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
         if capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -99,32 +144,86 @@ impl AsyncJsonlRecorder {
         }
 
         let base_path = path.as_ref().to_path_buf();
+        let index_path = recording_index_path(&base_path)?;
+        let run_id = run_id.into();
+        if run_id.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "JSONL recorder run_id must not be empty",
+            ));
+        }
         let (mut segment, segment_path) = latest_recording_segment(&base_path).await?;
+        ensure_jsonl_append_boundary(&segment_path).await?;
+        ensure_jsonl_append_boundary(&index_path).await?;
+        ensure_run_id_unused(&index_path, &run_id).await?;
         let mut file = open_recording_segment(&segment_path).await?;
         let mut segment_bytes = file.metadata().await?.len();
-        let (sender, mut receiver) = mpsc::channel::<RecordingLine>(capacity);
+        let mut segment_line = recording_segment_line_count(&segment_path).await?;
+        let mut index_file = open_recording_segment(&index_path).await?;
+        let status = RawRecordingStatus::new(run_id, base_path.clone(), index_path);
+        let writer_status = status.clone();
+        let (sender, mut receiver) = mpsc::channel::<QueuedRecording>(capacity);
         let writer = tokio::spawn(async move {
-            while let Some(line) = receiver.recv().await {
-                let encoded = serde_json::to_vec(&line)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                let line_bytes = u64::try_from(encoded.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(1);
-                if segment_bytes > 0 && segment_bytes.saturating_add(line_bytes) > max_segment_bytes
-                {
-                    file.flush().await?;
-                    segment = segment.saturating_add(1);
-                    let next_path = recording_segment_path(&base_path, segment)?;
-                    file = open_recording_segment(&next_path).await?;
-                    segment_bytes = file.metadata().await?.len();
+            let result = async {
+                while let Some(queued) = receiver.recv().await {
+                    let encoded = serde_json::to_vec(&queued.line)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    let line_bytes = u64::try_from(encoded.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1);
+                    if segment_bytes > 0
+                        && segment_bytes.saturating_add(line_bytes) > max_segment_bytes
+                    {
+                        file.flush().await?;
+                        index_file.flush().await?;
+                        segment = segment.saturating_add(1);
+                        let next_path = recording_segment_path(&base_path, segment)?;
+                        file = open_recording_segment(&next_path).await?;
+                        segment_bytes = file.metadata().await?.len();
+                        segment_line = recording_segment_line_count(&next_path).await?;
+                    }
+                    file.write_all(&encoded).await?;
+                    file.write_all(b"\n").await?;
+                    segment_bytes = segment_bytes.saturating_add(line_bytes);
+                    segment_line = segment_line.saturating_add(1);
+
+                    let raw_sha1 = hex::encode(Sha1::digest(&encoded));
+                    let index = RawRecordingIndexLine {
+                        schema_version: REFERENCE_EVIDENCE_SCHEMA_VERSION,
+                        run_id: &queued.receipt.run_id,
+                        raw_record_id: queued.receipt.raw_record_id,
+                        gap_epoch: queued.receipt.gap_epoch,
+                        segment,
+                        line: segment_line,
+                        raw_sha1,
+                    };
+                    let index = serde_json::to_vec(&index)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    index_file.write_all(&index).await?;
+                    index_file.write_all(b"\n").await?;
+                    writer_status.record_persisted(queued.receipt.raw_record_id);
                 }
-                file.write_all(&encoded).await?;
-                file.write_all(b"\n").await?;
-                segment_bytes = segment_bytes.saturating_add(line_bytes);
+                file.flush().await?;
+                index_file.flush().await
             }
-            file.flush().await
+            .await;
+            writer_status.mark_writer_stopped();
+            result
         });
-        Ok((Self { sender }, writer))
+        Ok((
+            Self {
+                sender,
+                next_raw_record_id: Arc::new(Mutex::new(0)),
+                status,
+            },
+            writer,
+        ))
+    }
+
+    /// Returns the shared raw-writer checkpoint used by reference evidence.
+    #[must_use]
+    pub fn status(&self) -> RawRecordingStatus {
+        self.status.clone()
     }
 }
 
@@ -141,6 +240,18 @@ fn recording_segment_path(base_path: &Path, segment: u64) -> io::Result<PathBuf>
     let mut rotated_name = file_name.to_os_string();
     rotated_name.push(format!(".{segment:06}"));
     Ok(base_path.with_file_name(rotated_name))
+}
+
+fn recording_index_path(base_path: &Path) -> io::Result<PathBuf> {
+    let Some(file_name) = base_path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSONL recorder path must name a file",
+        ));
+    };
+    let mut index_name = file_name.to_os_string();
+    index_name.push(".index.jsonl");
+    Ok(base_path.with_file_name(index_name))
 }
 
 async fn latest_recording_segment(base_path: &Path) -> io::Result<(u64, PathBuf)> {
@@ -165,12 +276,53 @@ async fn open_recording_segment(path: &Path) -> io::Result<tokio::fs::File> {
         .await
 }
 
+async fn recording_segment_line_count(path: &Path) -> io::Result<u64> {
+    let file = tokio::fs::File::open(path).await?;
+    let mut reader = BufReader::new(file);
+    let mut buffer = Vec::new();
+    let mut lines = 0_u64;
+    loop {
+        buffer.clear();
+        if reader.read_until(b'\n', &mut buffer).await? == 0 {
+            break;
+        }
+        lines = lines.saturating_add(1);
+    }
+    Ok(lines)
+}
+
 impl RecordingHook for AsyncJsonlRecorder {
     fn try_record(&mut self, line: RecordingLine) -> Result<(), RecordingHookError> {
-        self.sender.try_send(line).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => RecordingHookError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => RecordingHookError::WriterClosed,
-        })
+        self.try_record_with_receipt(line).map(|_| ())
+    }
+
+    fn try_record_with_receipt(
+        &mut self,
+        line: RecordingLine,
+    ) -> Result<Option<RawRecordingReceipt>, RecordingHookError> {
+        let mut next_raw_record_id = self
+            .next_raw_record_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raw_record_id = next_raw_record_id.saturating_add(1);
+        let receipt = RawRecordingReceipt {
+            run_id: self.status.run_id().to_owned(),
+            raw_record_id,
+            gap_epoch: self.status.gap_epoch(),
+        };
+        if let Err(error) = self.sender.try_send(QueuedRecording {
+            receipt: receipt.clone(),
+            line,
+        }) {
+            self.status.record_gap();
+            return Err(match error {
+                mpsc::error::TrySendError::Full(_) => RecordingHookError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => RecordingHookError::WriterClosed,
+            });
+        }
+        *next_raw_record_id = raw_record_id;
+        self.status.record_accepted(raw_record_id);
+        Ok(Some(receipt))
     }
 }
 
@@ -922,20 +1074,27 @@ where
             Ok(payload) => {
                 let exchange_ts_us = first_exchange_timestamp_us(&payload);
                 let line = RecordingLine::new(recv_ts_us, RecordingKind::WsEvent, payload.clone());
-                if let Err(error) = self.recording.try_record(line) {
-                    self.protocol.record_recording_failure();
-                    if let Some(metrics) = &self.metrics {
-                        metrics.record_recording_error(error);
+                let receipt = match self.recording.try_record_with_receipt(line) {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        self.protocol.record_recording_failure();
+                        if let Some(metrics) = &self.metrics {
+                            metrics.record_recording_error(error);
+                        }
+                        tracing::warn!(
+                            component = "recorder",
+                            source = "clob_market",
+                            event_type = "recording_hook_failure",
+                            error = %error,
+                            "market WebSocket recording hook failed"
+                        );
+                        None
                     }
-                    tracing::warn!(
-                        component = "recorder",
-                        source = "clob_market",
-                        event_type = "recording_hook_failure",
-                        error = %error,
-                        "market WebSocket recording hook failed"
-                    );
-                }
-                (self.protocol.handle_json_value(payload), exchange_ts_us)
+                };
+                (
+                    self.protocol.handle_recorded_json_value(payload, receipt),
+                    exchange_ts_us,
+                )
             }
             Err(_) => (self.protocol.handle_json_parse_failure(raw), None),
         };

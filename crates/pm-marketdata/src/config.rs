@@ -436,6 +436,7 @@ impl DaemonConfig {
     pub fn redis_publisher_config(&self) -> RedisPublisherConfig {
         RedisPublisherConfig {
             source: self.source.as_str().to_owned(),
+            producer_instance_id: "unbound".to_owned(),
             channel_capacity: self.redis_channel_capacity,
             coalesce_window: self.redis_coalesce_window,
             top_ttl: self.redis_top_ttl,
@@ -480,6 +481,15 @@ impl DaemonConfig {
     pub fn recording_path(&self) -> PathBuf {
         self.recording_dir
             .join(format!("{}.jsonl", self.source.as_str()))
+    }
+
+    /// Source-specific append-only causal journal paired with the raw v1 stream.
+    #[must_use]
+    pub fn reference_journal_path(&self) -> PathBuf {
+        self.recording_dir.join(format!(
+            "{}.reference-journal-v1.jsonl",
+            self.source.as_str()
+        ))
     }
 
     /// JSON-safe effective configuration with credentials and URL query strings removed.

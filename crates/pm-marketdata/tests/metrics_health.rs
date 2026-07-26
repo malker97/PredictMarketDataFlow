@@ -448,6 +448,13 @@ impl RedisViewClient for AlwaysOkRedis {
     ) -> RedisViewFuture<'a> {
         Box::pin(async { Ok(()) })
     }
+
+    fn write_reference_evidence_health<'a>(
+        &'a self,
+        _write: &'a pm_marketdata::RedisReferenceEvidenceHealthWrite,
+    ) -> RedisViewFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[tokio::test]

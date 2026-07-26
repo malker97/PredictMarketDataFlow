@@ -756,6 +756,40 @@ impl OrderBook {
         }
     }
 
+    /// Whether two books will replay subsequent market events from the same semantic state.
+    ///
+    /// This is intentionally stricter than comparing the official summary hash: event timestamp
+    /// fences, inferred level ordering, staged last-trade candidates, and recovery proof queues can
+    /// affect a later mutation without changing the current hash. Process-local counters and the
+    /// recovery CAS token are excluded because they do not alter event application or hashing.
+    #[must_use]
+    pub fn reference_replay_equivalent(&self, other: &Self) -> bool {
+        self.asset_id == other.asset_id
+            && self.market == other.market
+            && self.timestamp == other.timestamp
+            && self.min_order_size == other.min_order_size
+            && self.tick_size == other.tick_size
+            && self.neg_risk == other.neg_risk
+            && self.last_trade_price == other.last_trade_price
+            && self.announced_last_trade_candidates == other.announced_last_trade_candidates
+            && self.pending_last_trade_candidates == other.pending_last_trade_candidates
+            && self.last_trade_event_timestamp == other.last_trade_event_timestamp
+            && self.resync_events == other.resync_events
+            && self.resync_observed_watermark == other.resync_observed_watermark
+            && self.resync_observed_hash == other.resync_observed_hash
+            && self.resync_floor_requires_proof == other.resync_floor_requires_proof
+            && self.resync_replay_proof_invalidated == other.resync_replay_proof_invalidated
+            && self.resync_tick_size_fence == other.resync_tick_size_fence
+            && self.last_event_hash == other.last_event_hash
+            && self.provisional_ws_prefixes == other.provisional_ws_prefixes
+            && self.verified_ws_hash_chain == other.verified_ws_hash_chain
+            && self.bids == other.bids
+            && self.asks == other.asks
+            && self.bid_hash_order == other.bid_hash_order
+            && self.ask_hash_order == other.ask_hash_order
+            && self.sync_state == other.sync_state
+    }
+
     /// Creates a book and treats the supplied complete snapshot as its initial resync result.
     #[must_use]
     pub fn from_book_snapshot(snapshot: &(impl BookSnapshot + ?Sized)) -> Self {
@@ -2830,6 +2864,25 @@ mod tests {
         let _ = book.apply_price_change_checked(&second);
         assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
         book
+    }
+
+    #[test]
+    fn reference_replay_equivalence_includes_hidden_event_state_but_not_bookkeeping() {
+        let snapshot = signed_snapshot("100", vec![level("0.4", "10")], vec![level("0.6", "10")]);
+        let baseline = OrderBook::from_book_snapshot(&snapshot);
+
+        let mut stale_trade_fence = baseline.clone();
+        stale_trade_fence.last_trade_event_timestamp = Some("200".to_owned());
+        assert!(!baseline.reference_replay_equivalent(&stale_trade_fence));
+
+        let mut inherited_order = baseline.clone();
+        inherited_order.bid_hash_order = LevelOrder::Ascending;
+        assert!(!baseline.reference_replay_equivalent(&inherited_order));
+
+        let mut bookkeeping_only = baseline.clone();
+        bookkeeping_only.counters.rejected_events = 99;
+        bookkeeping_only.recovery_token.revision = 99;
+        assert!(baseline.reference_replay_equivalent(&bookkeeping_only));
     }
 
     #[test]
