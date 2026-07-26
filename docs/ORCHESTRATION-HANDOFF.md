@@ -37,7 +37,7 @@ T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b
 T3.5a `ecc561f`、T3.2d `eadfd9e`、T1.3g `c6a6dac`、T3.5b `8bad2f8`、T3.5c `95ff283`、
 T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b26d8a7`、
 T2.3f `2593609`、T2.3g `a0d3bdb`、T1.4c `94170aa`、T3.1e `680469f`、T2.3i `688eabc`、
-T2.3j `e6868ca`、T3.5g `db8ab21`、T3.5h `本提交`。首次 `688eabc` VM canary 因 T2.3i
+T2.3j `e6868ca`、T3.5g `db8ab21`、T3.5h `8ac4d73`、T3.4 `本提交`。首次 `688eabc` VM canary 因 T2.3i
 same-incarnation admission
 liveness 回归被拒绝；T2.3j 修复后的 `e6868ca` 组合 short canary 已接受。T2.3g 删除
 自动全局 reconnect producer，使用隔离 target WS、四类 typed cause 与 RecoveryToken 双重 CAS。
@@ -48,6 +48,14 @@ cache 仍为 500ms，并已随 T3.5e 发布。
 `/data`，并从同一 `e6868ca` accepted release 重启 marketdata。当前 24/24 Synced、WS stable、
 NRestarts=0；正式 START `2026-07-26T15:58:46Z`、RUN `1785081526180-227029`、proof/baseline
 已绑定，validator 与 health/verdict timers 正在运行，最早满 24h 为 `2026-07-27T15:58:46Z`。
+T3.4 已保留旧 root encrypted snapshot `snap-001bc9e882e38e58d` 并通过只读恢复演练，终止旧
+`i-0fd812748598f001a`，以 Terraform 重建 `i-09ec2838e7c2b69e5`（`t3.small`、
+`52.209.114.170`）和 200 GiB encrypted data `vol-03b36d44707e9c246`。AWS 独立 mirror 的
+12 markets / 24 assets 全 Synced，全 catalog comparison 24/24 pass，validator 首 10 rounds /
+240 validations 的部署门禁 PASS：verdict EXACT 51 / VIEW_STALE 182 / RACE_INCONCLUSIVE 7，
+content EXACT 222 / NOT_COMPARABLE 18，rolling content-resolved 24/24，fault 计数全 0；这不表示
+每轮原生 `soak.pass=true`，也不替代 24h strict soak。三服务已显式 add-wants，Proxmox 正式
+soak 未改动。方向性延迟预览已记录，但正式两地结论仍需 raw event paired join。
 
 1. **T3.2c 跑满当前 24h soak** — 首 10 rounds / 260 validations 已为 DRIFT、
    CONTENT_MISMATCH、source error、non-resync drift 全 0；继续运行到最早完成时间后，执行
@@ -55,7 +63,6 @@ NRestarts=0；正式 START `2026-07-26T15:58:46Z`、RUN `1785081526180-227029`�
    latest catalog 100% content-resolved strict coverage 终验。滚动 `REVIEW` 不能提前当作 PASS。
 2. **T2.3h 长期 retention / disk guard** — 本次扩盘已解除 24h 阻塞，但 177 GiB 可用空间按
    9–14 GB/day 仅约 12–20 天；仍需实现 restart-safe retention/epoch manifest 与磁盘水位告警。
-3. **T3.4 AWS 部署 + 两地延迟对比** — 新 Terraform 重建干净实例（旧实例已 stopped），部署，对比 WS 延迟。涉及生产机，人工/编排。
 
 已另卡、暂缓且不阻塞 M1：
 

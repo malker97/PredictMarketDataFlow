@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+comparison_passes() {
+    local requested_asset_id=$1
+    jq -e --arg requested_asset_id "$requested_asset_id" '
+        .outcome.asset_id == $requested_asset_id and
+        (.outcome.verdict != "DRIFT" and
+         .outcome.verdict != "VIEW_DIRTY" and
+         .outcome.verdict != "UNAVAILABLE") and
+        .outcome.content_comparison != "MISMATCH" and
+        (.outcome.source_errors | length) == 0 and
+        .rest_book_trusted == true and
+        .view_snapshot_trusted == true and
+        .outcome.hashes.rest_reported_calculated_match == true and
+        .outcome.view_sync_state == "Synced"
+    '
+}
+
+if [[ ${1:-} == --validate-comparison ]]; then
+    [[ $# -eq 2 ]] || {
+        echo "usage: collect-deployment-evidence.sh --validate-comparison ASSET_ID" >&2
+        exit 2
+    }
+    comparison_passes "$2" >/dev/null
+    exit
+fi
+
+if [[ ${EUID} -ne 0 ]]; then
+    echo "collect-deployment-evidence.sh must run as root" >&2
+    exit 1
+fi
+
+name=${1:?usage: collect-deployment-evidence.sh NAME}
+if [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "evidence name may contain only letters, digits, dot, underscore, and dash" >&2
+    exit 1
+fi
+output=/data/polymarket/deployments/$name
+if [[ -e $output ]]; then
+    echo "refusing to overwrite existing evidence directory: $output" >&2
+    exit 1
+fi
+
+install -d -o root -g root -m 0750 "$output"
+cp /var/lib/pm-validator-crypto-hourly/validation.jsonl "$output/validation.jsonl"
+/usr/local/libexec/pm-audit-validator-rounds "$output/validation.jsonl" \
+    >"$output/validator-10-round-audit.json"
+
+curl -fsS http://127.0.0.1:8765/api/v1/health >"$output/dashboard-health.json"
+jq -e '
+    .source == "crypto-hourly" and
+    .asset_count > 0 and
+    .components.discovery.state == "healthy" and
+    .components.market_ws.connected == "true" and
+    .components.market_ws.subscribed == "true" and
+    .components.market_ws.stable == "true" and
+    .components.orderbook_validation.state == "healthy" and
+    .components.orderbook_validation.dirty == "0" and
+    .components.orderbook_validation.pending == "0" and
+    .components.orderbook_validation.resyncing == "0" and
+    .components.orderbook_validation.synced == (.asset_count | tostring)
+' "$output/dashboard-health.json" >/dev/null
+
+curl -fsS http://127.0.0.1:8765/api/v1/catalog >"$output/catalog.json"
+jq -e '
+    .schema_version == 2 and .source == "crypto-hourly" and
+    ([.markets[].outcomes[].asset_id] as $assets |
+        ($assets | length) > 0 and
+        ($assets | length) == ($assets | unique | length))
+' "$output/catalog.json" >/dev/null
+
+comparison_count=0
+bad_comparison_count=0
+: >"$output/comparisons.jsonl"
+while IFS= read -r asset_id; do
+    response=$(curl -fsS --max-time 20 \
+        "http://127.0.0.1:8765/api/v1/assets/${asset_id}/comparison")
+    jq -c --arg requested_asset_id "$asset_id" '{
+        requested_asset_id: $requested_asset_id,
+        returned_asset_id: .outcome.asset_id,
+        checked_at_ms: .outcome.checked_at_ms,
+        verdict: .outcome.verdict,
+        content_comparison: .outcome.content_comparison,
+        source_errors: .outcome.source_errors,
+        rest_book_trusted,
+        view_snapshot_trusted,
+        rest_reported_calculated_match: .outcome.hashes.rest_reported_calculated_match,
+        view_sync_state: .outcome.view_sync_state
+    }' <<<"$response" >>"$output/comparisons.jsonl"
+    comparison_count=$((comparison_count + 1))
+    if ! comparison_passes "$asset_id" <<<"$response" >/dev/null; then
+        bad_comparison_count=$((bad_comparison_count + 1))
+    fi
+done < <(jq -r '.markets[].outcomes[].asset_id' "$output/catalog.json")
+jq -n \
+    --argjson total "$comparison_count" \
+    --argjson bad "$bad_comparison_count" \
+    '{total: $total, bad: $bad, result: (if $bad == 0 then "PASS" else "FAIL" end)}' \
+    >"$output/comparison-audit.json"
+[[ $comparison_count -gt 0 && $bad_comparison_count -eq 0 ]]
+
+systemctl show \
+    pm-marketdata@crypto-hourly.service \
+    pm-validator@crypto-hourly.service \
+    pm-dashboard.service \
+    -p Id -p ActiveState -p SubState -p MainPID -p InvocationID -p NRestarts \
+    -p MemoryCurrent -p MemoryPeak -p CPUUsageNSec -p TasksCurrent \
+    >"$output/services.txt"
+chronyc tracking >"$output/chrony-tracking.txt"
+chronyc sources -v >"$output/chrony-sources.txt"
+findmnt -T /data >"$output/data-mount.txt"
+findmnt -T /var/lib/pm-reference-evidence >"$output/evidence-mount.txt"
+findmnt --verify --verbose >"$output/fstab-verify.txt"
+lsblk -o NAME,SERIAL,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS >"$output/block-devices.txt"
+df -B1 / /data >"$output/disk-usage.txt"
+redis-cli CONFIG GET bind protected-mode port appendonly >"$output/redis-config.txt"
+redis-cli INFO memory stats commandstats >"$output/redis-info.txt"
+ss -lntp >"$output/listening-sockets.txt"
+
+marketdata_pid=$(systemctl show pm-marketdata@crypto-hourly.service -p MainPID --value)
+validator_pid=$(systemctl show pm-validator@crypto-hourly.service -p MainPID --value)
+dashboard_pid=$(systemctl show pm-dashboard.service -p MainPID --value)
+sha256sum \
+    /usr/local/bin/pm-marketdata "/proc/${marketdata_pid}/exe" \
+    /usr/local/bin/pm-validator "/proc/${validator_pid}/exe" \
+    /usr/local/bin/pm-dashboard "/proc/${dashboard_pid}/exe" \
+    /opt/polymarket/current/MANIFEST.sha256 \
+    /etc/pm-marketdata/crypto-hourly.env \
+    /etc/pm-validator/crypto-hourly.env \
+    /etc/pm-dashboard/dashboard.env \
+    >"$output/installed-hashes.txt"
+
+journalctl \
+    -u pm-marketdata@crypto-hourly.service \
+    -u pm-validator@crypto-hourly.service \
+    -u pm-dashboard.service \
+    --since "20 minutes ago" --no-pager \
+    | grep -E 'ERROR|WARN|HTTP 429|transport failure|CONTENT_MISMATCH|DRIFT' \
+    >"$output/log-alerts.txt" || true
+journalctl -u pm-marketdata@crypto-hourly.service --no-pager \
+    | grep 'event_type="metrics_summary"' \
+    | tail -n 1 >"$output/latest-metrics-summary.log"
+
+(
+    cd "$output"
+    find . -type f ! -name MANIFEST.sha256 -print0 \
+        | sort -z \
+        | xargs -0 sha256sum >MANIFEST.sha256
+    sha256sum -c MANIFEST.sha256
+)
+chmod 0440 "$output"/*
+chmod 0550 "$output"

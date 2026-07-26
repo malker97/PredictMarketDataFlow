@@ -90,7 +90,8 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3i | 688eabc | market+generation+RecoveryToken versioned resync coalescing；active/delayed supersession 与 no-spin drain |
 | T2.3j | e6868ca | same-incarnation admission liveness；保留 completion exact-CAS 与跨 lineage fail-closed |
 | T3.5g | db8ab21 | T3.1e/T2.3i/T2.3j VM 原生构建、rejected-canary 归档与 10-round 短验收 |
-| T3.5h | 本提交 | 200 GiB 数据盘迁移、accepted release 重启与 strict 24h soak 起跑 |
+| T3.5h | 8ac4d73 | 200 GiB 数据盘迁移、accepted release 重启与 strict 24h soak 起跑 |
+| T3.4 | 本提交 | AWS Ireland 安全快照/恢复演练、Terraform 重建、200 GiB 数据盘与 mirror 部署验收 |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -162,6 +163,19 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   continuity proof/health 正常、breach absent，两个 timers active/waiting。当前仍是滚动 `REVIEW`，
   仅因最新一轮未完全 content-resolved，不能提前当作 24h PASS。卡：
   `docs/tasks/T3.5h-vm-data-volume-and-soak-start.md`。
+- **T3.4 AWS Ireland mirror 已重建并部署**：旧 `i-0fd812748598f001a` 只在 encrypted snapshot
+  `snap-001bc9e882e38e58d` 完成并通过 `ro,norecovery` 钱包 bundle 元数据恢复演练后终止；临时
+  helper/恢复卷已清理，snapshot 保留。Terraform 新建同规格 `t3.small`
+  `i-09ec2838e7c2b69e5`（public `52.209.114.170` / private `10.42.0.4`）和受
+  `prevent_destroy` 保护的 200 GiB encrypted gp3 `vol-03b36d44707e9c246`。accepted
+  `e6868ca` data plane 与当前 dashboard 已部署；12 markets / 24 assets 全 Synced，三项服务
+  NRestarts=0，全 catalog comparison 24/24 pass，validator 首 10 rounds / 240 validations 的
+  DRIFT/VIEW_DIRTY/UNAVAILABLE/MISMATCH/source error/non-resync drift 全 0。真实浏览器的
+  end-time 排序、近到期快刷、普通 2s 档和 UP/DOWN 双侧深度均通过。相邻 5-minute summary 的
+  exchange-to-receive 方向性预览为 AWS `8.064/11.879/17.378ms`、Proxmox
+  `42.904/60.057/136.124ms`（p50/p95/p99）；尚未做 raw event paired join，不能当作正式两地
+  因果延迟结论。Proxmox 正式 T3.2c 的 process/proof/timer/health 未改变。卡：
+  `docs/tasks/T3.4-aws-rebuild-and-deploy.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -185,11 +199,10 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   epoch/manifest 与磁盘水位告警仍须另卡实现。卡：
   `docs/tasks/T2.3h-recording-retention-disk-guard.md`。
 
-### 待做（Claude/人工，涉及生产机/延迟）
+### 待做（Claude/人工，涉及生产机/长期运行）
 - **T3.2**：扩盘和新 START/RUN/proof/baseline 已完成；继续跑到
   `2026-07-27T15:58:46Z` 后执行独立 duration/cadence/raw/summary/process/journal/Redis/strict
   coverage 终验（见 §6）。
-- **T3.4**：新 Terraform 重建干净 AWS 实例（旧实例已 stopped），部署新栈，两地 WS 延迟对比。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
@@ -270,7 +283,18 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   VIEW_STALE 64,493、RACE 670、UNAVAILABLE 10、raw DRIFT 298，但外部核心口径仍为
   `non_resync_true_drift_count = 0`。大量 VIEW_STALE/脏状态主要来自过载 temperature source，
   因此新窗口只运行 BTC/ETH，并由 catalog 明确资产集合。
-- **AWS**：旧实例 `i-0fd812748598f001a`（eu-west-1）已 **stopped**（保留 EBS）。⚠️ `/etc/polymarket-executor.env` 的钱包私钥仅存于该 EBS，terminate 前需确认另有备份。SSH 恢复方式见记忆库。
+- **AWS Ireland mirror**：旧 `i-0fd812748598f001a` 已 terminated；钱包唯一已知副本保存在
+  completed encrypted snapshot `snap-001bc9e882e38e58d`，且已做不泄密的只读恢复演练。新
+  `i-09ec2838e7c2b69e5` 为 `t3.small` / 2 vCPU / 2 GiB、public `52.209.114.170`、private
+  `10.42.0.4`；10 GiB encrypted root + 200 GiB encrypted data
+  `vol-03b36d44707e9c246`。data UUID `edf12abf-d14b-4b6e-b6b1-5d11628d5e12` 挂 `/data`，
+  reference evidence bind fail closed。marketdata PID `9164`、validator PID `9523`、dashboard
+  PID `9424`，全部 active/NRestarts=0，Redis loopback-only，executor absent，daily-temperature
+  instance inactive/disabled/not-wanted。
+  Dashboard 为 `http://52.209.114.170:8765/`，仅现有 SG `/32` 可访问。release 为
+  `/opt/polymarket/releases/polymarket-20260726T184449Z-aws-t34`；sealed 运维证据在
+  `/data/polymarket/deployments/aws-t34-final-20260726T191221Z/`，最终 audit/collector helper 已
+  fail-closed 同步且未重启服务。
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
@@ -294,6 +318,10 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
    生产 in-flight 区间。
 7. **daily-temperature 容量**：现场 3,366 assets 已超过当前稳定运行能力；T2.2b 已另卡，
    在独立容量设计完成前保持停止。
+8. **两地 latency 的正式统计仍需 paired join**：AWS 相邻 5-minute window 已明显低于 Proxmox，
+   但当前只比较各自 rolling summary。正式网络优势结论必须在两边时钟 gate 通过后，以
+   market/timestamp/hash/occurrence 对 raw events 做逐事件配对，并报告 matched/unmatched 与
+   `AWS recv_ts_us - Proxmox recv_ts_us` 分位数；不能把两个独立窗口误称 paired measurement。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。

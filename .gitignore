@@ -9,5 +9,16 @@ reference/*
 *.tfstate
 *.tfstate.*
 *.tfvars
+*.tfvars.json
+*.tfplan
+.terraform/
+.playwright-cli/
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+__pycache__/
 
 data/
