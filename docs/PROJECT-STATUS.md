@@ -1,6 +1,6 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-26（里程碑 1 数据层收尾阶段）。
+> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-28（里程碑 1 数据层双环境收尾阶段）。
 
 ## 1. 背景与目标
 从零重构 Polymarket 毫秒级套利的市场数据基础设施。旧系统（AWS Ireland `/data/projects/`，Python runtime + Rust executor + Redis）的根本问题：**没有做到真正的 mirror orderbook**——WS 事件写 Redis 再读回算信号，靠 30s/120s 轮询事后发现漂移，Redis 在热路径上，效率低；hash 从不校验；漂移从不自动修复。详见 `docs/legacy-orderbook-audit.md`（12 条缺陷 D01–D12）与 `docs/marketdata-incident.md`（executor 冻结根因）。
@@ -91,7 +91,15 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3j | e6868ca | same-incarnation admission liveness；保留 completion exact-CAS 与跨 lineage fail-closed |
 | T3.5g | db8ab21 | T3.1e/T2.3i/T2.3j VM 原生构建、rejected-canary 归档与 10-round 短验收 |
 | T3.5h | 8ac4d73 | 200 GiB 数据盘迁移、accepted release 重启与 strict 24h soak 起跑 |
-| T3.4 | 本提交 | AWS Ireland 安全快照/恢复演练、Terraform 重建、200 GiB 数据盘与 mirror 部署验收 |
+| T3.4 | 58e857a | AWS Ireland 安全快照/恢复演练、Terraform 重建、200 GiB 数据盘与 mirror 部署验收 |
+| T3.1f | ec468d5 | validator catalog Redis 断链后 lazy reconnect |
+| T3.1g | 382ae14 | reference-fork negative preflight、退避与昂贵扫描预算 |
+| T3.4a | ae07db9 | AWS package maintenance protected-service policy 与显式维护流程 |
+| T3.1h | cd320b3 | reference-fork replay mismatch 精确阶段原因 |
+| T2.3h | c9b4433 | restart-safe recording epochs、manifest、bounded retention 与 disk guard |
+| T3.4b | 0585096 | AWS maintenance oneshot status runtime preservation |
+| T3.4c | 315575d | AWS append-only validator run-scoped fail-closed collector |
+| T3.5i | 本提交 | T3.1f/g/h + T2.3h 双环境发布、AWS maintenance/helper 与新 VM strict soak |
 
 ### 进行中 / 下一步
 - **T2.3d 已发布**：从精确 commit `4e1e48e` 在 VM 原生构建，只替换并重启 marketdata；
@@ -153,29 +161,28 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   DRIFT=1、CONTENT_MISMATCH=1、`non_resync_true_drift_count=1`，故本窗口永久不能通过。23:02 UTC
   已恢复 24/24 Synced，且没有本地 apply/hash、REST transport、Redis、recorder、资源或 continuity
   failure。发布前已归档至 `~/soak/pre-t31e-t23i-20260726T090200Z/`，不能跨 invocation 续算。
-- **T3.5h 数据迁移完成，新的 T3.2c 正式窗口正在运行**：新增 `/dev/sdb1` 200 GiB ext4 数据盘
-  以稳定 UUID 挂载 `/data`；reference evidence 经 manifest/dry-run 校验后 bind 到原 canonical
-  路径，旧 recordings 归档至新盘。marketdata/validator 对 `/data` 与 bind mount 均 fail closed。
-  accepted `e6868ca` marketdata 从新盘重启后 warmup 11 rounds 全绿；正式 START
-  `2026-07-26T15:58:46Z`、RUN `1785081526180-227029`，最早完成时间
-  `2026-07-27T15:58:46Z`。首 10 rounds / 260 validations 序列连续，catalog rollover 为
-  28→24 assets，DRIFT/CONTENT_MISMATCH/source error/non-resync drift 全 0，最长连续 Dirty=1。
-  continuity proof/health 正常、breach absent，两个 timers active/waiting。当前仍是滚动 `REVIEW`，
-  仅因最新一轮未完全 content-resolved，不能提前当作 24h PASS。卡：
-  `docs/tasks/T3.5h-vm-data-volume-and-soak-start.md`。
-- **T3.4 AWS Ireland mirror 已重建并部署**：旧 `i-0fd812748598f001a` 只在 encrypted snapshot
+- **T3.5h 数据迁移保持有效，旧窗口已由 T3.5i 封存**：`/dev/sdb1` 200 GiB ext4 数据盘继续
+  以稳定 UUID 挂载 `/data`，reference evidence canonical bind 与 fail-closed mount checks 均保留。
+  T2.3h 改变 recorder epoch/runtime 契约并要求新的 marketdata invocation，因此 T3.5h 的
+  `2026-07-26T15:58:46Z` START/RUN 不能跨 release 续算；其 158 个 sidecars 已逐文件 hash/字节
+  验证后归档。当前窗口、release 与 retention 结果由 T3.5i 接管。
+- **T3.4 AWS Ireland mirror 已重建，T3.5i 已更新 data plane 与审计 helper**：旧 `i-0fd812748598f001a` 只在 encrypted snapshot
   `snap-001bc9e882e38e58d` 完成并通过 `ro,norecovery` 钱包 bundle 元数据恢复演练后终止；临时
   helper/恢复卷已清理，snapshot 保留。Terraform 新建同规格 `t3.small`
   `i-09ec2838e7c2b69e5`（public `52.209.114.170` / private `10.42.0.4`）和受
-  `prevent_destroy` 保护的 200 GiB encrypted gp3 `vol-03b36d44707e9c246`。accepted
-  `e6868ca` data plane 与当前 dashboard 已部署；12 markets / 24 assets 全 Synced，三项服务
-  NRestarts=0，全 catalog comparison 24/24 pass，validator 首 10 rounds / 240 validations 的
-  DRIFT/VIEW_DIRTY/UNAVAILABLE/MISMATCH/source error/non-resync drift 全 0。真实浏览器的
-  end-time 排序、近到期快刷、普通 2s 档和 UP/DOWN 双侧深度均通过。相邻 5-minute summary 的
-  exchange-to-receive 方向性预览为 AWS `8.064/11.879/17.378ms`、Proxmox
-  `42.904/60.057/136.124ms`（p50/p95/p99）；尚未做 raw event paired join，不能当作正式两地
-  因果延迟结论。Proxmox 正式 T3.2c 的 process/proof/timer/health 未改变。卡：
-  `docs/tasks/T3.4-aws-rebuild-and-deploy.md`。
+  `prevent_destroy` 保护的 200 GiB encrypted gp3 `vol-03b36d44707e9c246`。当前 accepted
+  `c9b4433` data plane 为 12 markets / 24 assets 全 Synced；全 catalog comparison 24/24 pass，
+  sealed collector cutoff 内全部 54 rounds / 1,296 validations 经 `315575d` run-scoped auditor PASS，
+  核心 fault 全 0、rolling content-resolved 24/24、最大连续 Dirty=1。T3.4a/b maintenance policy
+  与 hourly status timer 已安装，当前明确保留 kernel reboot debt；本次没有运行 APT/reboot。
+- **T3.5i 双环境发布完成，新的 T3.2c strict 窗口正在运行**：VM/AWS 已同步 T3.1f/g/h 与
+  T2.3h；两地 retention 均 active=1、incomplete=0、planned/deleted/failure=0，legacy evidence
+  只保护不删除。VM warmup 14 rounds / 336 validations PASS；正式 START
+  `2026-07-28T22:24:39Z`、RUN `1785277479785-284698`，最早完成时间
+  `2026-07-29T22:24:39Z`。封存 early gate 12 rounds / 288 validations 核心 fault 全 0、rolling
+  resolved 24/24；continuity checks 全 true、breach absent、timers active/waiting。当前只能称短门禁
+  通过，不能提前称 24h PASS。完整 release/process/hash/rollback 证据见
+  `docs/tasks/T3.5i-dual-host-retention-rollout.md`。
 
 ### 已定界、暂缓（不阻塞 M1）
 - **T1.4b / 观测缺口 bug #4**：raw JSONL v1 缺 causal live apply/resync journal，无法把
@@ -192,40 +199,33 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 - **T2.2b daily-temperature capacity**：3,366 assets 现场出现 reconnect/reset、数十至数百秒
   receive lag 与大量 Redis channel full，需独立阶梯负载/分片设计；不混入 BTC/ETH soak。
   卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
-- **T2.3h recording retention / disk guard**：当前 recorder 只做 256 MiB 分段、不清理；
-  T3.5h 已把 recordings/evidence 迁到 200 GiB 数据盘并将 root 恢复到 29% used，解除本次 24h
-  窗口阻塞；但 reference evidence 仍约以 9–14 GB/day 增长，177 GiB 可用空间只约 12–20 天。
-  restart/append-only proof 依赖连续 prefix，禁止用通用删除脚本。bounded retention、restart-safe
-  epoch/manifest 与磁盘水位告警仍须另卡实现。卡：
-  `docs/tasks/T2.3h-recording-retention-disk-guard.md`。
-
 ### 待做（Claude/人工，涉及生产机/长期运行）
-- **T3.2**：扩盘和新 START/RUN/proof/baseline 已完成；继续跑到
-  `2026-07-27T15:58:46Z` 后执行独立 duration/cadence/raw/summary/process/journal/Redis/strict
+- **T3.2**：T2.3h 发布后的新 START/RUN/proof/baseline 已完成；继续跑到
+  `2026-07-29T22:24:39Z` 后执行独立 duration/cadence/raw/summary/process/journal/Redis/strict
   coverage 终验（见 §6）。
 
 ## 6. 环境与 soak 现状
 - **Proxmox VM**：`ssh zhengmao@192.168.50.110`（Ubuntu，2C/3G，sudo 免密，Rust 工具链 + Redis 已装）。VM 上原生构建（本机 macOS ARM 与 VM x86_64 异构，`infra/deploy.sh` 的 rsync 二进制只适用同架构；跨架构走 VM 本地 `cargo build --release`）。
-- **当前 accepted release**：source `e6868cac76ce6ff92bb4a55ad7e057ab7f4087dd`，
-  release `/home/zhengmao/releases/polymarket-20260726T092500Z-e6868ca/`。marketdata 于
-  `2026-07-26T15:30:48Z` 从新盘启动，PID `220051`、InvocationID
-  `39597f1999cc435eb0055f13f36f5796`、NRestarts=0，release/live/proc SHA256 均为
-  `11a6e88a0164637098a8405427bc2979f22647d924e7729a6cfc7bbc99b4e573`。当前动态 catalog 为
-  12 markets / 24 assets，全 Synced，WS healthy/stable。dashboard PID `84751` 与 Redis PID
-  `2282` 未重启；daily-temperature inactive。完整 code release 证据见 T3.5g，存储/重启证据见
-  T3.5h。
-- **当前 T3.2c 正式 24h 窗口**：START `2026-07-26T15:58:46Z`、RUN
-  `1785081526180-227029`、最早完成时间 `2026-07-27T15:58:46Z`。marketdata proof SHA256
-  `5859939f62e3e93f03038074b7e665309d02f2c801a7d2e6f49f14d3f57e3ca2`，proof/process/release/
-  journal witness 均匹配，breach absent；validator PID `227029` / InvocationID
-  `58ea0cc6ef8145f48e619908d237c371`，health/verdict timers active/waiting。首 10 rounds 核心指标
-  全绿，但 24h duration 与最终 100% content-resolved gate 尚未完成。
+- **当前 accepted release**：source `c9b44331b2ec3a0c5caaad70ab1e12fb16453a94`，
+  release `/home/zhengmao/releases/polymarket-20260728T220245Z-c9b4433/`，manifest SHA256
+  `dc0a51ff62339c89adbb874dfd491c0f64afa152faa12b140f5ce44f82d14fbc`。marketdata PID
+  `282121` / InvocationID `1815d99afa444bf3a9de3548596f4572`，validator PID `284698` /
+  InvocationID `c2caac3000de4db2a4df9c7043e8bcfa`，均 NRestarts=0。dashboard PID `259242` 与
+  Redis PID `259202` 在切换中保持不变；当前动态 catalog 为 12 markets / 24 assets，全 Synced，
+  WS healthy/stable，daily-temperature inactive。
+- **当前 T3.2c 正式 24h 窗口**：START `2026-07-28T22:24:39Z`、RUN
+  `1785277479785-284698`、最早完成时间 `2026-07-29T22:24:39Z`。marketdata proof SHA256
+  `bc08e423796c1726a8ecdefdeb102b8b8b6df86cd9c519f7adc89b027f77b681`，metrics baseline SHA256
+  `3d6a70138adce7b8dbe34800db7431e64525270d97d77e3f9a7395ab451ff87f`；proof/process/release/
+  journal/daily-temperature checks 全 true，breach absent，health/verdict timers active/waiting。封存
+  early gate 12 rounds / 288 validations 核心 fault 全 0、rolling resolved 24/24；24h duration 与
+  最终 100% content-resolved gate 尚未完成。
 - **当前存储**：`/dev/sdb1`（UUID `cd49efef-41b1-4284-8bee-8fe3f7eb6985`）挂载 `/data`；
   `/data/polymarket/reference-evidence` bind 到 `/var/lib/pm-reference-evidence`，live writer FD 均在
-  device `8,17`。root 为 29% used / 约 22 GiB available；数据盘为 10% used / 约 177 GiB
-  available。immutable ops release 为
-  `/home/zhengmao/releases/polymarket-storage-20260726T151932Z-db8ab21/`，manifest 文件 SHA256
-  `a214245ac7625e09c81a1f7e382943b9ee4e016ad0c413848b1dd3d5fc2c14e6`。
+  device `8,17`。root 约 27% used；数据盘约 36% used / 135,373,058,048 bytes available。T2.3h
+  retention timer active/waiting：active epoch=1、incomplete=0、legacy protected files=49 /
+  53,054,274,161 bytes，planned/deleted/failure=0、storage complete=true。旧 soak 归档于
+  `/data/polymarket/soak-archive/pre-c9b4433-20260728T221210Z`。
 - **T2.3f 现场 episodes**：03:24:15–03:29:45Z，ETH Down asset 连续 11 rounds
   `VIEW_DIRTY(HashMismatch)`，约 330 秒后恢复；REST/Redis/recorder/continuity 均无 failure，
   资源没有饱和，raw DRIFT/CONTENT_MISMATCH/non-resync drift 仍为 0。RCA 证明 REST snapshot
@@ -260,7 +260,7 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `1784936717340-86324`；首 10 rounds 核心计数全 0，随后在 `23:55:01Z` 捕获一个约五分钟的
   AmbiguousResyncCutoff VIEW_DIRTY liveness 缺口。它没有产生 DRIFT/MISMATCH，但 T2.3d 发布改变
   marketdata invocation，因此旧窗口封存于 `~/soak/pre-t23d-20260725T003131Z/`，不能续算。
-- **最近一次正式窗口（已失效）**：起点 `2026-07-24T17:36:56Z`，validator run
+- **T3.5c 后的旧正式窗口（已失效）**：起点 `2026-07-24T17:36:56Z`，validator run
   `1784914616393-57244`；marketdata PID 48788 / InvocationID
   `fa5cc5e363d642fbbe6e82d43e5011f3` / `NRestarts=0`。continuity proof 为
   `~/soak/SOAK-MARKETDATA-PROOF.json`（mode `0444`，SHA256
@@ -288,20 +288,25 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
   `i-09ec2838e7c2b69e5` 为 `t3.small` / 2 vCPU / 2 GiB、public `52.209.114.170`、private
   `10.42.0.4`；10 GiB encrypted root + 200 GiB encrypted data
   `vol-03b36d44707e9c246`。data UUID `edf12abf-d14b-4b6e-b6b1-5d11628d5e12` 挂 `/data`，
-  reference evidence bind fail closed。marketdata PID `9164`、validator PID `9523`、dashboard
-  PID `9424`，全部 active/NRestarts=0，Redis loopback-only，executor absent，daily-temperature
-  instance inactive/disabled/not-wanted。
+  reference evidence bind fail closed。marketdata PID `62344` / InvocationID
+  `01ab360ec96c4ff592a14f3780473838`，validator PID `63080` / InvocationID
+  `a7135570f95d4b2b899e22ead17531ee`，均 active/NRestarts=0；dashboard PID `9424` 与 Redis PID
+  `32343` 未重启，executor absent，daily-temperature inactive/disabled/not-wanted。
   Dashboard 为 `http://52.209.114.170:8765/`，仅现有 SG `/32` 可访问。release 为
-  `/opt/polymarket/releases/polymarket-20260726T184449Z-aws-t34`；sealed 运维证据在
-  `/data/polymarket/deployments/aws-t34-final-20260726T191221Z/`，最终 audit/collector helper 已
-  fail-closed 同步且未重启服务。
+  `/opt/polymarket/releases/polymarket-20260728T221635Z-c9b4433`；T3.4c helper release 为
+  `/opt/polymarket/releases/polymarket-ops-20260728T225322Z-315575d`，sealed 运维证据在
+  `/data/polymarket/deployments/aws-c9b4433-t34c-final-20260728T225418Z`。collector cutoff 内 54
+  rounds 与全 catalog 24 comparisons 的 fail-closed audit 均 PASS；cutoff 后追加记录不属于该
+  封存快照。maintenance status timer active，明确
+  保留 kernel reboot debt，未执行 APT/reboot。
 - **旧 executor 真相**：旧笔记称已冻结，实测一直在跑（exec_enabled=true，1470 posted / 250 error），已停机。建议用户核对 Polymarket 账户实际成交/余额。
 
 ## 7. 已知未决问题
-1. **正式 24h soak 正在运行，最终裁决未到时**：200 GiB 扩盘、迁移、新 START/RUN/proof/
-   baseline 均已完成，最早终验时间为 `2026-07-27T15:58:46Z`。当前首 10 rounds 核心指标为 0，
-   但仍须跑满 duration 并满足最新 catalog round 100% content-resolved；不得把滚动状态提前称为
-   PASS。按 9–14 GB/day 增长，数据盘剩余空间约 12–20 天，T2.3h 长期 retention/水位告警仍未完成。
+1. **正式 24h soak 正在运行，最终裁决未到时**：T2.3h 双环境发布后已从新的
+   START/RUN/proof/baseline 起算，最早终验时间为 `2026-07-29T22:24:39Z`。封存 early gate 的
+   核心指标为 0，但仍须跑满 duration 并满足 latest catalog 100% content-resolved；不得把滚动
+   状态提前称为 PASS。bounded retention/disk guard 已实现并 active，legacy evidence 仍按契约
+   只保护不自动删除。
 2. **T3.1e upstream same-timestamp reference fork**：原窗口的唯一 true drift 已证明不是本地
    mirror defect，而是 WS/REST 对同 timestamp 发布两个自洽版本。raw fail-closed 记录继续保留；
    append-only retrospective reconciliation 的 writer/permission/validator 已通过短 canary，但仍需
@@ -322,6 +327,9 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
    但当前只比较各自 rolling summary。正式网络优势结论必须在两边时钟 gate 通过后，以
    market/timestamp/hash/occurrence 对 raw events 做逐事件配对，并报告 matched/unmatched 与
    `AWS recv_ts_us - Proxmox recv_ts_us` 分位数；不能把两个独立窗口误称 paired measurement。
+9. **AWS kernel reboot debt 尚未执行**：maintenance status 明确报告
+   `linux-image-6.17.0-1019-aws linux-base` 需要 reboot；当前服务健康且本轮没有获得执行 APT/reboot
+   的独立变更窗口，因此 marker 保留，不能把 status oneshot success 误称系统已完成维护。
 
 ## 8. 后续里程碑（不在 M1）
 - M2：信号引擎内联（crypto-hourly `YES+NO ask<1` 套利；temperature `ask≥0.9` FAK 1USD）+ alert 分发。事故回归矩阵 6 条"架构性消除"项需在此回访。
