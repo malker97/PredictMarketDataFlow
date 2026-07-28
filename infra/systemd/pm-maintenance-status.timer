@@ -1,0 +1,12 @@
+[Unit]
+Description=Report pending Polymarket host maintenance hourly
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pm-maintenance-status.service
+
+[Install]
+WantedBy=timers.target
