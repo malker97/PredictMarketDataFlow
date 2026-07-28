@@ -40,10 +40,73 @@ binaries or runtime configuration:
 - `collect-deployment-evidence.sh` -> `/usr/local/libexec/pm-collect-deployment-evidence`
   (`0755 root:root`)
 
+## Controlled package maintenance
+
+Ubuntu 24.04 may run `needrestart` non-interactively after `unattended-upgrade`. The AWS host keeps
+daily security installation enabled, but package maintenance must not restart the live mirror,
+validator, dashboard, or Redis and must never reboot the host automatically. New instances install
+these controls through `cloud-init.sh`:
+
+- `host/99-polymarket-unattended-upgrades` ->
+  `/etc/apt/apt.conf.d/99-polymarket-unattended-upgrades` (`0644 root:root`): explicitly disables
+  automatic reboot without changing allowed origins, cadence, or package selection.
+- `host/polymarket-needrestart.conf` -> `/etc/needrestart/conf.d/polymarket.conf`
+  (`0644 root:root`): excludes `pm-marketdata@*`, `pm-validator@*`, `pm-dashboard`, and Redis from
+  Ubuntu 24.04's automatic `needrestart` action.
+- `host/polymarket-policy-rc.d` -> `/usr/local/libexec/polymarket-policy-rc.d`, linked from
+  `/usr/sbin/policy-rc.d`: returns Debian policy code 101 for package-script start/stop/restart of
+  the protected units. Unrelated services and non-mutating status checks remain allowed. Cloud-init
+  refuses to overwrite a different pre-existing `policy-rc.d`; merge an existing host policy under
+  review instead of silently replacing it.
+- `maintenance-status.sh` plus `pm-maintenance-status.{service,timer}` -> an hourly journal event and
+  `/run/polymarket-maintenance/status`. This surfaces the canonical `/run/reboot-required` marker and
+  `/run/reboot-required.pkgs` without consuming either one.
+- `polymarket-maintenance.sh` -> `/usr/local/sbin/polymarket-maintenance` (`0755 root:root`): the
+  explicit service maintenance workflow.
+
+Because `user_data_replace_on_change = true`, a Terraform apply of this cloud-init change would
+replace an existing EC2 instance. Do not apply it merely to retrofit a running host. Install the
+reviewed files through a separately authorized host deployment, then verify the effective policy:
+
+```sh
+apt-config dump | grep -E 'Unattended-Upgrade::Automatic-Reboot'
+sudo perl -c /etc/needrestart/conf.d/polymarket.conf
+systemctl status pm-maintenance-status.timer --no-pager
+cat /run/polymarket-maintenance/status
+```
+
+The operator workflow is deliberately two-step. With no argument it is read-only and prints current
+PIDs/InvocationIDs/restart counts, mount state, reboot debt, and the exact plan:
+
+```sh
+sudo /usr/local/sbin/polymarket-maintenance
+```
+
+Only the explicit flag executes maintenance:
+
+```sh
+sudo /usr/local/sbin/polymarket-maintenance --execute
+```
+
+Execution requires all protected services and both evidence mounts to be healthy. It first seals a
+normal deployment-evidence bundle, then stops validator -> dashboard -> marketdata -> Redis and
+starts Redis -> marketdata -> dashboard -> health gate -> validator. Any failure triggers a
+best-effort restore in the same dependency order. The script does not run APT and never invokes
+shutdown or reboot. If `reboot_required=true` remains afterward, schedule a separate approved reboot
+window; do not clear the marker by hand. It has no wallet, key, credential, or order-execution path.
+
+This policy trades immediate activation of protected-daemon library fixes for process continuity:
+packages still install automatically, while the old mapped code remains live until the explicit
+maintenance restart. Treat a pending restart/reboot as maintenance debt and clear it promptly in an
+approved window. Ubuntu documents the Noble `needrestart` behavior in the
+[24.04 release notes](https://documentation.ubuntu.com/release-notes/24.04/) and unattended reboot
+controls in [Automatic updates](https://documentation.ubuntu.com/server/how-to/software/automatic-updates/).
+
 The evidence collector accepts a single directory name, not a path, and always writes below
 `/data/polymarket/deployments/`. Run the local fail-closed gate regression with:
 
 ```sh
 python3 -m unittest infra/aws/test_audit_validator_rounds.py
 infra/aws/test_collect_deployment_evidence.sh
+infra/aws/test_maintenance_policy.sh
 ```

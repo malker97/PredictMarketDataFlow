@@ -1,0 +1,4 @@
+// Keep daily security updates enabled, but never let unattended-upgrades reboot this host.
+// A reboot-required marker is surfaced by pm-maintenance-status for an explicit window.
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "false";

@@ -24,7 +24,15 @@ resource "aws_instance" "polymarket" {
   disable_api_termination              = false
   instance_initiated_shutdown_behavior = "stop"
 
-  user_data                   = file("${path.module}/cloud-init.sh")
+  user_data = templatefile("${path.module}/cloud-init.sh", {
+    maintenance_script         = file("${path.module}/polymarket-maintenance.sh")
+    maintenance_status_script  = file("${path.module}/maintenance-status.sh")
+    maintenance_status_service = file("${path.module}/../systemd/pm-maintenance-status.service")
+    maintenance_status_timer   = file("${path.module}/../systemd/pm-maintenance-status.timer")
+    needrestart_config         = file("${path.module}/host/polymarket-needrestart.conf")
+    package_service_policy     = file("${path.module}/host/polymarket-policy-rc.d")
+    unattended_upgrades_config = file("${path.module}/host/99-polymarket-unattended-upgrades")
+  })
   user_data_replace_on_change = true
 
   metadata_options {
