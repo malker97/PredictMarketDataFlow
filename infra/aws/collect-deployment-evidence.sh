@@ -17,12 +17,37 @@ comparison_passes() {
     '
 }
 
+validator_run_id_matches_process() {
+    local run_id=$1
+    local pid=$2
+    local process_started_at_ms=$3
+    local run_started_at_ms run_pid
+
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ $process_started_at_ms =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ $run_id =~ ^([1-9][0-9]*)-([1-9][0-9]*)$ ]] || return 1
+    run_started_at_ms=${BASH_REMATCH[1]}
+    run_pid=${BASH_REMATCH[2]}
+    [[ $run_pid == "$pid" ]] || return 1
+    ((run_started_at_ms >= process_started_at_ms)) || return 1
+    ((run_started_at_ms - process_started_at_ms <= 60000)) || return 1
+}
+
 if [[ ${1:-} == --validate-comparison ]]; then
     [[ $# -eq 2 ]] || {
         echo "usage: collect-deployment-evidence.sh --validate-comparison ASSET_ID" >&2
         exit 2
     }
     comparison_passes "$2" >/dev/null
+    exit
+fi
+
+if [[ ${1:-} == --validate-run-id ]]; then
+    [[ $# -eq 4 ]] || {
+        echo "usage: collect-deployment-evidence.sh --validate-run-id RUN_ID PID PROCESS_STARTED_AT_MS" >&2
+        exit 2
+    }
+    validator_run_id_matches_process "$2" "$3" "$4"
     exit
 fi
 
@@ -42,10 +67,40 @@ if [[ -e $output ]]; then
     exit 1
 fi
 
+validator_unit=pm-validator@crypto-hourly.service
+validator_pid_before=$(systemctl show "$validator_unit" -p MainPID --value)
+validator_invocation_before=$(systemctl show "$validator_unit" -p InvocationID --value)
+validator_restarts_before=$(systemctl show "$validator_unit" -p NRestarts --value)
+validator_started_before=$(systemctl show "$validator_unit" -p ExecMainStartTimestamp --value)
+validator_started_epoch_ms=$(date --date="$validator_started_before" +%s%3N)
+[[ $validator_pid_before =~ ^[1-9][0-9]*$ ]]
+[[ $validator_invocation_before =~ ^[0-9a-f]{32}$ ]]
+[[ $validator_restarts_before == 0 ]]
+[[ $(systemctl show "$validator_unit" -p ActiveState --value) == active ]]
+
 install -d -o root -g root -m 0750 "$output"
 cp /var/lib/pm-validator-crypto-hourly/validation.jsonl "$output/validation.jsonl"
-/usr/local/libexec/pm-audit-validator-rounds "$output/validation.jsonl" \
-    >"$output/validator-10-round-audit.json"
+mapfile -t validator_run_ids < <(
+    jq -r --arg suffix "-$validator_pid_before" '
+        select(
+            (.record_type == "validation" or .record_type == "summary")
+            and (.run_id | type == "string")
+            and (.run_id | endswith($suffix))
+        )
+        | .run_id
+    ' "$output/validation.jsonl" | sort -u
+)
+[[ ${#validator_run_ids[@]} -eq 1 ]] || {
+    echo "expected exactly one run_id for validator PID $validator_pid_before" >&2
+    exit 1
+}
+validator_run_id=${validator_run_ids[0]}
+validator_run_id_matches_process \
+    "$validator_run_id" "$validator_pid_before" "$validator_started_epoch_ms"
+printf '%s\n' "$validator_run_id" >"$output/validator-run-id.txt"
+/usr/local/libexec/pm-audit-validator-rounds \
+    "$output/validation.jsonl" --run-id "$validator_run_id" \
+    >"$output/validator-run-audit.json"
 
 curl -fsS http://127.0.0.1:8765/api/v1/health >"$output/dashboard-health.json"
 jq -e '
@@ -119,7 +174,7 @@ redis-cli INFO memory stats commandstats >"$output/redis-info.txt"
 ss -lntp >"$output/listening-sockets.txt"
 
 marketdata_pid=$(systemctl show pm-marketdata@crypto-hourly.service -p MainPID --value)
-validator_pid=$(systemctl show pm-validator@crypto-hourly.service -p MainPID --value)
+validator_pid=$validator_pid_before
 dashboard_pid=$(systemctl show pm-dashboard.service -p MainPID --value)
 sha256sum \
     /usr/local/bin/pm-marketdata "/proc/${marketdata_pid}/exe" \
@@ -141,6 +196,12 @@ journalctl \
 journalctl -u pm-marketdata@crypto-hourly.service --no-pager \
     | grep 'event_type="metrics_summary"' \
     | tail -n 1 >"$output/latest-metrics-summary.log"
+
+[[ $(systemctl show "$validator_unit" -p MainPID --value) == "$validator_pid_before" ]]
+[[ $(systemctl show "$validator_unit" -p InvocationID --value) == "$validator_invocation_before" ]]
+[[ $(systemctl show "$validator_unit" -p NRestarts --value) == "$validator_restarts_before" ]]
+[[ $(systemctl show "$validator_unit" -p ExecMainStartTimestamp --value) == "$validator_started_before" ]]
+[[ $(systemctl show "$validator_unit" -p ActiveState --value) == active ]]
 
 (
     cd "$output"

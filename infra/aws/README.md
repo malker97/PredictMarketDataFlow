@@ -103,7 +103,17 @@ approved window. Ubuntu documents the Noble `needrestart` behavior in the
 controls in [Automatic updates](https://documentation.ubuntu.com/server/how-to/software/automatic-updates/).
 
 The evidence collector accepts a single directory name, not a path, and always writes below
-`/data/polymarket/deployments/`. Run the local fail-closed gate regression with:
+`/data/polymarket/deployments/`. Validator JSONL is append-only across process restarts, so the
+collector binds the snapshot to the unique run whose suffix matches the current validator PID and
+whose timestamp matches the current systemd process start, then checks the process identity again
+before sealing. The auditor requires an explicit `--run-id`, requires that run to be the terminal
+append segment, and checks every complete round in it (at least ten); it never searches older runs
+for one that passes. Unknown verdict/content values fail closed. Short `VIEW_DIRTY` episodes must
+resolve after at most two consecutive rounds and before the audit boundary, while any
+DRIFT/MISMATCH/source/non-resync fault still fails immediately. The live health and per-asset
+comparison gates remain strictly all-Synced and Dirty-free.
+
+Run the local fail-closed gate regression with:
 
 ```sh
 python3 -m unittest infra/aws/test_audit_validator_rounds.py
