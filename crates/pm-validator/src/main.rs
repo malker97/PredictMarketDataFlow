@@ -10,9 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pm_validator::{
     prove_reference_fork, ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter,
     MirrorValidator, ReconciliationFailureReason, RedisViewReaderClient, ReferenceForkCandidate,
-    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkProofRequest,
-    ReferenceForkProofResult, ReferenceForkStatus, ReferenceForkTracker, ReferenceForkVerification,
-    ReportKind, SummaryReport, ValidationEvent, ValidationInspection, ValidatorConfig,
+    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkProofAttempt,
+    ReferenceForkProofRequest, ReferenceForkProofResult, ReferenceForkRuntimeErrorCode,
+    ReferenceForkStatus, ReferenceForkTracker, ReferenceForkVerification, ReportKind,
+    SummaryReport, ValidationEvent, ValidationInspection, ValidatorConfig,
     DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, VIEW_SCHEMA_VERSION,
 };
 use serde::Deserialize;
@@ -49,6 +50,12 @@ Options:
                                 Bounded proof queue capacity (default: 16)
   --reference-fork-max-scan-bytes N
                                 Maximum bytes read by one proof (default: 34359738368)
+  --reference-fork-retry-base-ms N
+                                Initial pending-proof retry delay (default: 60000)
+  --reference-fork-retry-max-ms N
+                                Maximum pending-proof retry delay (default: 900000)
+  --reference-fork-max-scan-attempts N
+                                Maximum filesystem scans per candidate (default: 1)
   --once                        Run exactly one round, then emit the final report
   -h, --help                    Show this help
 
@@ -61,7 +68,8 @@ Environment fallbacks:
   PM_VALIDATOR_REDIS_TIMEOUT_MS, PM_VALIDATOR_REST_TIMEOUT_MS,
   PM_VALIDATOR_REFERENCE_FORK_OUTPUT, PM_VALIDATOR_REFERENCE_EVIDENCE_DIR,
   PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS, PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING,
-  PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES
+  PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES, PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS,
+  PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS, PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS
 ";
 
 const DEFAULT_REFERENCE_EVIDENCE_FRESHNESS_MS: u64 = 90_000;
@@ -69,6 +77,60 @@ const DEFAULT_REFERENCE_FORK_MAX_PENDING: u64 = 16;
 // The scanner is streaming and charges both acquisition and the independent stable-prefix reread.
 // A 24h raw run can exceed 2 GiB even though verifier heap use remains bounded.
 const DEFAULT_REFERENCE_FORK_MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const DEFAULT_REFERENCE_FORK_RETRY_BASE_MS: u64 = 60_000;
+const DEFAULT_REFERENCE_FORK_RETRY_MAX_MS: u64 = 900_000;
+const DEFAULT_REFERENCE_FORK_MAX_SCAN_ATTEMPTS: u64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReferenceProofRetryPolicy {
+    base_ms: u64,
+    max_ms: u64,
+    max_scan_attempts: u32,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReferenceProofAttemptState {
+    retry_failures: u32,
+    scan_attempts: u32,
+    next_retry_at_ms: u64,
+    last_reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProofRetryDecision {
+    Backoff { retry_at_ms: u64 },
+    ScanAttemptsExhausted,
+}
+
+impl ReferenceProofAttemptState {
+    fn ready(&self, now_ms: u64) -> bool {
+        now_ms >= self.next_retry_at_ms
+    }
+
+    fn record_pending(
+        &mut self,
+        now_ms: u64,
+        reason: impl Into<String>,
+        file_scan_started: bool,
+        policy: ReferenceProofRetryPolicy,
+    ) -> ProofRetryDecision {
+        self.last_reason = Some(reason.into());
+        if file_scan_started {
+            self.scan_attempts = self.scan_attempts.saturating_add(1);
+            if self.scan_attempts >= policy.max_scan_attempts {
+                return ProofRetryDecision::ScanAttemptsExhausted;
+            }
+        }
+        self.retry_failures = self.retry_failures.saturating_add(1);
+        let shift = self.retry_failures.saturating_sub(1).min(63);
+        let multiplier = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let delay_ms = policy.base_ms.saturating_mul(multiplier).min(policy.max_ms);
+        self.next_retry_at_ms = now_ms.saturating_add(delay_ms);
+        ProofRetryDecision::Backoff {
+            retry_at_ms: self.next_retry_at_ms,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ReferenceForkCli {
@@ -77,6 +139,7 @@ struct ReferenceForkCli {
     evidence_freshness: Duration,
     max_pending: usize,
     max_scan_bytes: u64,
+    retry_policy: ReferenceProofRetryPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -88,7 +151,7 @@ struct ReferenceProofJob {
 #[derive(Debug)]
 struct ReferenceProofCompletion {
     candidate_id: String,
-    result: Result<ReferenceForkProofResult, String>,
+    result: Result<ReferenceForkProofAttempt, String>,
 }
 
 struct ReferenceForkRuntime {
@@ -100,6 +163,8 @@ struct ReferenceForkRuntime {
     open_candidates: BTreeSet<String>,
     queued_candidates: BTreeSet<String>,
     retained_convergences: BTreeMap<String, ReferenceForkConvergence>,
+    attempt_states: BTreeMap<String, ReferenceProofAttemptState>,
+    retry_policy: ReferenceProofRetryPolicy,
     max_pending: usize,
 }
 
@@ -256,6 +321,8 @@ impl ReferenceForkRuntime {
             open_candidates: BTreeSet::new(),
             queued_candidates: BTreeSet::new(),
             retained_convergences: BTreeMap::new(),
+            attempt_states: BTreeMap::new(),
+            retry_policy: config.retry_policy,
             max_pending: config.max_pending,
         })
     }
@@ -303,10 +370,15 @@ impl ReferenceForkRuntime {
         let candidates = self
             .tracker
             .pending_candidates_for_asset(&inspection.outcome.asset_id);
+        let now_ms = unix_timestamp_ms();
         let mut worker_closed = Vec::new();
         for candidate in candidates {
             if !self.open_candidates.contains(&candidate.candidate_id)
                 || self.queued_candidates.contains(&candidate.candidate_id)
+                || self
+                    .attempt_states
+                    .get(&candidate.candidate_id)
+                    .is_some_and(|state| !state.ready(now_ms))
             {
                 continue;
             }
@@ -355,61 +427,108 @@ impl ReferenceForkRuntime {
                 continue;
             }
             match completion.result {
-                Ok(ReferenceForkProofResult::Verification(
-                    ReferenceForkVerification::Reconciled(proof),
-                )) => self.record_terminal(
-                    &completion.candidate_id,
-                    ReferenceForkStatus::Reconciled,
-                    vec!["independent_reference_fork_proof".to_owned()],
-                    Some(*proof),
-                )?,
-                Ok(ReferenceForkProofResult::Verification(
-                    ReferenceForkVerification::Unresolved { reasons },
-                )) => {
-                    let reason_codes = reasons
-                        .iter()
-                        .map(|reason| reason.code().to_owned())
-                        .collect::<Vec<_>>();
-                    if reasons
-                        .iter()
-                        .any(|reason| proof_reason_is_invalid(*reason))
-                    {
-                        self.record_terminal(
-                            &completion.candidate_id,
-                            ReferenceForkStatus::Invalid,
-                            reason_codes,
-                            None,
-                        )?;
-                    } else if reasons
-                        .iter()
-                        .any(|reason| proof_reason_is_irrecoverable(*reason))
-                    {
-                        self.record_terminal(
-                            &completion.candidate_id,
-                            ReferenceForkStatus::Unresolved,
-                            reason_codes,
-                            None,
-                        )?;
-                    } else {
-                        eprintln!(
-                            "pm-validator: reference-fork proof remains pending for {}: {}",
-                            completion.candidate_id,
-                            reason_codes.join(",")
-                        );
+                Ok(attempt) => match attempt.result {
+                    ReferenceForkProofResult::Verification(
+                        ReferenceForkVerification::Reconciled(proof),
+                    ) => self.record_terminal(
+                        &completion.candidate_id,
+                        ReferenceForkStatus::Reconciled,
+                        vec!["independent_reference_fork_proof".to_owned()],
+                        Some(*proof),
+                    )?,
+                    ReferenceForkProofResult::Verification(
+                        ReferenceForkVerification::Unresolved { reasons },
+                    ) => {
+                        let reason_codes = reasons
+                            .iter()
+                            .map(|reason| reason.code().to_owned())
+                            .collect::<Vec<_>>();
+                        if reasons
+                            .iter()
+                            .any(|reason| proof_reason_is_invalid(*reason))
+                        {
+                            self.record_terminal(
+                                &completion.candidate_id,
+                                ReferenceForkStatus::Invalid,
+                                reason_codes,
+                                None,
+                            )?;
+                        } else if reasons
+                            .iter()
+                            .any(|reason| proof_reason_is_irrecoverable(*reason))
+                        {
+                            self.record_terminal(
+                                &completion.candidate_id,
+                                ReferenceForkStatus::Unresolved,
+                                reason_codes,
+                                None,
+                            )?;
+                        } else {
+                            self.defer_or_exhaust(
+                                &completion.candidate_id,
+                                reason_codes,
+                                attempt.file_scan_started,
+                            )?;
+                        }
                     }
-                }
-                Ok(ReferenceForkProofResult::Unresolved(error)) => {
-                    eprintln!(
-                        "pm-validator: reference-fork runtime proof remains pending for {}: {error}",
-                        completion.candidate_id
-                    );
-                }
+                    ReferenceForkProofResult::Unresolved(error) => {
+                        if error.code == ReferenceForkRuntimeErrorCode::ScanLimitExceeded {
+                            self.record_terminal(
+                                &completion.candidate_id,
+                                ReferenceForkStatus::Unresolved,
+                                vec![error.code.code().to_owned()],
+                                None,
+                            )?;
+                        } else {
+                            self.defer_or_exhaust(
+                                &completion.candidate_id,
+                                vec![error.code.code().to_owned()],
+                                attempt.file_scan_started,
+                            )?;
+                        }
+                    }
+                },
                 Err(error) => self.record_terminal(
                     &completion.candidate_id,
                     ReferenceForkStatus::Invalid,
                     vec![format!("invalid_proof_job:{error}")],
                     None,
                 )?,
+            }
+        }
+        Ok(())
+    }
+
+    fn defer_or_exhaust(
+        &mut self,
+        candidate_id: &str,
+        reason_codes: Vec<String>,
+        file_scan_started: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let reason = reason_codes.join(",");
+        let decision = self
+            .attempt_states
+            .entry(candidate_id.to_owned())
+            .or_default()
+            .record_pending(
+                unix_timestamp_ms(),
+                reason.clone(),
+                file_scan_started,
+                self.retry_policy,
+            );
+        match decision {
+            ProofRetryDecision::Backoff { retry_at_ms } => {
+                eprintln!(
+                    "pm-validator: reference-fork proof remains pending for {candidate_id}: {reason}; retry_at_ms={retry_at_ms}"
+                );
+            }
+            ProofRetryDecision::ScanAttemptsExhausted => {
+                self.record_terminal(
+                    candidate_id,
+                    ReferenceForkStatus::Unresolved,
+                    vec!["scan_attempts_exhausted".to_owned(), reason],
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -433,6 +552,7 @@ impl ReferenceForkRuntime {
         self.open_candidates.remove(candidate_id);
         self.queued_candidates.remove(candidate_id);
         self.retained_convergences.remove(candidate_id);
+        self.attempt_states.remove(candidate_id);
         Ok(())
     }
 
@@ -666,6 +786,21 @@ impl Cli {
             "PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES",
             DEFAULT_REFERENCE_FORK_MAX_SCAN_BYTES,
         )?;
+        let mut reference_fork_retry_base_ms = env_millis(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS",
+            DEFAULT_REFERENCE_FORK_RETRY_BASE_MS,
+        )?;
+        let mut reference_fork_retry_max_ms = env_millis(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS",
+            DEFAULT_REFERENCE_FORK_RETRY_MAX_MS,
+        )?;
+        let mut reference_fork_max_scan_attempts = env_u64(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS",
+            DEFAULT_REFERENCE_FORK_MAX_SCAN_ATTEMPTS,
+        )?;
         let mut legacy_freshness_cli = None;
         let mut exchange_freshness_cli = None;
         let mut publication_freshness_cli = None;
@@ -767,6 +902,18 @@ impl Cli {
                     reference_fork_max_scan_bytes =
                         parse_u64(flag, &option_value(inline_value, &mut arguments, flag)?)?;
                 }
+                "--reference-fork-retry-base-ms" => {
+                    reference_fork_retry_base_ms =
+                        parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
+                "--reference-fork-retry-max-ms" => {
+                    reference_fork_retry_max_ms =
+                        parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
+                "--reference-fork-max-scan-attempts" => {
+                    reference_fork_max_scan_attempts =
+                        parse_u64(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
                 _ => return Err(format!("unknown option: {argument}")),
             }
         }
@@ -828,15 +975,33 @@ impl Cli {
                         "--reference-fork-max-scan-bytes must be greater than zero".to_owned()
                     );
                 }
+                if reference_fork_max_scan_attempts == 0 {
+                    return Err(
+                        "--reference-fork-max-scan-attempts must be greater than zero".to_owned(),
+                    );
+                }
+                if reference_fork_retry_max_ms < reference_fork_retry_base_ms {
+                    return Err(
+                        "--reference-fork-retry-max-ms must be at least --reference-fork-retry-base-ms"
+                            .to_owned(),
+                    );
+                }
                 let max_pending = usize::try_from(reference_fork_max_pending).map_err(|_| {
                     "--reference-fork-max-pending does not fit this platform".to_owned()
                 })?;
+                let max_scan_attempts = u32::try_from(reference_fork_max_scan_attempts)
+                    .map_err(|_| "--reference-fork-max-scan-attempts exceeds u32".to_owned())?;
                 Some(ReferenceForkCli {
                     output: reference_output,
                     evidence_dir,
                     evidence_freshness: Duration::from_millis(reference_evidence_freshness_ms),
                     max_pending,
                     max_scan_bytes: reference_fork_max_scan_bytes,
+                    retry_policy: ReferenceProofRetryPolicy {
+                        base_ms: reference_fork_retry_base_ms,
+                        max_ms: reference_fork_retry_max_ms,
+                        max_scan_attempts,
+                    },
                 })
             }
             None => None,
@@ -1337,6 +1502,72 @@ mod tests {
     }
 
     #[test]
+    fn proof_retry_state_uses_bounded_exponential_backoff() {
+        let policy = ReferenceProofRetryPolicy {
+            base_ms: 60_000,
+            max_ms: 900_000,
+            max_scan_attempts: 3,
+        };
+        let mut state = ReferenceProofAttemptState::default();
+
+        assert_eq!(
+            state.record_pending(1_000, "missing_evidence", false, policy),
+            ProofRetryDecision::Backoff {
+                retry_at_ms: 61_000
+            }
+        );
+        assert!(!state.ready(60_999));
+        assert!(state.ready(61_000));
+        assert_eq!(state.scan_attempts, 0);
+
+        for _ in 0..8 {
+            let _ = state.record_pending(61_000, "gate_stale", false, policy);
+        }
+        assert_eq!(state.next_retry_at_ms, 961_000);
+        assert_eq!(state.last_reason.as_deref(), Some("gate_stale"));
+    }
+
+    #[test]
+    fn proof_retry_state_bounds_expensive_scans_without_charging_preflight() {
+        let policy = ReferenceProofRetryPolicy {
+            base_ms: 60_000,
+            max_ms: 900_000,
+            max_scan_attempts: 1,
+        };
+        let mut state = ReferenceProofAttemptState::default();
+
+        assert!(matches!(
+            state.record_pending(0, "missing_evidence", false, policy),
+            ProofRetryDecision::Backoff { .. }
+        ));
+        assert_eq!(state.scan_attempts, 0);
+        assert_eq!(
+            state.record_pending(60_000, "asset_read_changed", true, policy),
+            ProofRetryDecision::ScanAttemptsExhausted
+        );
+        assert_eq!(state.scan_attempts, 1);
+    }
+
+    #[test]
+    fn proof_retry_backoff_is_isolated_per_candidate() {
+        let policy = ReferenceProofRetryPolicy {
+            base_ms: 60_000,
+            max_ms: 900_000,
+            max_scan_attempts: 1,
+        };
+        let mut states = BTreeMap::<String, ReferenceProofAttemptState>::new();
+        let _ = states
+            .entry("candidate-a".to_owned())
+            .or_default()
+            .record_pending(1_000, "missing_evidence", false, policy);
+
+        assert!(!states["candidate-a"].ready(1_001));
+        assert!(states
+            .get("candidate-b")
+            .is_none_or(|state| state.ready(1_001)));
+    }
+
+    #[test]
     fn split_freshness_defaults_match_validator_contract() {
         let cli = parse_cli(&["--asset", "asset-1"], &[]).unwrap();
 
@@ -1457,6 +1688,9 @@ mod tests {
                 ("PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS", "80000"),
                 ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING", "7"),
                 ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES", "123456"),
+                ("PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS", "70000"),
+                ("PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS", "800000"),
+                ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS", "2"),
             ],
         )
         .unwrap();
@@ -1469,6 +1703,41 @@ mod tests {
         assert_eq!(reference.evidence_freshness, Duration::from_millis(80_000));
         assert_eq!(reference.max_pending, 7);
         assert_eq!(reference.max_scan_bytes, 123_456);
+        assert_eq!(
+            reference.retry_policy,
+            ReferenceProofRetryPolicy {
+                base_ms: 70_000,
+                max_ms: 800_000,
+                max_scan_attempts: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn reference_fork_retry_defaults_are_resource_safe() {
+        let cli = parse_cli(
+            &[],
+            &[
+                ("PM_VALIDATOR_CATALOG_SOURCE", "crypto-hourly"),
+                (
+                    "PM_VALIDATOR_REFERENCE_FORK_OUTPUT",
+                    "/tmp/reference-fork.jsonl",
+                ),
+                (
+                    "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR",
+                    "/var/lib/pm-reference-evidence",
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cli.reference_fork.expect("reference mode").retry_policy,
+            ReferenceProofRetryPolicy {
+                base_ms: 60_000,
+                max_ms: 900_000,
+                max_scan_attempts: 1,
+            }
+        );
     }
 
     #[test]
@@ -1525,6 +1794,7 @@ mod tests {
         for (name, value) in [
             ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING", "0"),
             ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES", "0"),
+            ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS", "0"),
         ] {
             let error = parse_cli(
                 &[],
@@ -1541,6 +1811,22 @@ mod tests {
             .unwrap_err();
             assert!(error.contains("greater than zero"), "{error}");
         }
+
+        let error = parse_cli(
+            &[],
+            &[
+                base[0],
+                base[1],
+                (
+                    "PM_VALIDATOR_REFERENCE_EVIDENCE_DIR",
+                    "/var/lib/pm-reference-evidence",
+                ),
+                ("PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS", "60000"),
+                ("PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS", "59999"),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("must be at least"), "{error}");
     }
 
     #[test]

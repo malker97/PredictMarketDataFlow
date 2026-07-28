@@ -9,16 +9,17 @@ use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, LastTradePrice, Price, Size};
 use pm_orderbook::{generate_orderbook_summary_hash, OrderBook, SyncState};
 use pm_validator::{
-    reference_raw_sha1, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
-    RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent, ReconciliationFailureReason,
-    ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
-    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceGateState,
-    ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
-    ReferenceForkVerification, ReferenceForkVerificationInput, ReferenceIngressFence,
-    ReferenceJournalCheckpoint, ReferenceJournalRecord, ReferenceLineageDescriptor,
-    ReferenceLineageStatus, ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState,
-    RestCausalContext, SequentialScanCoverage, StablePrefixWitness, VerifiedWsHashEntry,
-    ViewSnapshotDocument, ViewSyncState, ViewTopDocument, WsCausalContext,
+    preflight_reference_fork, reference_raw_sha1, verify_reference_fork, RawIndexRecord,
+    RawPhysicalRecord, RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent,
+    ReconciliationFailureReason, ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext,
+    ReferenceDisposition, ReferenceEvidenceDocument, ReferenceEvidenceGate,
+    ReferenceEvidenceGateState, ReferenceEvidenceScan, ReferenceForkConvergence,
+    ReferenceForkObservation, ReferenceForkPreflightInput, ReferenceForkVerification,
+    ReferenceForkVerificationInput, ReferenceIngressFence, ReferenceJournalCheckpoint,
+    ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
+    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState, RestCausalContext,
+    SequentialScanCoverage, StablePrefixWitness, VerifiedWsHashEntry, ViewSnapshotDocument,
+    ViewSyncState, ViewTopDocument, WsCausalContext,
 };
 
 const ASSET: &str = "asset-a";
@@ -444,6 +445,18 @@ fn assert_unresolved(
     }
 }
 
+fn preflight(input: &ReferenceForkVerificationInput) -> Result<(), ReconciliationFailureReason> {
+    preflight_reference_fork(ReferenceForkPreflightInput {
+        source: &input.source,
+        now_ms: input.now_ms,
+        gate_freshness_ms: input.gate_freshness_ms,
+        gate_first: input.gate_first.as_ref(),
+        asset_first: &input.asset_first,
+        observation: &input.observation,
+        convergence: &input.convergence,
+    })
+}
+
 fn append_persisted_unjournaled_event(
     input: &mut ReferenceForkVerificationInput,
     event: MarketEvent,
@@ -497,6 +510,7 @@ fn sha1_matches_standard_vectors() {
 #[test]
 fn independently_replays_upstream_fork_and_higher_exact_convergence() {
     let input = fixture(false);
+    preflight(&input).expect("valid Redis evidence passes negative-only preflight");
     let ReferenceForkVerification::Reconciled(proof) = verify_reference_fork(&input) else {
         panic!("valid fork must reconcile");
     };
@@ -504,6 +518,100 @@ fn independently_replays_upstream_fork_and_higher_exact_convergence() {
     assert_eq!(proof.candidate_causal_seq, 2);
     assert_eq!(proof.convergence_causal_seq, 3);
     assert_ne!(proof.ws_hash, proof.rest_hash);
+}
+
+#[test]
+fn preflight_rejects_stale_or_unready_gate_before_scan() {
+    let mut stale = fixture(false);
+    stale.now_ms = stale
+        .gate_first
+        .as_ref()
+        .expect("gate")
+        .published_at_ms
+        .saturating_add(stale.gate_freshness_ms)
+        .saturating_add(1);
+    assert_eq!(
+        preflight(&stale),
+        Err(ReconciliationFailureReason::GateStale)
+    );
+
+    let mut unready = fixture(false);
+    unready.gate_first.as_mut().expect("gate").state = ReferenceEvidenceGateState::Invalid;
+    assert_eq!(
+        preflight(&unready),
+        Err(ReconciliationFailureReason::GateNotReady)
+    );
+}
+
+#[test]
+fn preflight_rejects_missing_or_invalid_asset_evidence_before_scan() {
+    let mut missing = fixture(false);
+    missing.asset_first.evidence = None;
+    assert_eq!(
+        preflight(&missing),
+        Err(ReconciliationFailureReason::MissingEvidence)
+    );
+
+    let mut pending = fixture(false);
+    pending
+        .asset_first
+        .evidence
+        .as_mut()
+        .expect("evidence")
+        .journal
+        .accepted_causal_seq += 1;
+    assert_eq!(
+        preflight(&pending),
+        Err(ReconciliationFailureReason::CheckpointInvalid)
+    );
+}
+
+#[test]
+fn preflight_marks_a_lineage_root_after_the_candidate_as_absent() {
+    let mut input = fixture(false);
+    input
+        .asset_first
+        .evidence
+        .as_mut()
+        .expect("evidence")
+        .lineage
+        .root_state
+        .as_mut()
+        .expect("root state")
+        .timestamp = Some("111".to_owned());
+    assert_eq!(
+        preflight(&input),
+        Err(ReconciliationFailureReason::CandidateNotFound)
+    );
+
+    input
+        .asset_first
+        .evidence
+        .as_mut()
+        .expect("evidence")
+        .lineage
+        .root_state
+        .as_mut()
+        .expect("root state")
+        .timestamp = Some("not-comparable".to_owned());
+    preflight(&input).expect("an incomparable timestamp cannot prove candidate absence");
+}
+
+#[test]
+fn preflight_reuses_candidate_and_convergence_self_verification() {
+    let mut bad_candidate = fixture(false);
+    bad_candidate.observation.rest_book.hash = "0".repeat(40);
+    assert_eq!(
+        preflight(&bad_candidate),
+        Err(ReconciliationFailureReason::RestNotSelfVerified)
+    );
+
+    let mut bad_convergence = fixture(false);
+    bad_convergence.convergence.rest_book.hash = "0".repeat(40);
+    assert_eq!(
+        preflight(&bad_convergence),
+        Err(ReconciliationFailureReason::ConvergenceNotExact)
+    );
 }
 
 #[test]
