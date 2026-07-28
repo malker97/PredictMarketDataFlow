@@ -7,6 +7,9 @@ Type=oneshot
 ExecStart=/usr/local/libexec/pm-maintenance-status
 RuntimeDirectory=polymarket-maintenance
 RuntimeDirectoryMode=0755
+# Type=oneshot becomes inactive after a successful run. Preserve the generated status until the
+# next run (or reboot) instead of letting systemd remove it with the runtime directory.
+RuntimeDirectoryPreserve=yes
 UMask=0022
 NoNewPrivileges=yes
 PrivateTmp=yes

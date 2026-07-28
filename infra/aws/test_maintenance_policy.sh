@@ -7,6 +7,7 @@ needrestart_config="$repo_root/infra/aws/host/polymarket-needrestart.conf"
 unattended_config="$repo_root/infra/aws/host/99-polymarket-unattended-upgrades"
 maintenance_script="$repo_root/infra/aws/polymarket-maintenance.sh"
 status_script="$repo_root/infra/aws/maintenance-status.sh"
+status_unit="$repo_root/infra/systemd/pm-maintenance-status.service"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
@@ -44,6 +45,12 @@ grep -F 'Unattended-Upgrade::Automatic-Reboot-WithUsers "false";' "$unattended_c
 if grep -Eq 'Package-Blacklist|APT::Periodic|Update-Package-Lists' "$unattended_config"; then
     fail "maintenance drop-in disables or blacklists unattended security updates"
 fi
+
+grep -Fx 'RuntimeDirectory=polymarket-maintenance' "$status_unit" >/dev/null
+[[ $(grep -Ec '^RuntimeDirectoryPreserve=' "$status_unit") -eq 1 ]] \
+    || fail "maintenance status runtime preservation must have one authoritative value"
+grep -Fx 'RuntimeDirectoryPreserve=yes' "$status_unit" >/dev/null \
+    || fail "maintenance status runtime directory is removed after the oneshot exits"
 
 perl - "$needrestart_config" <<'PERL'
 use strict;
