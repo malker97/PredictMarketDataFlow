@@ -667,7 +667,13 @@ fn proof_reason_is_invalid(reason: ReconciliationFailureReason) -> bool {
     matches!(
         reason,
         ReconciliationFailureReason::ReplayFailed
-            | ReconciliationFailureReason::ReplayStateMismatch
+            | ReconciliationFailureReason::ReplayRootStateMismatch
+            | ReconciliationFailureReason::ReplayTransitionBeforeMismatch
+            | ReconciliationFailureReason::ReplayTransitionAfterMismatch
+            | ReconciliationFailureReason::ReplayMaterializedTailMismatch
+            | ReconciliationFailureReason::ReplayVerifiedChainMismatch
+            | ReconciliationFailureReason::ReplayResponseMetadataMismatch
+            | ReconciliationFailureReason::ReplayResponseHashMismatch
             | ReconciliationFailureReason::CandidateNotFound
             | ReconciliationFailureReason::CandidateNotSelfVerified
             | ReconciliationFailureReason::RestNotSelfVerified
@@ -1394,6 +1400,22 @@ mod tests {
                 "last_trade_price": null
             }))
             .expect("test convergence book"),
+        }
+    }
+
+    #[test]
+    fn replay_stage_failures_remain_terminal_invalid() {
+        for reason in [
+            ReconciliationFailureReason::ReplayFailed,
+            ReconciliationFailureReason::ReplayRootStateMismatch,
+            ReconciliationFailureReason::ReplayTransitionBeforeMismatch,
+            ReconciliationFailureReason::ReplayTransitionAfterMismatch,
+            ReconciliationFailureReason::ReplayMaterializedTailMismatch,
+            ReconciliationFailureReason::ReplayVerifiedChainMismatch,
+            ReconciliationFailureReason::ReplayResponseMetadataMismatch,
+            ReconciliationFailureReason::ReplayResponseHashMismatch,
+        ] {
+            assert!(proof_reason_is_invalid(reason), "reason={}", reason.code());
         }
     }
 
