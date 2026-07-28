@@ -113,6 +113,18 @@ impl RedisViewReaderClient {
         }
     }
 
+    /// Reads one optional string key through the reconnecting read-only boundary.
+    ///
+    /// Transport failures invalidate the cached connection so a later call reconnects. A
+    /// successful nil response is returned as `None` and does not churn the connection.
+    pub async fn read_optional_string(
+        &self,
+        key: &str,
+        operation: &str,
+    ) -> Result<Option<String>, RedisReadError> {
+        self.query_read(redis::cmd("GET").arg(key), operation).await
+    }
+
     async fn read_view_inner(&self, asset_id: &str) -> Result<RedisViewPayload, RedisReadError> {
         let top_key = asset_top_key(asset_id);
         let snapshot_key = asset_snapshot_key(asset_id);

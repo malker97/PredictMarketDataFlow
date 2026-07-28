@@ -15,11 +15,9 @@ use pm_validator::{
     ReportKind, SummaryReport, ValidationEvent, ValidationInspection, ValidatorConfig,
     DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, VIEW_SCHEMA_VERSION,
 };
-use redis::AsyncCommands;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tokio::time::{interval, interval_at, Instant, MissedTickBehavior};
 
 const HELP: &str = "\
@@ -165,42 +163,32 @@ struct CatalogOutcome {
 
 struct CatalogAssetReader {
     source: String,
-    connection: redis::aio::MultiplexedConnection,
-    operation_timeout: Duration,
+    redis: RedisViewReaderClient,
     publication_freshness_ms: u64,
 }
 
 impl CatalogAssetReader {
-    async fn connect(
+    fn connect(
         redis_url: &str,
         source: &str,
         operation_timeout: Duration,
         publication_freshness: Duration,
     ) -> Result<Self, Box<dyn Error>> {
-        let client = redis::Client::open(redis_url)?;
-        let connection = timeout(operation_timeout, client.get_multiplexed_async_connection())
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "catalog Redis connect timed out")
-            })??;
         Ok(Self {
             source: source.to_owned(),
-            connection,
-            operation_timeout,
+            redis: RedisViewReaderClient::new(redis_url, operation_timeout)?,
             publication_freshness_ms: u64::try_from(publication_freshness.as_millis())
                 .unwrap_or(u64::MAX),
         })
     }
 
-    async fn read_assets(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
+    async fn read_assets(&self) -> Result<Vec<String>, Box<dyn Error>> {
         let key = format!("pm:v2:catalog:{}", self.source);
-        let json = timeout(
-            self.operation_timeout,
-            self.connection.get::<_, Option<String>>(&key),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "catalog Redis GET timed out"))??
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{key} is absent")))?;
+        let json = self
+            .redis
+            .read_optional_string(&key, "GET catalog")
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{key} is absent")))?;
         decode_catalog_assets(
             &self.source,
             self.publication_freshness_ms,
@@ -914,13 +902,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut catalog_reader = match cli.catalog_source.as_deref() {
         Some(source) => {
-            let mut reader = CatalogAssetReader::connect(
+            let reader = CatalogAssetReader::connect(
                 &cli.redis_url,
                 source,
                 cli.redis_timeout,
                 cli.publication_freshness,
-            )
-            .await?;
+            )?;
             match reader.read_assets().await {
                 Ok(assets) => cli.assets = assets,
                 Err(error) => {
@@ -1206,6 +1193,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn parse_cli(arguments: &[&str], environment: &[(&str, &str)]) -> Result<Cli, String> {
         let environment = environment.iter().copied().collect::<BTreeMap<_, _>>();
@@ -1241,6 +1230,95 @@ mod tests {
             }))
             .expect("test convergence book"),
         }
+    }
+
+    fn take_resp_command(buffer: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> {
+        fn line_end(bytes: &[u8], start: usize) -> Option<usize> {
+            bytes[start..]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+                .map(|offset| start + offset)
+        }
+
+        if buffer.first().copied()? != b'*' {
+            return None;
+        }
+        let count_end = line_end(buffer, 1)?;
+        let count = std::str::from_utf8(&buffer[1..count_end])
+            .ok()?
+            .parse::<usize>()
+            .ok()?;
+        let mut cursor = count_end + 2;
+        let mut parts = Vec::with_capacity(count);
+        for _ in 0..count {
+            if buffer.get(cursor).copied()? != b'$' {
+                return None;
+            }
+            let length_end = line_end(buffer, cursor + 1)?;
+            let length = std::str::from_utf8(&buffer[cursor + 1..length_end])
+                .ok()?
+                .parse::<usize>()
+                .ok()?;
+            let value_start = length_end + 2;
+            let value_end = value_start.checked_add(length)?;
+            if buffer.get(value_end..value_end + 2)? != b"\r\n" {
+                return None;
+            }
+            parts.push(buffer[value_start..value_end].to_vec());
+            cursor = value_end + 2;
+        }
+        buffer.drain(..cursor);
+        Some(parts)
+    }
+
+    async fn serve_redis_connection(
+        mut stream: tokio::net::TcpStream,
+        catalog: Option<&str>,
+    ) -> io::Result<()> {
+        let mut pending = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Redis test client closed before GET",
+                ));
+            }
+            pending.extend_from_slice(&chunk[..read]);
+            while let Some(command) = take_resp_command(&mut pending) {
+                let name = command.first().map(Vec::as_slice).unwrap_or_default();
+                if name.eq_ignore_ascii_case(b"CLIENT") {
+                    stream.write_all(b"+OK\r\n").await?;
+                } else if name.eq_ignore_ascii_case(b"GET") {
+                    if let Some(catalog) = catalog {
+                        stream
+                            .write_all(format!("${}\r\n", catalog.len()).as_bytes())
+                            .await?;
+                        stream.write_all(catalog.as_bytes()).await?;
+                        stream.write_all(b"\r\n").await?;
+                        stream.flush().await?;
+                    }
+                    return Ok(());
+                } else {
+                    stream
+                        .write_all(b"-ERR unsupported test command\r\n")
+                        .await?;
+                }
+            }
+        }
+    }
+
+    async fn serve_catalog_after_disconnect(
+        listener: TcpListener,
+        catalog: String,
+    ) -> io::Result<usize> {
+        let (first, _) = listener.accept().await?;
+        serve_redis_connection(first, None).await?;
+
+        let (second, _) = listener.accept().await?;
+        serve_redis_connection(second, Some(&catalog)).await?;
+        Ok(2)
     }
 
     #[test]
@@ -1489,5 +1567,36 @@ mod tests {
         assert!(decode_catalog_assets("daily-temperature", 100, 10_000, &json).is_err());
         assert!(decode_catalog_assets("crypto-hourly", 49, 10_000, &json).is_err());
         assert!(decode_catalog_assets("crypto-hourly", 100, 9_000, &json).is_err());
+    }
+
+    #[tokio::test]
+    async fn catalog_reader_reconnects_after_redis_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let now_ms = unix_timestamp_ms();
+        let catalog = serde_json::json!({
+            "schema_version": VIEW_SCHEMA_VERSION,
+            "source": "crypto-hourly",
+            "published_at_ms": now_ms,
+            "markets": [
+                {"outcomes": [{"asset_id": "asset-b"}, {"asset_id": "asset-a"}]}
+            ]
+        })
+        .to_string();
+        let server = tokio::spawn(serve_catalog_after_disconnect(listener, catalog));
+        let reader = CatalogAssetReader::connect(
+            &format!("redis://{address}/"),
+            "crypto-hourly",
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        assert!(reader.read_assets().await.is_err());
+        assert_eq!(
+            reader.read_assets().await.unwrap(),
+            vec!["asset-a".to_owned(), "asset-b".to_owned()]
+        );
+        assert_eq!(server.await.unwrap().unwrap(), 2);
     }
 }
