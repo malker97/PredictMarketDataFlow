@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod gamma;
 pub mod metrics;
 pub mod observability;
+pub mod recording_retention;
 pub mod redis;
 pub mod reference_evidence;
 pub mod rest_audit;
@@ -31,6 +32,12 @@ pub use metrics::{
 };
 pub use observability::{
     init_tracing, init_tracing_from_env, LogFormat, LOG_FORMAT_ENV, TRACING_FIELD_CONVENTIONS,
+};
+pub use recording_retention::{
+    run_retention, run_retention_with_capacity, write_status_file, DiskWatermarkState,
+    DiskWatermarks, EpochClosedManifest, EpochFileKind, EpochFileManifest, EpochStartedManifest,
+    FilesystemCapacity, RecordingEpoch, RetentionConfig, RetentionError, RetentionMode,
+    RetentionReport, RECORDING_EPOCH_SCHEMA_VERSION,
 };
 pub use redis::{
     asset_reference_evidence_key, asset_snapshot_key, asset_top_key, runtime_health_key,

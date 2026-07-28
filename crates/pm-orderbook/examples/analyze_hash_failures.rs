@@ -11,7 +11,7 @@ use std::env;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use pm_core::types::events::{
     BestBidAskEvent, BookEvent, LastTradePriceEvent, MarketEvent, MarketEventFrame, PriceChange,
@@ -24,24 +24,350 @@ use pm_orderbook::replay::{OrderBookReplayer, ReplayReport};
 use pm_orderbook::{
     generate_orderbook_summary_hash, DirtyReason, OrderBook, OrderBookCounters, SyncState,
 };
+use serde::Deserialize;
 
 const DEFAULT_RECORDING: &str = "data/recordings/smoke-20260724-crypto-hourly.jsonl";
 
 type AnyError = Box<dyn Error>;
 
 fn main() -> Result<(), AnyError> {
-    let mut path = DEFAULT_RECORDING.to_owned();
+    let mut path = None;
+    let mut epoch_manifest = None;
     let mut policy = ReplayPolicy::LiveRestEpoch;
-    for argument in env::args().skip(1) {
-        if argument == "--raw-t1.4" {
-            policy = ReplayPolicy::RawT14;
-        } else {
-            path = argument;
+    let mut arguments = env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--raw-t1.4" => policy = ReplayPolicy::RawT14,
+            "--epoch-manifest" => {
+                let value = arguments.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--epoch-manifest requires a path",
+                    )
+                })?;
+                if epoch_manifest.replace(value).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--epoch-manifest may be specified only once",
+                    )
+                    .into());
+                }
+            }
+            _ if argument.starts_with('-') => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown argument {argument:?}"),
+                )
+                .into());
+            }
+            _ => {
+                if path.replace(argument).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "only one recording path may be specified",
+                    )
+                    .into());
+                }
+            }
         }
     }
-    let auxiliary = index_auxiliary_observations(Path::new(&path))?;
-    let analysis = analyze_recording(Path::new(&path), &auxiliary, policy)?;
-    analysis.print(&path);
+    if path.is_some() && epoch_manifest.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use either a recording path or --epoch-manifest, not both",
+        )
+        .into());
+    }
+    let input = if let Some(manifest) = epoch_manifest {
+        RecordingInput::from_epoch_manifest(Path::new(&manifest))?
+    } else {
+        let path = path.unwrap_or_else(|| DEFAULT_RECORDING.to_owned());
+        RecordingInput {
+            label: path.clone(),
+            paths: vec![PathBuf::from(path)],
+        }
+    };
+    let auxiliary = index_auxiliary_observations(&input.paths)?;
+    let analysis = analyze_recording(&input.paths, &auxiliary, policy)?;
+    analysis.print(&input.label);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RecordingInput {
+    label: String,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochReplayManifest {
+    schema_version: u8,
+    kind: String,
+    source: String,
+    epoch: u64,
+    run_id: String,
+    started_at_ms: u64,
+    closed_at_ms: u64,
+    epoch_dir: String,
+    total_bytes: u64,
+    files: Vec<EpochReplayFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochReplayFile {
+    kind: String,
+    relative_path: String,
+    segment: Option<u64>,
+    bytes: u64,
+}
+
+impl RecordingInput {
+    fn from_epoch_manifest(path: &Path) -> Result<Self, AnyError> {
+        let manifest_metadata = std::fs::symlink_metadata(path)?;
+        if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "epoch manifest must be a regular non-symlink file",
+            )
+            .into());
+        }
+        let manifest_path = path.canonicalize()?;
+        let manifest: EpochReplayManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        validate_safe_component(&manifest.source, "source")?;
+        validate_safe_component(&manifest.run_id, "run_id")?;
+        if manifest.schema_version != 1
+            || manifest.kind != "epoch_closed"
+            || manifest.epoch == 0
+            || manifest.closed_at_ms < manifest.started_at_ms
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest is not a supported closed recording epoch",
+            )
+            .into());
+        }
+        let manifests = manifest_path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "manifest has no parent"))?;
+        let source_root = manifests.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "manifest is outside a source layout",
+            )
+        })?;
+        if manifests.file_name().and_then(|name| name.to_str()) != Some("manifests")
+            || source_root.file_name().and_then(|name| name.to_str())
+                != Some(manifest.source.as_str())
+            || source_root
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                != Some(".pm-recording-v1")
+            || manifest_path.file_name().and_then(|name| name.to_str())
+                != Some(format!("epoch-{:020}.closed.json", manifest.epoch).as_str())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "closed manifest path did not match its source and epoch",
+            )
+            .into());
+        }
+        let epoch_name = format!("epoch-{:020}-{}", manifest.epoch, manifest.run_id);
+        if manifest.epoch_dir != format!("epochs/{epoch_name}") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "closed manifest epoch_dir did not match its identity",
+            )
+            .into());
+        }
+        let epoch_dir = source_root.join("epochs").join(&epoch_name);
+        let epoch_metadata = std::fs::symlink_metadata(&epoch_dir)?;
+        if epoch_metadata.file_type().is_symlink() || !epoch_metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "epoch directory must be a regular non-symlink directory",
+            )
+            .into());
+        }
+        if epoch_dir.canonicalize()? != epoch_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "epoch directory contains a symlink or non-canonical component",
+            )
+            .into());
+        }
+        if manifests
+            .join(format!("epoch-{:020}.deleted.json", manifest.epoch))
+            .exists()
+        {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, "epoch was already deleted").into(),
+            );
+        }
+        let mut raw = BTreeMap::<u64, PathBuf>::new();
+        let mut expected_files = BTreeSet::new();
+        let mut index_count = 0_u8;
+        let mut journal_count = 0_u8;
+        let mut total_bytes = 0_u64;
+        for file in &manifest.files {
+            let relative = Path::new(&file.relative_path);
+            if relative.components().count() != 1
+                || relative.components().any(|component| {
+                    matches!(
+                        component,
+                        Component::RootDir
+                            | Component::Prefix(_)
+                            | Component::ParentDir
+                            | Component::CurDir
+                    )
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "epoch manifest contains an unsafe relative path",
+                )
+                .into());
+            }
+            let file_path = epoch_dir.join(relative);
+            if !expected_files.insert(file.relative_path.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "closed manifest repeated an epoch file",
+                )
+                .into());
+            }
+            let metadata = std::fs::symlink_metadata(&file_path)?;
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() != file.bytes
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("epoch file changed after close: {}", file_path.display()),
+                )
+                .into());
+            }
+            total_bytes = total_bytes.checked_add(file.bytes).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "epoch byte total overflowed")
+            })?;
+            match file.kind.as_str() {
+                "raw_segment" => {
+                    let segment = file.segment.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "raw segment omitted its number")
+                    })?;
+                    let expected = if segment == 0 {
+                        format!("{}.jsonl", manifest.source)
+                    } else {
+                        format!("{}.jsonl.{segment:06}", manifest.source)
+                    };
+                    if file.relative_path != expected || raw.insert(segment, file_path).is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "raw segment name or number was invalid",
+                        )
+                        .into());
+                    }
+                }
+                "raw_index" => {
+                    index_count = index_count.saturating_add(1);
+                    if file.segment.is_some()
+                        || file.relative_path != format!("{}.jsonl.index.jsonl", manifest.source)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "raw index manifest entry was invalid",
+                        )
+                        .into());
+                    }
+                }
+                "reference_journal" => {
+                    journal_count = journal_count.saturating_add(1);
+                    if file.segment.is_some()
+                        || file.relative_path
+                            != format!("{}.reference-journal-v1.jsonl", manifest.source)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "reference journal manifest entry was invalid",
+                        )
+                        .into());
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "closed manifest contained an unknown file kind",
+                    )
+                    .into());
+                }
+            }
+        }
+        for entry in std::fs::read_dir(&epoch_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "epoch file name was not UTF-8")
+            })?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_file() || !expected_files.contains(&name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unmanifested or unsafe epoch file: {}",
+                        entry.path().display()
+                    ),
+                )
+                .into());
+            }
+        }
+        if raw.is_empty()
+            || index_count != 1
+            || journal_count != 1
+            || total_bytes != manifest.total_bytes
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "closed manifest omitted required files or had the wrong byte total",
+            )
+            .into());
+        }
+        for (expected, actual) in (0_u64..).zip(raw.keys().copied()) {
+            if expected != actual {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("raw segment gap: expected {expected}, found {actual}"),
+                )
+                .into());
+            }
+        }
+        Ok(Self {
+            label: format!(
+                "epoch_manifest={} source={} epoch={} run_id={}",
+                manifest_path.display(),
+                manifest.source,
+                manifest.epoch,
+                manifest.run_id
+            ),
+            paths: raw.into_values().collect(),
+        })
+    }
+}
+
+fn validate_safe_component(value: &str, label: &str) -> Result<(), AnyError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest {label} is not a safe path component"),
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -144,17 +470,9 @@ struct AuxiliaryIndex {
     rest_snapshots: BTreeMap<String, Vec<RestSnapshotObservation>>,
 }
 
-fn index_auxiliary_observations(path: &Path) -> Result<AuxiliaryIndex, AnyError> {
-    let reader = BufReader::new(File::open(path)?);
+fn index_auxiliary_observations(paths: &[PathBuf]) -> Result<AuxiliaryIndex, AnyError> {
     let mut index = AuxiliaryIndex::default();
-
-    for (zero_based_line, line_result) in reader.lines().enumerate() {
-        let line_number = zero_based_line + 1;
-        let text = line_result?;
-        if text.trim().is_empty() {
-            continue;
-        }
-        let line = decode_recording_line(&text, line_number)?;
+    visit_recording_lines(paths, |line_number, line| {
         match line.kind {
             RecordingKind::WsEvent => {
                 let frame: MarketEventFrame =
@@ -286,9 +604,31 @@ fn index_auxiliary_observations(path: &Path) -> Result<AuxiliaryIndex, AnyError>
                     });
             }
         }
-    }
-
+        Ok(())
+    })?;
     Ok(index)
+}
+
+fn visit_recording_lines(
+    paths: &[PathBuf],
+    mut visitor: impl FnMut(usize, RecordingLine) -> Result<(), AnyError>,
+) -> Result<(), AnyError> {
+    if paths.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "recording input is empty").into());
+    }
+    let mut global_line = 0_usize;
+    for path in paths {
+        let reader = BufReader::new(File::open(path)?);
+        for line_result in reader.lines() {
+            global_line = global_line.saturating_add(1);
+            let text = line_result?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            visitor(global_line, decode_recording_line(&text, global_line)?)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -584,20 +924,12 @@ impl Analysis {
 }
 
 fn analyze_recording(
-    path: &Path,
+    paths: &[PathBuf],
     auxiliary: &AuxiliaryIndex,
     replay_policy: ReplayPolicy,
 ) -> Result<Analysis, AnyError> {
-    let reader = BufReader::new(File::open(path)?);
     let mut analysis = Analysis::new(replay_policy);
-
-    for (zero_based_line, line_result) in reader.lines().enumerate() {
-        let line_number = zero_based_line + 1;
-        let text = line_result?;
-        if text.trim().is_empty() {
-            continue;
-        }
-        let line = decode_recording_line(&text, line_number)?;
+    visit_recording_lines(paths, |line_number, line| {
         analysis.lines_processed += 1;
 
         match line.kind {
@@ -635,8 +967,8 @@ fn analyze_recording(
                 analysis.process_rest_snapshot(snapshot, context)?;
             }
         }
-    }
-
+        Ok(())
+    })?;
     Ok(analysis)
 }
 
@@ -1977,4 +2309,112 @@ fn print_failure(failure: &FailureRecord) {
         multi_event_batch,
         rest_snapshot
     );
+}
+
+#[cfg(test)]
+mod epoch_input_tests {
+    use super::*;
+
+    #[test]
+    fn closed_epoch_manifest_preserves_segment_order_and_rejects_gaps() {
+        let root = TestRoot::new();
+        let manifest = write_manifest(&root.path, &[0, 1]);
+        let input = RecordingInput::from_epoch_manifest(&manifest).unwrap();
+        assert_eq!(input.paths.len(), 2);
+        assert!(input.paths[0].ends_with("crypto-hourly.jsonl"));
+        assert!(input.paths[1].ends_with("crypto-hourly.jsonl.000001"));
+
+        std::fs::remove_dir_all(root.path.join(".pm-recording-v1")).unwrap();
+        let manifest = write_manifest(&root.path, &[0, 2]);
+        let error = RecordingInput::from_epoch_manifest(&manifest).unwrap_err();
+        assert!(error.to_string().contains("raw segment gap"));
+    }
+
+    fn write_manifest(root: &Path, segments: &[u64]) -> PathBuf {
+        let source_root = root.join(".pm-recording-v1").join("crypto-hourly");
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        let epoch_dir = source_root.join("epochs").join(epoch_name);
+        let manifests = source_root.join("manifests");
+        std::fs::create_dir_all(&epoch_dir).unwrap();
+        std::fs::create_dir_all(&manifests).unwrap();
+        let mut files = Vec::new();
+        let mut total_bytes = 0_u64;
+        for &segment in segments {
+            let name = if segment == 0 {
+                "crypto-hourly.jsonl".to_owned()
+            } else {
+                format!("crypto-hourly.jsonl.{segment:06}")
+            };
+            let bytes = b"{}\n";
+            std::fs::write(epoch_dir.join(&name), bytes).unwrap();
+            total_bytes += u64::try_from(bytes.len()).unwrap();
+            files.push(serde_json::json!({
+                "kind": "raw_segment",
+                "relative_path": name,
+                "segment": segment,
+                "bytes": bytes.len()
+            }));
+        }
+        for (kind, name) in [
+            ("raw_index", "crypto-hourly.jsonl.index.jsonl"),
+            (
+                "reference_journal",
+                "crypto-hourly.reference-journal-v1.jsonl",
+            ),
+        ] {
+            let bytes = b"{}\n";
+            std::fs::write(epoch_dir.join(name), bytes).unwrap();
+            total_bytes += u64::try_from(bytes.len()).unwrap();
+            files.push(serde_json::json!({
+                "kind": kind,
+                "relative_path": name,
+                "bytes": bytes.len()
+            }));
+        }
+        let path = manifests.join("epoch-00000000000000000001.closed.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "kind": "epoch_closed",
+                "source": "crypto-hourly",
+                "epoch": 1,
+                "run_id": "run-1",
+                "started_at_ms": 1,
+                "closed_at_ms": 2,
+                "epoch_dir": format!("epochs/{epoch_name}"),
+                "total_bytes": total_bytes,
+                "files": files
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    struct TestRoot {
+        path: PathBuf,
+    }
+
+    impl TestRoot {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::current_dir()
+                .unwrap()
+                .join("target")
+                .join("epoch-replay-tests")
+                .join(format!("{}-{nonce}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 }

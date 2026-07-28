@@ -422,7 +422,6 @@ impl ScanSpec {
                 "max_scan_bytes must be greater than zero",
             ));
         }
-        let paths = evidence_paths(&request.evidence_root, &request.source)?;
         let evidence = asset.evidence.as_ref().ok_or_else(|| {
             runtime_error(
                 ReferenceForkRuntimeStage::PathValidation,
@@ -430,6 +429,7 @@ impl ScanSpec {
                 "A1 omitted the reference evidence document",
             )
         })?;
+        let paths = evidence_paths_for_document(&request.evidence_root, &request.source, evidence)?;
         validate_redis_paths(evidence, &paths)?;
         let lineage = &evidence.lineage;
         let root_raw_id = lineage.root_raw_record_id.ok_or_else(missing_lineage)?;
@@ -490,7 +490,13 @@ fn validate_source(source: &str) -> Result<(), ReferenceForkRuntimeError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn evidence_paths(root: &Path, source: &str) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    validate_evidence_root(root)?;
+    Ok(legacy_evidence_paths(root, source))
+}
+
+fn validate_evidence_root(root: &Path) -> Result<(), ReferenceForkRuntimeError> {
     if !root.is_absolute()
         || root
             .components()
@@ -531,11 +537,148 @@ fn evidence_paths(root: &Path, source: &str) -> Result<EvidencePaths, ReferenceF
             format!("evidence root is not a directory: {}", root.display()),
         ));
     }
-    Ok(EvidencePaths {
+    Ok(())
+}
+
+fn legacy_evidence_paths(root: &Path, source: &str) -> EvidencePaths {
+    EvidencePaths {
         raw_base: root.join(format!("{source}.jsonl")),
         raw_index: root.join(format!("{source}.jsonl.index.jsonl")),
         journal: root.join(format!("{source}.reference-journal-v1.jsonl")),
-    })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochStartedManifest {
+    schema_version: u8,
+    kind: String,
+    source: String,
+    epoch: u64,
+    run_id: String,
+    started_at_ms: u64,
+    epoch_dir: String,
+}
+
+fn evidence_paths_for_document(
+    root: &Path,
+    source: &str,
+    evidence: &ReferenceEvidenceDocument,
+) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    evidence_paths_for_hint(
+        root,
+        source,
+        &evidence.producer_instance_id,
+        &evidence.journal.raw.base_path,
+    )
+}
+
+fn evidence_paths_for_hint(
+    root: &Path,
+    source: &str,
+    run_id: &str,
+    raw_path: &Path,
+) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    validate_evidence_root(root)?;
+    let legacy = legacy_evidence_paths(root, source);
+    if raw_path == legacy.raw_base {
+        return Ok(legacy);
+    }
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            "producer_instance_id cannot name an allowlisted epoch",
+        ));
+    }
+    let directory_name = raw_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+                "raw evidence path omitted an epoch directory",
+            )
+        })?;
+    let epoch_text = directory_name
+        .strip_prefix("epoch-")
+        .and_then(|suffix| suffix.strip_suffix(&format!("-{run_id}")))
+        .filter(|value| value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| {
+            runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+                "raw evidence path did not use the producer epoch name",
+            )
+        })?;
+    let epoch = epoch_text.parse::<u64>().map_err(|error| {
+        runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            format!("epoch number was invalid: {error}"),
+        )
+    })?;
+    if epoch == 0 {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            "epoch number must be greater than zero",
+        ));
+    }
+    let source_root = root.join(".pm-recording-v1").join(source);
+    let epoch_dir = source_root.join("epochs").join(directory_name);
+    let paths = EvidencePaths {
+        raw_base: epoch_dir.join(format!("{source}.jsonl")),
+        raw_index: epoch_dir.join(format!("{source}.jsonl.index.jsonl")),
+        journal: epoch_dir.join(format!("{source}.reference-journal-v1.jsonl")),
+    };
+    if raw_path != paths.raw_base {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            format!(
+                "raw base Redis hint did not exactly match allowlisted epoch path {}",
+                paths.raw_base.display()
+            ),
+        ));
+    }
+    reject_symlink_components(&epoch_dir)?;
+    let start_path = source_root
+        .join("manifests")
+        .join(format!("epoch-{epoch:020}.started.json"));
+    validate_evidence_file(&start_path, &source_root)?;
+    let bytes = std::fs::read(&start_path).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, &start_path, error)
+    })?;
+    let started: EpochStartedManifest = serde_json::from_slice(&bytes).map_err(|error| {
+        runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidRecording,
+            format!("epoch start manifest decode failed: {error}"),
+        )
+    })?;
+    if started.schema_version != 1
+        || started.kind != "epoch_started"
+        || started.source != source
+        || started.epoch != epoch
+        || started.run_id != run_id
+        || started.started_at_ms == 0
+        || started.epoch_dir != format!("epochs/{directory_name}")
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidRecording,
+            "epoch start manifest did not match Redis evidence identity",
+        ));
+    }
+    Ok(paths)
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), ReferenceForkRuntimeError> {
@@ -1459,6 +1602,71 @@ mod tests {
         symlink(&real_file, &linked_file).unwrap();
         assert_eq!(
             validate_evidence_file(&linked_file, &real)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
+        );
+    }
+
+    #[test]
+    fn epoch_paths_require_matching_immutable_start_manifest() {
+        let directory = TestDirectory::new("epoch-path");
+        let source_root = directory.path.join(".pm-recording-v1").join(SOURCE);
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        let epoch_dir = source_root.join("epochs").join(epoch_name);
+        let manifests = source_root.join("manifests");
+        fs::create_dir_all(&epoch_dir).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        fs::write(
+            manifests.join("epoch-00000000000000000001.started.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "kind": "epoch_started",
+                "source": SOURCE,
+                "epoch": 1,
+                "run_id": "run-1",
+                "started_at_ms": 1,
+                "epoch_dir": format!("epochs/{epoch_name}")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = epoch_dir.join(format!("{SOURCE}.jsonl"));
+        let paths = evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw).unwrap();
+        assert_eq!(paths.raw_base, raw);
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "other-run", &paths.raw_base)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch
+        );
+        fs::remove_file(manifests.join("epoch-00000000000000000001.started.json")).unwrap();
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &paths.raw_base)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::FileRead
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_paths_reject_symlinked_epoch_directory() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TestDirectory::new("epoch-symlink");
+        let source_root = directory.path.join(".pm-recording-v1").join(SOURCE);
+        let epochs = source_root.join("epochs");
+        let manifests = source_root.join("manifests");
+        fs::create_dir_all(&epochs).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        let real = directory.path.join("real-epoch");
+        fs::create_dir(&real).unwrap();
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        symlink(&real, epochs.join(epoch_name)).unwrap();
+        let raw = epochs.join(epoch_name).join(format!("{SOURCE}.jsonl"));
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw)
                 .unwrap_err()
                 .code,
             ReferenceForkRuntimeErrorCode::UnsafeEvidencePath

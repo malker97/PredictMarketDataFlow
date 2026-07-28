@@ -12,9 +12,9 @@ use pm_marketdata::{
     run_periodic_metrics_summary, AsyncJsonlRecorder, BackoffPolicy, BookSet, ClobRestClient,
     ConnectionHealth, DaemonConfig, DiscoveryHealth, DiscoveryRunner, DiscoveryUpdate, GammaClient,
     MarketSource, MarketWsClient, MetricsRegistry, NoopLatencyObserver, NoopRecordingHook,
-    RedisEnqueueResult, RedisMaterializedViewClient, RedisPublisher, RedisPublisherHandle,
-    RedisPublisherReport, ReferenceJournalHandle, RestAuditRecoveryChannels, RestAuditReport,
-    RestAuditWorker, RestRequestPacer, ResyncRunReport, ResyncWorker, RunnerError,
+    RecordingEpoch, RedisEnqueueResult, RedisMaterializedViewClient, RedisPublisher,
+    RedisPublisherHandle, RedisPublisherReport, ReferenceJournalHandle, RestAuditRecoveryChannels,
+    RestAuditReport, RestAuditWorker, RestRequestPacer, ResyncRunReport, ResyncWorker, RunnerError,
     RuntimeHealthSnapshot, TargetRefreshReport, TargetRefreshWorker, TungsteniteTransport,
     WsCommand, WsRunError, WsTargetSnapshotClient,
 };
@@ -267,9 +267,13 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         .map(RedisMaterializedViewClient::from_url)
         .transpose()?;
 
-    tokio::fs::create_dir_all(&config.recording_dir).await?;
     let producer_instance_id = new_evidence_run_id()?;
-    let recording_path = config.recording_path();
+    let recording_epoch = RecordingEpoch::begin(
+        &config.recording_dir,
+        config.source.as_str(),
+        &producer_instance_id,
+    )?;
+    let recording_path = recording_epoch.recording_path();
     let (recorder, recorder_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
         &recording_path,
         config.recording_queue_capacity,
@@ -277,7 +281,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         producer_instance_id.clone(),
     )
     .await?;
-    let reference_journal_path = config.reference_journal_path();
+    let reference_journal_path = recording_epoch.reference_journal_path();
     let (reference_journal, reference_journal_writer) = match ReferenceJournalHandle::create(
         &reference_journal_path,
         config.recording_queue_capacity,
@@ -660,24 +664,52 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     );
 
     // 6. No mutation producer remains; close and flush the causal journal.
+    let mut evidence_flush_succeeded = true;
     if let Err(error) = reference_journal.shutdown().await {
+        evidence_flush_succeeded = false;
         errors.push(format!("reference journal shutdown failed: {error}"));
     }
     match reference_journal_writer.await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => errors.push(format!(
-            "reference journal writer failed during final write or flush: {error}"
-        )),
-        Err(error) => errors.push(format!("reference journal writer task failed: {error}")),
+        Ok(Err(error)) => {
+            evidence_flush_succeeded = false;
+            errors.push(format!(
+                "reference journal writer failed during final write or flush: {error}"
+            ));
+        }
+        Err(error) => {
+            evidence_flush_succeeded = false;
+            errors.push(format!("reference journal writer task failed: {error}"));
+        }
     }
 
     // 7. Every raw recorder clone is now gone; await its writer and final flush.
     match recorder_writer.await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => errors.push(format!(
-            "recorder writer failed during final write or flush: {error}"
-        )),
-        Err(error) => errors.push(format!("recorder writer task failed: {error}")),
+        Ok(Err(error)) => {
+            evidence_flush_succeeded = false;
+            errors.push(format!(
+                "recorder writer failed during final write or flush: {error}"
+            ));
+        }
+        Err(error) => {
+            evidence_flush_succeeded = false;
+            errors.push(format!("recorder writer task failed: {error}"));
+        }
+    }
+    if evidence_flush_succeeded {
+        match recording_epoch.close() {
+            Ok(closed) => tracing::info!(
+                component = "recorder",
+                source = config.source.as_str(),
+                event_type = "recording_epoch_closed",
+                epoch = closed.epoch,
+                total_bytes = closed.total_bytes,
+                files = closed.files.len(),
+                "recording epoch closed after all evidence writers flushed"
+            ),
+            Err(error) => errors.push(format!("recording epoch close failed: {error}")),
+        }
     }
 
     // 8. Dropping the last publisher handle closes its channel; join its final drain/report.

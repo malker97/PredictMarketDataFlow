@@ -1,0 +1,48 @@
+[Unit]
+Description=Polymarket closed-epoch recording retention worker (%i)
+After=local-fs.target
+ConditionPathIsDirectory=/var/lib/pm-reference-evidence
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+SupplementaryGroups=pm-reference-audit
+StateDirectory=pm-recording-retention/%i
+WorkingDirectory=/var/lib/pm-recording-retention/%i
+Environment=PM_RETENTION_MAX_AGE_SECS=604800
+Environment=PM_RETENTION_MAX_MANAGED_BYTES=53687091200
+Environment=PM_RETENTION_LOW_PERCENT=70
+Environment=PM_RETENTION_HIGH_PERCENT=80
+Environment=PM_RETENTION_HARD_PERCENT=90
+Environment=PM_RETENTION_MODE=--dry-run
+EnvironmentFile=-/etc/pm-recording-retention/%i.env
+ExecStart=/usr/local/bin/pm-recording-retention \
+  --root /var/lib/pm-reference-evidence \
+  --source %i \
+  --max-age-secs ${PM_RETENTION_MAX_AGE_SECS} \
+  --max-managed-bytes ${PM_RETENTION_MAX_MANAGED_BYTES} \
+  --low-percent ${PM_RETENTION_LOW_PERCENT} \
+  --high-percent ${PM_RETENTION_HIGH_PERCENT} \
+  --hard-percent ${PM_RETENTION_HARD_PERCENT} \
+  ${PM_RETENTION_MODE} \
+  --status-file /var/lib/pm-recording-retention/%i/status.json
+
+ReadWritePaths=/var/lib/pm-reference-evidence
+ReadWritePaths=/var/lib/pm-recording-retention/%i
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pm-recording-retention-%i
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+# Intentionally no WantedBy. Install/deploy never opts retention into automatic execution; an
+# operator must inspect one dry-run manually, explicitly select --apply in the source env if
+# approved, then explicitly enable the matching timer.
