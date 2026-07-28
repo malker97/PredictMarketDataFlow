@@ -476,22 +476,6 @@ impl DaemonConfig {
         }
     }
 
-    /// Source-specific base recording path. Rotation appends numeric suffixes to this name.
-    #[must_use]
-    pub fn recording_path(&self) -> PathBuf {
-        self.recording_dir
-            .join(format!("{}.jsonl", self.source.as_str()))
-    }
-
-    /// Source-specific append-only causal journal paired with the raw v1 stream.
-    #[must_use]
-    pub fn reference_journal_path(&self) -> PathBuf {
-        self.recording_dir.join(format!(
-            "{}.reference-journal-v1.jsonl",
-            self.source.as_str()
-        ))
-    }
-
     /// JSON-safe effective configuration with credentials and URL query strings removed.
     #[must_use]
     pub fn redacted_json(&self) -> Value {

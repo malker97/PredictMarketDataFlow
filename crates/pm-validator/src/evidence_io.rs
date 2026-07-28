@@ -17,6 +17,7 @@ use pm_core::types::recording::{RecordingKind, RecordingLine, RECORDING_SCHEMA_V
 use redis::Value;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 use crate::clients::{RedisReadError, RedisViewReaderClient};
 use crate::reconciliation::{
@@ -454,6 +455,13 @@ struct EvidencePaths {
     raw_base: PathBuf,
     raw_index: PathBuf,
     journal: PathBuf,
+    closed_files: Option<BTreeMap<PathBuf, ClosedEpochFileExpectation>>,
+}
+
+#[derive(Clone, Debug)]
+struct ClosedEpochFileExpectation {
+    bytes: u64,
+    sha256: String,
 }
 
 #[derive(Clone, Debug)]
@@ -485,7 +493,6 @@ impl ScanSpec {
                 "max_scan_bytes must be greater than zero",
             ));
         }
-        let paths = evidence_paths(&request.evidence_root, &request.source)?;
         let evidence = asset.evidence.as_ref().ok_or_else(|| {
             runtime_error(
                 ReferenceForkRuntimeStage::PathValidation,
@@ -493,6 +500,7 @@ impl ScanSpec {
                 "A1 omitted the reference evidence document",
             )
         })?;
+        let paths = evidence_paths_for_document(&request.evidence_root, &request.source, evidence)?;
         validate_redis_paths(evidence, &paths)?;
         let lineage = &evidence.lineage;
         let root_raw_id = lineage.root_raw_record_id.ok_or_else(missing_lineage)?;
@@ -553,7 +561,13 @@ fn validate_source(source: &str) -> Result<(), ReferenceForkRuntimeError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn evidence_paths(root: &Path, source: &str) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    validate_evidence_root(root)?;
+    Ok(legacy_evidence_paths(root, source))
+}
+
+fn validate_evidence_root(root: &Path) -> Result<(), ReferenceForkRuntimeError> {
     if !root.is_absolute()
         || root
             .components()
@@ -594,11 +608,473 @@ fn evidence_paths(root: &Path, source: &str) -> Result<EvidencePaths, ReferenceF
             format!("evidence root is not a directory: {}", root.display()),
         ));
     }
-    Ok(EvidencePaths {
+    Ok(())
+}
+
+fn legacy_evidence_paths(root: &Path, source: &str) -> EvidencePaths {
+    EvidencePaths {
         raw_base: root.join(format!("{source}.jsonl")),
         raw_index: root.join(format!("{source}.jsonl.index.jsonl")),
         journal: root.join(format!("{source}.reference-journal-v1.jsonl")),
-    })
+        closed_files: None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochStartedManifest {
+    schema_version: u8,
+    kind: String,
+    source: String,
+    epoch: u64,
+    run_id: String,
+    started_at_ms: u64,
+    epoch_dir: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ClosedEpochFileKind {
+    RawSegment,
+    RawIndex,
+    ReferenceJournal,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosedEpochFileManifest {
+    kind: ClosedEpochFileKind,
+    relative_path: String,
+    segment: Option<u64>,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochClosedManifest {
+    schema_version: u8,
+    kind: String,
+    source: String,
+    epoch: u64,
+    run_id: String,
+    started_at_ms: u64,
+    closed_at_ms: u64,
+    epoch_dir: String,
+    total_bytes: u64,
+    files: Vec<ClosedEpochFileManifest>,
+}
+
+fn evidence_paths_for_document(
+    root: &Path,
+    source: &str,
+    evidence: &ReferenceEvidenceDocument,
+) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    evidence_paths_for_hint(
+        root,
+        source,
+        &evidence.producer_instance_id,
+        &evidence.journal.raw.base_path,
+    )
+}
+
+fn evidence_paths_for_hint(
+    root: &Path,
+    source: &str,
+    run_id: &str,
+    raw_path: &Path,
+) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    validate_evidence_root(root)?;
+    let legacy = legacy_evidence_paths(root, source);
+    if raw_path == legacy.raw_base {
+        return Ok(legacy);
+    }
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            "producer_instance_id cannot name an allowlisted epoch",
+        ));
+    }
+    let directory_name = raw_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+                "raw evidence path omitted an epoch directory",
+            )
+        })?;
+    let epoch_text = directory_name
+        .strip_prefix("epoch-")
+        .and_then(|suffix| suffix.strip_suffix(&format!("-{run_id}")))
+        .filter(|value| value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| {
+            runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+                "raw evidence path did not use the producer epoch name",
+            )
+        })?;
+    let epoch = epoch_text.parse::<u64>().map_err(|error| {
+        runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            format!("epoch number was invalid: {error}"),
+        )
+    })?;
+    if epoch == 0 {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            "epoch number must be greater than zero",
+        ));
+    }
+    let source_root = root.join(".pm-recording-v1").join(source);
+    let epoch_dir = source_root.join("epochs").join(directory_name);
+    let mut paths = EvidencePaths {
+        raw_base: epoch_dir.join(format!("{source}.jsonl")),
+        raw_index: epoch_dir.join(format!("{source}.jsonl.index.jsonl")),
+        journal: epoch_dir.join(format!("{source}.reference-journal-v1.jsonl")),
+        closed_files: None,
+    };
+    if raw_path != paths.raw_base {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch,
+            format!(
+                "raw base Redis hint did not exactly match allowlisted epoch path {}",
+                paths.raw_base.display()
+            ),
+        ));
+    }
+    reject_symlink_components(&epoch_dir)?;
+    let start_path = source_root
+        .join("manifests")
+        .join(format!("epoch-{epoch:020}.started.json"));
+    let (bytes, start_file) = read_path_validated_file(&start_path, &source_root)?;
+    let started: EpochStartedManifest = serde_json::from_slice(&bytes).map_err(|error| {
+        runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidRecording,
+            format!("epoch start manifest decode failed: {error}"),
+        )
+    })?;
+    if started.schema_version != 1
+        || started.kind != "epoch_started"
+        || started.source != source
+        || started.epoch != epoch
+        || started.run_id != run_id
+        || started.started_at_ms == 0
+        || started.epoch_dir != format!("epochs/{directory_name}")
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidRecording,
+            "epoch start manifest did not match Redis evidence identity",
+        ));
+    }
+    let close_path = source_root
+        .join("manifests")
+        .join(format!("epoch-{epoch:020}.closed.json"));
+    match std::fs::symlink_metadata(&close_path) {
+        Ok(_) => {
+            let (bytes, _close_file) = read_path_validated_file(&close_path, &source_root)?;
+            let closed: EpochClosedManifest = serde_json::from_slice(&bytes).map_err(|error| {
+                runtime_error(
+                    ReferenceForkRuntimeStage::PathValidation,
+                    ReferenceForkRuntimeErrorCode::InvalidRecording,
+                    format!("epoch close manifest decode failed: {error}"),
+                )
+            })?;
+            paths.closed_files = Some(validate_closed_epoch_manifest(
+                &closed, &started, &paths, &epoch_dir,
+            )?);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            require_active_epoch_lease(&start_file, &start_path)?;
+        }
+        Err(error) => {
+            return Err(path_runtime_error(
+                ReferenceForkRuntimeErrorCode::FileRead,
+                &close_path,
+                error,
+            ));
+        }
+    }
+    Ok(paths)
+}
+
+fn read_path_validated_file(
+    path: &Path,
+    root: &Path,
+) -> Result<(Vec<u8>, File), ReferenceForkRuntimeError> {
+    validate_evidence_file(path, root)?;
+    let path_before = std::fs::symlink_metadata(path).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    let mut file = File::open(path).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    let opened_before = file.metadata().map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    if !same_file_identity(&path_before, &opened_before) {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            format!("manifest path changed while opening: {}", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    let path_after = std::fs::symlink_metadata(path).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    let opened_after = file.metadata().map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    if !same_file_identity(&path_before, &path_after)
+        || !same_file_identity(&opened_before, &opened_after)
+        || opened_after.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::InvalidRecording,
+            format!("manifest changed while reading: {}", path.display()),
+        ));
+    }
+    Ok((bytes, file))
+}
+
+fn validate_closed_epoch_manifest(
+    closed: &EpochClosedManifest,
+    started: &EpochStartedManifest,
+    paths: &EvidencePaths,
+    epoch_dir: &Path,
+) -> Result<BTreeMap<PathBuf, ClosedEpochFileExpectation>, ReferenceForkRuntimeError> {
+    if closed.schema_version != 1
+        || closed.kind != "epoch_closed"
+        || closed.source != started.source
+        || closed.epoch != started.epoch
+        || closed.run_id != started.run_id
+        || closed.started_at_ms != started.started_at_ms
+        || closed.closed_at_ms < closed.started_at_ms
+        || closed.epoch_dir != started.epoch_dir
+        || closed.files.is_empty()
+    {
+        return Err(invalid_closed_manifest(
+            "epoch close manifest did not match its start manifest",
+        ));
+    }
+
+    let mut total_bytes = 0_u64;
+    let mut expectations = BTreeMap::new();
+    let mut raw_segments = BTreeSet::new();
+    let mut saw_index = false;
+    let mut saw_journal = false;
+    for file in &closed.files {
+        if !valid_sha256(&file.sha256) || !safe_relative_file_name(&file.relative_path) {
+            return Err(invalid_closed_manifest(
+                "epoch close manifest contained an invalid file binding",
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(file.bytes)
+            .ok_or_else(|| invalid_closed_manifest("epoch close manifest byte total overflowed"))?;
+        let expected_path = match file.kind {
+            ClosedEpochFileKind::RawSegment => {
+                let segment = file.segment.ok_or_else(|| {
+                    invalid_closed_manifest("raw segment binding omitted its segment")
+                })?;
+                if segment > 999_999 {
+                    return Err(invalid_closed_manifest(
+                        "raw segment binding exceeded the six-digit file namespace",
+                    ));
+                }
+                if !raw_segments.insert(segment) {
+                    return Err(invalid_closed_manifest(
+                        "epoch close manifest duplicated a raw segment",
+                    ));
+                }
+                raw_segment_path(&paths.raw_base, segment)?
+            }
+            ClosedEpochFileKind::RawIndex => {
+                if file.segment.is_some() || saw_index {
+                    return Err(invalid_closed_manifest(
+                        "epoch close manifest duplicated or mis-tagged its raw index",
+                    ));
+                }
+                saw_index = true;
+                paths.raw_index.clone()
+            }
+            ClosedEpochFileKind::ReferenceJournal => {
+                if file.segment.is_some() || saw_journal {
+                    return Err(invalid_closed_manifest(
+                        "epoch close manifest duplicated or mis-tagged its reference journal",
+                    ));
+                }
+                saw_journal = true;
+                paths.journal.clone()
+            }
+        };
+        if expected_path.parent() != Some(epoch_dir)
+            || expected_path.file_name().and_then(|name| name.to_str())
+                != Some(file.relative_path.as_str())
+            || expectations
+                .insert(
+                    expected_path,
+                    ClosedEpochFileExpectation {
+                        bytes: file.bytes,
+                        sha256: file.sha256.clone(),
+                    },
+                )
+                .is_some()
+        {
+            return Err(invalid_closed_manifest(
+                "epoch close manifest file name did not match its role",
+            ));
+        }
+    }
+    if !saw_index || !saw_journal || raw_segments.is_empty() {
+        return Err(invalid_closed_manifest(
+            "closed epoch omitted raw, index, or journal evidence",
+        ));
+    }
+    for (expected, actual) in (0_u64..).zip(raw_segments.iter().copied()) {
+        if expected != actual {
+            return Err(invalid_closed_manifest(
+                "epoch close manifest raw segment sequence had a gap",
+            ));
+        }
+    }
+    if total_bytes != closed.total_bytes {
+        return Err(invalid_closed_manifest(
+            "epoch close manifest byte total did not match its files",
+        ));
+    }
+    Ok(expectations)
+}
+
+fn invalid_closed_manifest(detail: impl Into<String>) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::PathValidation,
+        ReferenceForkRuntimeErrorCode::InvalidRecording,
+        detail,
+    )
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn safe_relative_file_name(relative: &str) -> bool {
+    let mut components = Path::new(relative).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn require_active_epoch_lease(file: &File, path: &Path) -> Result<(), ReferenceForkRuntimeError> {
+    let opened = file.metadata().map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    let path_before = std::fs::symlink_metadata(path).map_err(|error| {
+        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+    })?;
+    if path_before.file_type().is_symlink()
+        || !path_before.is_file()
+        || !same_file_identity(&opened, &path_before)
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::PathValidation,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+            format!(
+                "epoch lease path changed before lock check: {}",
+                path.display()
+            ),
+        ));
+    }
+    match try_lock_manifest_shared(file)
+        .map_err(|error| path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error))?
+    {
+        false => {
+            let path_after = std::fs::symlink_metadata(path).map_err(|error| {
+                path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+            })?;
+            let opened_after = file.metadata().map_err(|error| {
+                path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+            })?;
+            if path_after.file_type().is_symlink()
+                || !path_after.is_file()
+                || !same_file_identity(&opened, &opened_after)
+                || !same_file_identity(&opened, &path_after)
+            {
+                return Err(runtime_error(
+                    ReferenceForkRuntimeStage::PathValidation,
+                    ReferenceForkRuntimeErrorCode::UnsafeEvidencePath,
+                    format!(
+                        "epoch lease path changed during lock check: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        true => {
+            unlock_manifest(file).map_err(|error| {
+                path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+            })?;
+            Err(runtime_error(
+                ReferenceForkRuntimeStage::PathValidation,
+                ReferenceForkRuntimeErrorCode::InvalidRecording,
+                format!(
+                    "start-only epoch had no active producer lease: {}",
+                    path.display()
+                ),
+            ))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_manifest_shared(file: &File) -> io::Result<bool> {
+    match file.try_lock_shared() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn try_lock_manifest_shared(_file: &File) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "recording epoch leases require Unix file locks",
+    ))
+}
+
+#[cfg(unix)]
+fn unlock_manifest(file: &File) -> io::Result<()> {
+    file.unlock()
+}
+
+#[cfg(not(unix))]
+fn unlock_manifest(_file: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "recording epoch leases require Unix file locks",
+    ))
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), ReferenceForkRuntimeError> {
@@ -696,6 +1172,107 @@ struct PrefixCapture {
     captured_prefix_len: u64,
     captured_prefix_records: u64,
     first_prefix_sha1: String,
+}
+
+#[derive(Debug)]
+struct ClosedFileScan {
+    expected: ClosedEpochFileExpectation,
+    hasher: Sha256,
+    bytes: u64,
+    last_byte: Option<u8>,
+}
+
+impl ClosedFileScan {
+    fn new(expected: ClosedEpochFileExpectation) -> Self {
+        Self {
+            expected,
+            hasher: Sha256::new(),
+            bytes: 0,
+            last_byte: None,
+        }
+    }
+
+    fn update(&mut self, path: &Path, bytes: &[u8]) -> Result<(), ReferenceForkRuntimeError> {
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| recording_error(path, "closed evidence byte count overflowed"))?;
+        self.hasher.update(bytes);
+        self.last_byte = bytes.last().copied().or(self.last_byte);
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        reader: &mut BufReader<File>,
+        budget: &mut ScanBudget,
+        path: &Path,
+        opened_before: &Metadata,
+    ) -> Result<(), ReferenceForkRuntimeError> {
+        loop {
+            let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
+            if available.is_empty() {
+                break;
+            }
+            let take = available.len();
+            budget.charge(take)?;
+            self.update(path, available)?;
+            reader.consume(take);
+        }
+        let opened_after = reader
+            .get_ref()
+            .metadata()
+            .map_err(|error| file_error(path, error))?;
+        let path_after =
+            std::fs::symlink_metadata(path).map_err(|error| file_error(path, error))?;
+        if path_after.file_type().is_symlink()
+            || !path_after.is_file()
+            || !same_file_identity(opened_before, &opened_after)
+            || !same_file_identity(opened_before, &path_after)
+        {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::FileScan,
+                ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+                format!(
+                    "closed evidence path or open file identity changed: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if self.bytes != self.expected.bytes
+            || opened_after.len() != self.expected.bytes
+            || (self.bytes > 0 && self.last_byte != Some(b'\n'))
+        {
+            return Err(recording_error(
+                path,
+                "closed evidence byte length or JSONL termination did not match its manifest",
+            ));
+        }
+        let sha256 = format!("{:x}", self.hasher.finalize());
+        if sha256 != self.expected.sha256 {
+            return Err(recording_error(
+                path,
+                "closed evidence SHA-256 did not match its manifest",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn closed_file_scan(
+    spec: &ScanSpec,
+    path: &Path,
+) -> Result<Option<ClosedFileScan>, ReferenceForkRuntimeError> {
+    let Some(files) = &spec.paths.closed_files else {
+        return Ok(None);
+    };
+    let expected = files.get(path).cloned().ok_or_else(|| {
+        recording_error(
+            path,
+            "closed epoch manifest omitted evidence required by the proof",
+        )
+    })?;
+    Ok(Some(ClosedFileScan::new(expected)))
 }
 
 #[derive(Debug)]
@@ -805,6 +1382,7 @@ fn scan_index_and_raw(
     let (file, metadata) = open_evidence_file(path)?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha1::new();
+    let mut closed_scan = closed_file_scan(spec, path)?;
     let mut bytes = 0_u64;
     let mut physical_lines = 0_u64;
     let mut expected = 1_u64;
@@ -828,6 +1406,9 @@ fn scan_index_and_raw(
         physical_lines = physical_lines.saturating_add(1);
         bytes = bytes.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
         hasher.update(&line);
+        if let Some(scan) = &mut closed_scan {
+            scan.update(path, &line)?;
+        }
         let record: RawIndexRecord = decode_json_line(&line, path)?;
         if record.schema_version != EVIDENCE_SCHEMA_VERSION {
             return Err(recording_error(path, "unsupported raw-index schema"));
@@ -872,7 +1453,7 @@ fn scan_index_and_raw(
                 .is_none_or(|scanner| scanner.segment != record.segment)
             {
                 if let Some(scanner) = current_segment.take() {
-                    let (segment, prefix) = scanner.finish();
+                    let (segment, prefix) = scanner.finish(budget)?;
                     raw.prefixes.insert(segment, prefix);
                 }
                 current_segment = Some(RawSegmentScanner::open(spec, record.segment)?);
@@ -906,8 +1487,11 @@ fn scan_index_and_raw(
         }
     }
     if let Some(scanner) = current_segment {
-        let (segment, prefix) = scanner.finish();
+        let (segment, prefix) = scanner.finish(budget)?;
         raw.prefixes.insert(segment, prefix);
+    }
+    if let Some(scan) = closed_scan {
+        scan.finish(&mut reader, budget, path, &metadata)?;
     }
     raw.target_events.sort_unstable();
     Ok(IndexAndRawScan {
@@ -924,6 +1508,7 @@ fn scan_journal(
     let (file, metadata) = open_evidence_file(path)?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha1::new();
+    let mut closed_scan = closed_file_scan(spec, path)?;
     let mut bytes = 0_u64;
     let mut physical_lines = 0_u64;
     let mut expected = 1_u64;
@@ -941,6 +1526,9 @@ fn scan_journal(
         physical_lines = physical_lines.saturating_add(1);
         bytes = bytes.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
         hasher.update(&line);
+        if let Some(scan) = &mut closed_scan {
+            scan.update(path, &line)?;
+        }
         let record: ReferenceJournalRecord = decode_json_line(&line, path)?;
         if record.schema_version != EVIDENCE_SCHEMA_VERSION {
             return Err(recording_error(path, "unsupported journal schema"));
@@ -983,6 +1571,9 @@ fn scan_journal(
             ));
         }
     }
+    if let Some(scan) = closed_scan {
+        scan.finish(&mut reader, budget, path, &metadata)?;
+    }
     Ok(JournalScan {
         prefix: prefix_capture(path, &metadata, bytes, physical_lines, hasher),
         retained,
@@ -1011,6 +1602,7 @@ struct RawSegmentScanner {
     metadata: Metadata,
     reader: BufReader<File>,
     hasher: Sha1,
+    closed_scan: Option<ClosedFileScan>,
     bytes: u64,
     physical_line: u64,
 }
@@ -1020,12 +1612,14 @@ impl RawSegmentScanner {
         let path = raw_segment_path(&spec.paths.raw_base, segment)?;
         validate_evidence_file(&path, &spec.evidence_root())?;
         let (file, metadata) = open_evidence_file(&path)?;
+        let closed_scan = closed_file_scan(spec, &path)?;
         Ok(Self {
             segment,
             path,
             metadata,
             reader: BufReader::new(file),
             hasher: Sha1::new(),
+            closed_scan,
             bytes: 0,
             physical_line: 0,
         })
@@ -1057,6 +1651,9 @@ impl RawSegmentScanner {
                 .bytes
                 .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
             self.hasher.update(&line);
+            if let Some(scan) = &mut self.closed_scan {
+                scan.update(&self.path, &line)?;
+            }
             if self.physical_line == mapping.line {
                 mapped_line = Some(line);
             }
@@ -1087,7 +1684,13 @@ impl RawSegmentScanner {
         Ok((exact_json, events))
     }
 
-    fn finish(self) -> (u64, PrefixCapture) {
+    fn finish(
+        mut self,
+        budget: &mut ScanBudget,
+    ) -> Result<(u64, PrefixCapture), ReferenceForkRuntimeError> {
+        if let Some(scan) = self.closed_scan.take() {
+            scan.finish(&mut self.reader, budget, &self.path, &self.metadata)?;
+        }
         let prefix = prefix_capture(
             &self.path,
             &self.metadata,
@@ -1095,7 +1698,7 @@ impl RawSegmentScanner {
             self.physical_line,
             self.hasher,
         );
-        (self.segment, prefix)
+        Ok((self.segment, prefix))
     }
 }
 
@@ -1303,6 +1906,10 @@ fn open_evidence_file(path: &Path) -> Result<(File, Metadata), ReferenceForkRunt
     Ok((file, file_metadata))
 }
 
+fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
+    metadata_device(left) == metadata_device(right) && metadata_inode(left) == metadata_inode(right)
+}
+
 #[cfg(unix)]
 fn metadata_device(metadata: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -1353,6 +1960,7 @@ fn recording_error(path: &Path, detail: impl AsRef<str>) -> ReferenceForkRuntime
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde_json::json;
 
@@ -1726,6 +2334,60 @@ mod tests {
     }
 
     #[test]
+    fn closed_scanner_rejects_same_size_mutation_after_its_checkpoint() {
+        let mut fixture = Fixture::new();
+        append_json_line(&fixture.paths.raw_base, br#"{"padding":"aaaa"}"#);
+        fixture.bind_closed_files();
+
+        let mut mutated = fs::read(&fixture.paths.raw_base).unwrap();
+        let marker = mutated
+            .windows(4)
+            .position(|window| window == b"aaaa")
+            .expect("tail marker");
+        mutated[marker..marker + 4].copy_from_slice(b"bbbb");
+        let original_len = fs::metadata(&fixture.paths.raw_base).unwrap().len();
+        fs::write(&fixture.paths.raw_base, &mutated).unwrap();
+        assert_eq!(
+            fs::metadata(&fixture.paths.raw_base).unwrap().len(),
+            original_len
+        );
+
+        let error = scan_reference_evidence(fixture.spec(u64::MAX)).unwrap_err();
+        assert_eq!(error.code, ReferenceForkRuntimeErrorCode::InvalidRecording);
+        assert!(error.detail.contains("SHA-256"));
+    }
+
+    #[test]
+    fn closed_scanner_charges_the_full_file_tail_to_scan_budget() {
+        let mut fixture = Fixture::new();
+        append_json_line(
+            &fixture.paths.raw_base,
+            &serde_json::to_vec(&json!({ "padding": "x".repeat(4096) })).unwrap(),
+        );
+        fixture.bind_closed_files();
+
+        let raw = fs::read(&fixture.paths.raw_base).unwrap();
+        let raw_prefix = raw
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap();
+        let index_len = fs::metadata(&fixture.paths.raw_index).unwrap().len();
+        let journal_len = fs::metadata(&fixture.paths.journal).unwrap().len();
+        let required = u64::try_from(raw.len() + raw_prefix)
+            .unwrap()
+            .saturating_add(index_len.saturating_mul(2))
+            .saturating_add(journal_len.saturating_mul(2));
+        scan_reference_evidence(fixture.spec(required)).unwrap();
+        assert_eq!(
+            scan_reference_evidence(fixture.spec(required - 1))
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::ScanLimitExceeded
+        );
+    }
+
+    #[test]
     fn stable_prefix_allows_append_and_rejects_truncate_or_replace() {
         let directory = TestDirectory::new("prefix");
         let path = directory.path.join("evidence.jsonl");
@@ -1790,6 +2452,183 @@ mod tests {
         symlink(&real_file, &linked_file).unwrap();
         assert_eq!(
             validate_evidence_file(&linked_file, &real)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_paths_require_matching_immutable_start_manifest() {
+        let directory = TestDirectory::new("epoch-path");
+        let source_root = directory.path.join(".pm-recording-v1").join(SOURCE);
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        let epoch_dir = source_root.join("epochs").join(epoch_name);
+        let manifests = source_root.join("manifests");
+        fs::create_dir_all(&epoch_dir).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        let start_path = manifests.join("epoch-00000000000000000001.started.json");
+        fs::write(
+            &start_path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "kind": "epoch_started",
+                "source": SOURCE,
+                "epoch": 1,
+                "run_id": "run-1",
+                "started_at_ms": 1,
+                "epoch_dir": format!("epochs/{epoch_name}")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let lease = File::open(&start_path).unwrap();
+        lease.lock().unwrap();
+        let raw = epoch_dir.join(format!("{SOURCE}.jsonl"));
+        let paths = evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw).unwrap();
+        assert_eq!(paths.raw_base, raw);
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "other-run", &paths.raw_base)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::EvidencePathMismatch
+        );
+        lease.unlock().unwrap();
+        drop(lease);
+        fs::remove_file(&start_path).unwrap();
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &paths.raw_base)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::FileRead
+        );
+    }
+
+    #[test]
+    fn epoch_paths_reject_unlocked_incomplete_epoch() {
+        let directory = TestDirectory::new("epoch-unlocked");
+        let source_root = directory.path.join(".pm-recording-v1").join(SOURCE);
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        let epoch_dir = source_root.join("epochs").join(epoch_name);
+        let manifests = source_root.join("manifests");
+        fs::create_dir_all(&epoch_dir).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        fs::write(
+            manifests.join("epoch-00000000000000000001.started.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "kind": "epoch_started",
+                "source": SOURCE,
+                "epoch": 1,
+                "run_id": "run-1",
+                "started_at_ms": 1,
+                "epoch_dir": format!("epochs/{epoch_name}")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = epoch_dir.join(format!("{SOURCE}.jsonl"));
+        let error = evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw).unwrap_err();
+        assert_eq!(error.code, ReferenceForkRuntimeErrorCode::InvalidRecording);
+        assert!(error.detail.contains("no active producer lease"));
+    }
+
+    #[test]
+    fn epoch_paths_accept_strict_closed_manifest_and_reject_unknown_fields() {
+        let directory = TestDirectory::new("epoch-closed");
+        let source_root = directory.path.join(".pm-recording-v1").join(SOURCE);
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        let epoch_dir = source_root.join("epochs").join(epoch_name);
+        let manifests = source_root.join("manifests");
+        fs::create_dir_all(&epoch_dir).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        fs::write(
+            manifests.join("epoch-00000000000000000001.started.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "kind": "epoch_started",
+                "source": SOURCE,
+                "epoch": 1,
+                "run_id": "run-1",
+                "started_at_ms": 1,
+                "epoch_dir": format!("epochs/{epoch_name}")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = epoch_dir.join(format!("{SOURCE}.jsonl"));
+        let index = epoch_dir.join(format!("{SOURCE}.jsonl.index.jsonl"));
+        let journal = epoch_dir.join(format!("{SOURCE}.reference-journal-v1.jsonl"));
+        for path in [&raw, &index, &journal] {
+            fs::write(path, b"{}\n").unwrap();
+        }
+        let digest = sha256_hex(b"{}\n");
+        let mut closed = json!({
+            "schema_version": 1,
+            "kind": "epoch_closed",
+            "source": SOURCE,
+            "epoch": 1,
+            "run_id": "run-1",
+            "started_at_ms": 1,
+            "closed_at_ms": 2,
+            "epoch_dir": format!("epochs/{epoch_name}"),
+            "total_bytes": 9,
+            "files": [
+                {
+                    "kind": "raw_segment",
+                    "relative_path": format!("{SOURCE}.jsonl"),
+                    "segment": 0,
+                    "bytes": 3,
+                    "sha256": digest
+                },
+                {
+                    "kind": "raw_index",
+                    "relative_path": format!("{SOURCE}.jsonl.index.jsonl"),
+                    "bytes": 3,
+                    "sha256": digest
+                },
+                {
+                    "kind": "reference_journal",
+                    "relative_path": format!("{SOURCE}.reference-journal-v1.jsonl"),
+                    "bytes": 3,
+                    "sha256": digest
+                }
+            ]
+        });
+        let close_path = manifests.join("epoch-00000000000000000001.closed.json");
+        fs::write(&close_path, serde_json::to_vec(&closed).unwrap()).unwrap();
+        let paths = evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw).unwrap();
+        assert_eq!(paths.closed_files.as_ref().unwrap().len(), 3);
+
+        closed["unexpected"] = json!(true);
+        fs::write(&close_path, serde_json::to_vec(&closed).unwrap()).unwrap();
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::InvalidRecording
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_paths_reject_symlinked_epoch_directory() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TestDirectory::new("epoch-symlink");
+        let source_root = directory.path.join(".pm-recording-v1").join(SOURCE);
+        let epochs = source_root.join("epochs");
+        let manifests = source_root.join("manifests");
+        fs::create_dir_all(&epochs).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        let real = directory.path.join("real-epoch");
+        fs::create_dir(&real).unwrap();
+        let epoch_name = "epoch-00000000000000000001-run-1";
+        symlink(&real, epochs.join(epoch_name)).unwrap();
+        let raw = epochs.join(epoch_name).join(format!("{SOURCE}.jsonl"));
+        assert_eq!(
+            evidence_paths_for_hint(&directory.path, SOURCE, "run-1", &raw)
                 .unwrap_err()
                 .code,
             ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
@@ -1944,6 +2783,29 @@ mod tests {
                 max_scan_bytes,
             }
         }
+
+        fn bind_closed_files(&mut self) {
+            let mut files = BTreeMap::new();
+            for path in [
+                &self.paths.raw_base,
+                &self.paths.raw_index,
+                &self.paths.journal,
+            ] {
+                let bytes = fs::read(path).unwrap();
+                files.insert(
+                    path.clone(),
+                    ClosedEpochFileExpectation {
+                        bytes: u64::try_from(bytes.len()).unwrap(),
+                        sha256: sha256_hex(&bytes),
+                    },
+                );
+            }
+            self.paths.closed_files = Some(files);
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     fn write_serialized_line(path: &Path, value: &impl Serialize) {
@@ -1972,15 +2834,17 @@ mod tests {
 
     impl TestDirectory {
         fn new(label: &str) -> Self {
+            static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
+            let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
             let path = std::env::current_dir()
                 .unwrap()
                 .join("target")
                 .join("evidence-io-tests")
-                .join(format!("{label}-{}-{nonce}", std::process::id()));
+                .join(format!("{label}-{}-{nonce}-{sequence}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self { path }
         }

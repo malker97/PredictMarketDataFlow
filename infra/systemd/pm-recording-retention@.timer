@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Polymarket recording retention worker (%i)
+
+[Timer]
+OnCalendar=hourly
+Persistent=yes
+RandomizedDelaySec=5m
+Unit=pm-recording-retention@%i.service
+
+[Install]
+WantedBy=timers.target

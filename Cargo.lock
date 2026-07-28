@@ -683,6 +683,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hex",
+ "libc",
  "pm-core",
  "pm-orderbook",
  "pm-validator",
@@ -691,6 +692,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "thiserror 2.0.19",
  "tokio",
  "tokio-tungstenite",
@@ -707,6 +709,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
 ]
 
 [[package]]
@@ -720,6 +723,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "thiserror 2.0.19",
  "tokio",
 ]
@@ -1093,6 +1097,17 @@ name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
 
 [[package]]
 name = "sharded-slab"
