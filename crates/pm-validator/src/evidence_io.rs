@@ -20,11 +20,11 @@ use sha1::{Digest, Sha1};
 
 use crate::clients::{RedisReadError, RedisViewReaderClient};
 use crate::reconciliation::{
-    verify_reference_fork, RawIndexRecord, RawPhysicalRecord, RawTargetEvent, ReferenceAssetRead,
-    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceScan,
-    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkVerification,
-    ReferenceForkVerificationInput, ReferenceJournalRecord, SequentialScanCoverage,
-    StablePrefixWitness,
+    preflight_reference_fork, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
+    RawTargetEvent, ReferenceAssetRead, ReferenceEvidenceDocument, ReferenceEvidenceGate,
+    ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
+    ReferenceForkPreflightInput, ReferenceForkVerification, ReferenceForkVerificationInput,
+    ReferenceJournalRecord, SequentialScanCoverage, StablePrefixWitness,
 };
 
 const EVIDENCE_SCHEMA_VERSION: u8 = 1;
@@ -250,20 +250,42 @@ pub enum ReferenceForkProofResult {
     Unresolved(ReferenceForkRuntimeError),
 }
 
+/// Result plus an explicit witness of whether this attempt started expensive filesystem I/O.
+#[derive(Clone, Debug)]
+pub struct ReferenceForkProofAttempt {
+    pub result: ReferenceForkProofResult,
+    pub file_scan_started: bool,
+}
+
+impl ReferenceForkProofAttempt {
+    fn before_scan(result: ReferenceForkProofResult) -> Self {
+        Self {
+            result,
+            file_scan_started: false,
+        }
+    }
+
+    fn after_scan(result: ReferenceForkProofResult) -> Self {
+        Self {
+            result,
+            file_scan_started: true,
+        }
+    }
+}
+
 /// Executes the primary-only `ROLE/G1/A1 -> file scan -> A2/G2/ROLE` proof protocol.
 pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     redis: &R,
     request: ReferenceForkProofRequest,
-) -> ReferenceForkProofResult {
+) -> ReferenceForkProofAttempt {
     if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleFirst).await {
-        return ReferenceForkProofResult::Unresolved(error);
+        return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(error));
     }
     let gate_first = match redis.read_reference_gate(&request.source).await {
         Ok(gate) => gate,
         Err(error) => {
-            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
-                ReferenceForkRuntimeStage::GateFirst,
-                error,
+            return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
+                redis_runtime_error(ReferenceForkRuntimeStage::GateFirst, error),
             ));
         }
     };
@@ -273,15 +295,39 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     {
         Ok(asset) => asset,
         Err(error) => {
-            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
-                ReferenceForkRuntimeStage::AssetFirst,
+            return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
+                redis_runtime_error(ReferenceForkRuntimeStage::AssetFirst, error),
+            ));
+        }
+    };
+    let preflight_now_ms = match unix_timestamp_ms() {
+        Ok(now_ms) => now_ms,
+        Err(error) => {
+            return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
                 error,
             ));
         }
     };
+    if let Err(reason) = preflight_reference_fork(ReferenceForkPreflightInput {
+        source: &request.source,
+        now_ms: preflight_now_ms,
+        gate_freshness_ms: request.gate_freshness_ms,
+        gate_first: gate_first.as_ref(),
+        asset_first: &asset_first,
+        observation: &request.observation,
+        convergence: &request.convergence,
+    }) {
+        return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Verification(
+            ReferenceForkVerification::unresolved(reason),
+        ));
+    }
     let scan_spec = match ScanSpec::from_request(&request, &asset_first) {
         Ok(spec) => spec,
-        Err(error) => return ReferenceForkProofResult::Unresolved(error),
+        Err(error) => {
+            return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
+                error,
+            ));
+        }
     };
 
     let scan_task = tokio::task::spawn_blocking(move || scan_reference_evidence(scan_spec)).await;
@@ -294,58 +340,75 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     {
         Ok(asset) => asset,
         Err(error) => {
-            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
-                ReferenceForkRuntimeStage::AssetSecond,
-                error,
+            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
+                redis_runtime_error(ReferenceForkRuntimeStage::AssetSecond, error),
             ));
         }
     };
     let gate_second = match redis.read_reference_gate(&request.source).await {
         Ok(gate) => gate,
         Err(error) => {
-            return ReferenceForkProofResult::Unresolved(redis_runtime_error(
-                ReferenceForkRuntimeStage::GateSecond,
-                error,
+            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
+                redis_runtime_error(ReferenceForkRuntimeStage::GateSecond, error),
             ));
         }
     };
     if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleSecond).await {
-        return ReferenceForkProofResult::Unresolved(error);
+        return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(error));
     }
 
     let scan = match scan_task {
         Ok(Ok(scan)) => scan,
-        Ok(Err(error)) => return ReferenceForkProofResult::Unresolved(error),
+        Ok(Err(error)) => {
+            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
+                error,
+            ));
+        }
         Err(error) => {
-            return ReferenceForkProofResult::Unresolved(runtime_error(
-                ReferenceForkRuntimeStage::FileScan,
-                ReferenceForkRuntimeErrorCode::ScanTaskFailed,
-                error.to_string(),
+            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
+                runtime_error(
+                    ReferenceForkRuntimeStage::FileScan,
+                    ReferenceForkRuntimeErrorCode::ScanTaskFailed,
+                    error.to_string(),
+                ),
             ));
         }
     };
-    let now_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+    let now_ms = match unix_timestamp_ms() {
+        Ok(now_ms) => now_ms,
         Err(error) => {
-            return ReferenceForkProofResult::Unresolved(runtime_error(
+            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
+                error,
+            ));
+        }
+    };
+    ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Verification(
+        verify_reference_fork(&ReferenceForkVerificationInput {
+            source: request.source,
+            now_ms,
+            gate_freshness_ms: request.gate_freshness_ms,
+            gate_first,
+            asset_first,
+            scan,
+            asset_second,
+            gate_second,
+            observation: request.observation,
+            convergence: request.convergence,
+        }),
+    ))
+}
+
+fn unix_timestamp_ms() -> Result<u64, ReferenceForkRuntimeError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .map_err(|error| {
+            runtime_error(
                 ReferenceForkRuntimeStage::Verification,
                 ReferenceForkRuntimeErrorCode::ClockInvalid,
                 error.to_string(),
-            ));
-        }
-    };
-    ReferenceForkProofResult::Verification(verify_reference_fork(&ReferenceForkVerificationInput {
-        source: request.source,
-        now_ms,
-        gate_freshness_ms: request.gate_freshness_ms,
-        gate_first,
-        asset_first,
-        scan,
-        asset_second,
-        gate_second,
-        observation: request.observation,
-        convergence: request.convergence,
-    }))
+            )
+        })
 }
 
 async fn require_primary<R: ReferenceEvidenceRedisReader + ?Sized>(
@@ -1300,6 +1363,65 @@ mod tests {
     const ASSET: &str = "asset-1";
     const CONDITION: &str = "condition-1";
 
+    #[derive(Clone)]
+    struct StaticRedis {
+        gate: Option<ReferenceEvidenceGate>,
+        asset: ReferenceAssetRead,
+    }
+
+    impl ReferenceEvidenceRedisReader for StaticRedis {
+        fn read_role(&self) -> ReferenceRedisReadFuture<'_, RedisServerRole> {
+            Box::pin(async { Ok(RedisServerRole::Primary) })
+        }
+
+        fn read_reference_gate<'a>(
+            &'a self,
+            _source: &'a str,
+        ) -> ReferenceRedisReadFuture<'a, Option<ReferenceEvidenceGate>> {
+            let gate = self.gate.clone();
+            Box::pin(async move { Ok(gate) })
+        }
+
+        fn read_reference_asset<'a>(
+            &'a self,
+            _asset_id: &'a str,
+        ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead> {
+            let asset = self.asset.clone();
+            Box::pin(async move { Ok(asset) })
+        }
+    }
+
+    fn empty_book(timestamp: &str) -> pm_core::types::rest::OrderBookResponse {
+        let mut book: pm_core::types::rest::OrderBookResponse = serde_json::from_value(json!({
+            "market": CONDITION,
+            "asset_id": ASSET,
+            "timestamp": timestamp,
+            "hash": "",
+            "bids": [],
+            "asks": [],
+            "min_order_size": "1",
+            "tick_size": "0.01",
+            "neg_risk": false,
+            "last_trade_price": "0.50"
+        }))
+        .expect("REST fixture");
+        book.hash = pm_orderbook::generate_orderbook_summary_hash(&book).expect("hashable fixture");
+        book
+    }
+
+    fn synced_state(timestamp: &str, hash: &str) -> crate::ReferenceBookState {
+        crate::ReferenceBookState {
+            sync_state: crate::ReferenceSyncState::Synced {
+                last_verified_hash: hash.to_owned(),
+            },
+            timestamp: Some(timestamp.to_owned()),
+            calculated_hash: Some(hash.to_owned()),
+            last_verified_hash: Some(hash.to_owned()),
+            recovery_incarnation: 1,
+            recovery_revision: 1,
+        }
+    }
+
     #[test]
     fn decodes_primary_and_replica_role_spellings() {
         for spelling in ["master", "primary"] {
@@ -1321,6 +1443,215 @@ mod tests {
             );
         }
         assert!(decode_redis_role(&Value::Nil).is_err());
+    }
+
+    #[tokio::test]
+    async fn preflight_failure_does_not_start_a_filesystem_scan() {
+        let now_ms = unix_timestamp_ms().expect("clock");
+        let gate = ReferenceEvidenceGate {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            source: SOURCE.to_owned(),
+            producer_instance_id: RUN_ID.to_owned(),
+            published_at_ms: now_ms.saturating_sub(10),
+            state: crate::ReferenceEvidenceGateState::Ready,
+            global_invalidation_epoch: 0,
+            raw_gap_epoch: Some(0),
+            writers_healthy: Some(true),
+        };
+        let redis = StaticRedis {
+            gate: Some(gate),
+            asset: ReferenceAssetRead::default(),
+        };
+        let rest_book: pm_core::types::rest::OrderBookResponse = serde_json::from_value(json!({
+            "market": CONDITION,
+            "asset_id": ASSET,
+            "timestamp": "100",
+            "hash": "0000000000000000000000000000000000000000",
+            "bids": [],
+            "asks": [],
+            "min_order_size": "1",
+            "tick_size": "0.01",
+            "neg_risk": false,
+            "last_trade_price": null
+        }))
+        .expect("REST fixture");
+        let attempt = prove_reference_fork(
+            &redis,
+            ReferenceForkProofRequest {
+                source: SOURCE.to_owned(),
+                evidence_root: PathBuf::from("/this/path/must/not/be-read"),
+                max_scan_bytes: 1,
+                gate_freshness_ms: 1_000,
+                observation: ReferenceForkObservation {
+                    asset_id: ASSET.to_owned(),
+                    condition_id: CONDITION.to_owned(),
+                    checked_at_ms: now_ms.saturating_sub(30),
+                    ws_timestamp: "100".to_owned(),
+                    ws_hash: "1111111111111111111111111111111111111111".to_owned(),
+                    view_version: 1,
+                    rest_book: rest_book.clone(),
+                },
+                convergence: ReferenceForkConvergence {
+                    validation_event_id: "event-2".to_owned(),
+                    validation_sequence: 2,
+                    validation_round: 2,
+                    checked_at_ms: now_ms.saturating_sub(20),
+                    view_version: 2,
+                    rest_book,
+                },
+            },
+        )
+        .await;
+        assert!(!attempt.file_scan_started);
+        assert!(matches!(
+            attempt.result,
+            ReferenceForkProofResult::Verification(
+                ReferenceForkVerification::Unresolved { ref reasons }
+            ) if reasons.contains(&crate::ReconciliationFailureReason::MissingEvidence)
+        ));
+    }
+
+    #[tokio::test]
+    async fn scan_limit_result_reports_that_filesystem_scan_started() {
+        let fixture = Fixture::new();
+        let now_ms = unix_timestamp_ms().expect("clock");
+        let root = empty_book("100");
+        let candidate_rest = empty_book("110");
+        let convergence_rest = empty_book("120");
+        let root_state = synced_state(&root.timestamp, &root.hash);
+        let tail_state = synced_state(&convergence_rest.timestamp, &convergence_rest.hash);
+        let published_at_ms = now_ms.saturating_sub(10);
+        let evidence = ReferenceEvidenceDocument {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            view_version: 3,
+            producer_instance_id: RUN_ID.to_owned(),
+            asset_id: ASSET.to_owned(),
+            condition_id: CONDITION.to_owned(),
+            published_at_ms,
+            timestamp: convergence_rest.timestamp.clone(),
+            last_verified_hash: convergence_rest.hash.clone(),
+            recovery_token: crate::ReferenceRecoveryToken {
+                incarnation: 1,
+                revision: 1,
+            },
+            global_invalidation_epoch: 0,
+            ingress_fence: crate::ReferenceIngressFence {
+                started_at_ms: now_ms.saturating_sub(15),
+                ingress_seq: 1,
+            },
+            lineage: crate::ReferenceLineageDescriptor {
+                status: crate::ReferenceLineageStatus::Complete,
+                lineage_truncated: false,
+                run_id: RUN_ID.to_owned(),
+                connection_generation: Some(1),
+                root_causal_seq: Some(1),
+                tail_causal_seq: Some(1),
+                root_raw_record_id: Some(1),
+                tail_raw_record_id: Some(1),
+                max_raw_record_id: Some(1),
+                raw_gap_epoch: Some(0),
+                root_state: Some(root_state),
+                tail_state: Some(tail_state),
+            },
+            journal: crate::ReferenceJournalCheckpoint {
+                run_id: RUN_ID.to_owned(),
+                path: fixture.paths.journal.clone(),
+                accepted_causal_seq: 1,
+                persisted_causal_seq: 1,
+                writer_alive: true,
+                raw: crate::RawRecordingCheckpoint {
+                    run_id: RUN_ID.to_owned(),
+                    base_path: fixture.paths.raw_base.clone(),
+                    index_path: fixture.paths.raw_index.clone(),
+                    accepted_record_id: 1,
+                    persisted_record_id: 1,
+                    ingress_started_seq: 1,
+                    ingress_completed_seq: 1,
+                    gap_epoch: 0,
+                    writer_alive: true,
+                },
+            },
+        };
+        let asset = ReferenceAssetRead {
+            top: Some(crate::ViewTopDocument {
+                schema_version: crate::VIEW_SCHEMA_VERSION,
+                view_version: 3,
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                timestamp: Some(convergence_rest.timestamp.clone()),
+                published_at_ms,
+                sync_state: crate::ViewSyncState::Synced,
+                sync_reason: None,
+                dirty_for_ms: None,
+                last_verified_hash: Some(convergence_rest.hash.clone()),
+                best_bid: None,
+                best_ask: None,
+                spread: None,
+            }),
+            snapshot: Some(crate::ViewSnapshotDocument {
+                schema_version: crate::VIEW_SCHEMA_VERSION,
+                view_version: 3,
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                timestamp: convergence_rest.timestamp.clone(),
+                published_at_ms,
+                sync_state: crate::ViewSyncState::Synced,
+                last_verified_hash: convergence_rest.hash.clone(),
+                verified_ws_hash_chain: Vec::new(),
+                bids: Vec::new(),
+                asks: Vec::new(),
+            }),
+            evidence: Some(evidence),
+        };
+        let gate = ReferenceEvidenceGate {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            source: SOURCE.to_owned(),
+            producer_instance_id: RUN_ID.to_owned(),
+            published_at_ms: now_ms.saturating_sub(5),
+            state: crate::ReferenceEvidenceGateState::Ready,
+            global_invalidation_epoch: 0,
+            raw_gap_epoch: Some(0),
+            writers_healthy: Some(true),
+        };
+        let redis = StaticRedis {
+            gate: Some(gate),
+            asset,
+        };
+        let attempt = prove_reference_fork(
+            &redis,
+            ReferenceForkProofRequest {
+                source: SOURCE.to_owned(),
+                evidence_root: fixture._directory.path.clone(),
+                max_scan_bytes: 1,
+                gate_freshness_ms: 1_000,
+                observation: ReferenceForkObservation {
+                    asset_id: ASSET.to_owned(),
+                    condition_id: CONDITION.to_owned(),
+                    checked_at_ms: now_ms.saturating_sub(30),
+                    ws_timestamp: "110".to_owned(),
+                    ws_hash: "1111111111111111111111111111111111111111".to_owned(),
+                    view_version: 1,
+                    rest_book: candidate_rest,
+                },
+                convergence: ReferenceForkConvergence {
+                    validation_event_id: "event-2".to_owned(),
+                    validation_sequence: 2,
+                    validation_round: 2,
+                    checked_at_ms: now_ms.saturating_sub(20),
+                    view_version: 2,
+                    rest_book: convergence_rest,
+                },
+            },
+        )
+        .await;
+        assert!(attempt.file_scan_started);
+        assert!(matches!(
+            attempt.result,
+            ReferenceForkProofResult::Unresolved(ReferenceForkRuntimeError {
+                code: ReferenceForkRuntimeErrorCode::ScanLimitExceeded,
+                ..
+            })
+        ));
     }
 
     #[test]

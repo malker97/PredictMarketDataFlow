@@ -368,6 +368,21 @@ pub struct ReferenceForkVerificationInput {
     pub convergence: ReferenceForkConvergence,
 }
 
+/// Cheap, read-only checks that must pass before any immutable-prefix scan begins.
+///
+/// A successful preflight never authorizes reconciliation: the full verifier repeats these
+/// checks after the second Redis reads and validates the independently acquired file evidence.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceForkPreflightInput<'a> {
+    pub source: &'a str,
+    pub now_ms: u64,
+    pub gate_freshness_ms: u64,
+    pub gate_first: Option<&'a ReferenceEvidenceGate>,
+    pub asset_first: &'a ReferenceAssetRead,
+    pub observation: &'a ReferenceForkObservation,
+    pub convergence: &'a ReferenceForkConvergence,
+}
+
 /// Stable fail-closed reason codes.  A caller may persist `code()` values in append-only JSONL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReconciliationFailureReason {
@@ -454,7 +469,7 @@ pub enum ReferenceForkVerification {
 }
 
 impl ReferenceForkVerification {
-    fn unresolved(reason: ReconciliationFailureReason) -> Self {
+    pub(crate) fn unresolved(reason: ReconciliationFailureReason) -> Self {
         Self::Unresolved {
             reasons: BTreeSet::from([reason]),
         }
@@ -494,6 +509,44 @@ struct ReplayResult {
     tail_book: OrderBook,
 }
 
+/// Rejects unusable Redis evidence and impossible candidate windows before filesystem I/O.
+///
+/// This is deliberately a negative-only gate. Passing it does not weaken or replace any check in
+/// [`verify_reference_fork`]. In particular, the second asset/gate/ROLE reads and stable-prefix
+/// witnesses remain mandatory for a reconciled proof.
+pub fn preflight_reference_fork(
+    input: ReferenceForkPreflightInput<'_>,
+) -> Result<(), ReconciliationFailureReason> {
+    let gate_first = input
+        .gate_first
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let proof_end_ms = input.convergence.checked_at_ms;
+    let gate_token = validate_gate(
+        input.source,
+        input.now_ms,
+        input.gate_freshness_ms,
+        gate_first,
+        proof_end_ms,
+    )?;
+    let (_, _, evidence, lineage) = validate_asset_read(
+        input.asset_first,
+        &input.observation.asset_id,
+        &input.observation.condition_id,
+        gate_token,
+    )?;
+    validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
+    validate_candidate_input(input.observation)?;
+    validate_convergence_input(input.observation, input.convergence, evidence.view_version)?;
+
+    if lineage.root_state.timestamp.as_deref().is_some_and(|root| {
+        compare_decimal_timestamps(root, &input.observation.ws_timestamp)
+            == Some(std::cmp::Ordering::Greater)
+    }) {
+        return Err(ReconciliationFailureReason::CandidateNotFound);
+    }
+    Ok(())
+}
+
 /// Independently verifies one retrospective upstream-reference-fork candidate.
 #[must_use]
 pub fn verify_reference_fork(input: &ReferenceForkVerificationInput) -> ReferenceForkVerification {
@@ -526,20 +579,18 @@ fn verify_reference_fork_inner(
         &input.observation.condition_id,
         gate_token,
     )?;
-    if evidence.ingress_fence.started_at_ms <= proof_end_ms {
-        return Err(ReconciliationFailureReason::GateTimeInvalid);
-    }
-    if gate_first.published_at_ms < evidence.published_at_ms
-        || gate_second.published_at_ms < evidence.published_at_ms
-    {
-        return Err(ReconciliationFailureReason::GateTimeInvalid);
-    }
+    validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
+    validate_evidence_gate_time(evidence, gate_second, proof_end_ms)?;
     validate_stable_prefixes(&input.scan)?;
     let raw = validate_raw_evidence(&input.scan, evidence, lineage)?;
     let journal = validate_journal(&input.scan, evidence, lineage)?;
     validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage)?;
-    validate_candidate_input(input)?;
-    validate_convergence_input(input, evidence.view_version)?;
+    validate_candidate_input(&input.observation)?;
+    validate_convergence_input(
+        &input.observation,
+        &input.convergence,
+        evidence.view_version,
+    )?;
 
     let replay = replay_lineage(raw, &journal, evidence, lineage, input)?;
     validate_materialized_tail(top, snapshot, evidence, lineage, &replay.tail_book)?;
@@ -620,46 +671,75 @@ fn validate_gates<'a>(
     second: &'a ReferenceEvidenceGate,
     proof_end_ms: u64,
 ) -> Result<SemanticGate<'a>, ReconciliationFailureReason> {
-    if first.schema_version != EVIDENCE_SCHEMA_VERSION
-        || second.schema_version != EVIDENCE_SCHEMA_VERSION
-    {
-        return Err(ReconciliationFailureReason::UnsupportedSchema);
-    }
-    if first.source != input.source || second.source != input.source {
-        return Err(ReconciliationFailureReason::GateChanged);
-    }
-    if first.state != ReferenceEvidenceGateState::Ready
-        || second.state != ReferenceEvidenceGateState::Ready
-        || first.writers_healthy != Some(true)
-        || second.writers_healthy != Some(true)
-    {
-        return Err(ReconciliationFailureReason::GateNotReady);
-    }
-    let raw_gap_epoch = first
-        .raw_gap_epoch
-        .ok_or(ReconciliationFailureReason::GateNotReady)?;
-    if second.raw_gap_epoch != Some(raw_gap_epoch)
-        || first.producer_instance_id != second.producer_instance_id
+    let first_token = validate_gate(
+        &input.source,
+        input.now_ms,
+        input.gate_freshness_ms,
+        first,
+        proof_end_ms,
+    )?;
+    let second_token = validate_gate(
+        &input.source,
+        input.now_ms,
+        input.gate_freshness_ms,
+        second,
+        proof_end_ms,
+    )?;
+    if second_token.raw_gap_epoch != first_token.raw_gap_epoch
+        || second_token.producer_instance_id != first_token.producer_instance_id
         || first.global_invalidation_epoch != second.global_invalidation_epoch
     {
         return Err(ReconciliationFailureReason::GateChanged);
     }
-    for gate in [first, second] {
-        if gate.published_at_ms > input.now_ms || gate.published_at_ms < proof_end_ms {
-            return Err(ReconciliationFailureReason::GateTimeInvalid);
-        }
-        if input.now_ms.saturating_sub(gate.published_at_ms) > input.gate_freshness_ms {
-            return Err(ReconciliationFailureReason::GateStale);
-        }
-    }
     if second.published_at_ms < first.published_at_ms {
         return Err(ReconciliationFailureReason::GateTimeInvalid);
     }
+    Ok(first_token)
+}
+
+fn validate_gate<'a>(
+    source: &str,
+    now_ms: u64,
+    gate_freshness_ms: u64,
+    gate: &'a ReferenceEvidenceGate,
+    proof_end_ms: u64,
+) -> Result<SemanticGate<'a>, ReconciliationFailureReason> {
+    if gate.schema_version != EVIDENCE_SCHEMA_VERSION {
+        return Err(ReconciliationFailureReason::UnsupportedSchema);
+    }
+    if gate.source != source {
+        return Err(ReconciliationFailureReason::GateChanged);
+    }
+    if gate.state != ReferenceEvidenceGateState::Ready || gate.writers_healthy != Some(true) {
+        return Err(ReconciliationFailureReason::GateNotReady);
+    }
+    let raw_gap_epoch = gate
+        .raw_gap_epoch
+        .ok_or(ReconciliationFailureReason::GateNotReady)?;
+    if gate.published_at_ms > now_ms || gate.published_at_ms < proof_end_ms {
+        return Err(ReconciliationFailureReason::GateTimeInvalid);
+    }
+    if now_ms.saturating_sub(gate.published_at_ms) > gate_freshness_ms {
+        return Err(ReconciliationFailureReason::GateStale);
+    }
     Ok(SemanticGate {
-        producer_instance_id: &first.producer_instance_id,
-        global_invalidation_epoch: first.global_invalidation_epoch,
+        producer_instance_id: &gate.producer_instance_id,
+        global_invalidation_epoch: gate.global_invalidation_epoch,
         raw_gap_epoch,
     })
+}
+
+fn validate_evidence_gate_time(
+    evidence: &ReferenceEvidenceDocument,
+    gate: &ReferenceEvidenceGate,
+    proof_end_ms: u64,
+) -> Result<(), ReconciliationFailureReason> {
+    if evidence.ingress_fence.started_at_ms <= proof_end_ms
+        || gate.published_at_ms < evidence.published_at_ms
+    {
+        return Err(ReconciliationFailureReason::GateTimeInvalid);
+    }
+    Ok(())
 }
 
 fn validate_asset_read<'a>(
@@ -1426,9 +1506,8 @@ fn validate_materialized_tail(
 }
 
 fn validate_candidate_input(
-    input: &ReferenceForkVerificationInput,
+    observation: &ReferenceForkObservation,
 ) -> Result<(), ReconciliationFailureReason> {
-    let observation = &input.observation;
     if observation.rest_book.asset_id != observation.asset_id
         || observation.rest_book.market != observation.condition_id
         || observation.rest_book.timestamp != observation.ws_timestamp
@@ -1447,22 +1526,20 @@ fn validate_candidate_input(
 }
 
 fn validate_convergence_input(
-    input: &ReferenceForkVerificationInput,
+    observation: &ReferenceForkObservation,
+    convergence: &ReferenceForkConvergence,
     evidence_view_version: u64,
 ) -> Result<(), ReconciliationFailureReason> {
-    let convergence = &input.convergence;
-    if convergence.checked_at_ms <= input.observation.checked_at_ms
+    if convergence.checked_at_ms <= observation.checked_at_ms
         || convergence.view_version == 0
-        || convergence.view_version <= input.observation.view_version
-        || compare_decimal_timestamps(
-            &convergence.rest_book.timestamp,
-            &input.observation.ws_timestamp,
-        ) != Some(std::cmp::Ordering::Greater)
+        || convergence.view_version <= observation.view_version
+        || compare_decimal_timestamps(&convergence.rest_book.timestamp, &observation.ws_timestamp)
+            != Some(std::cmp::Ordering::Greater)
     {
         return Err(ReconciliationFailureReason::ConvergenceNotHigher);
     }
-    if convergence.rest_book.asset_id != input.observation.asset_id
-        || convergence.rest_book.market != input.observation.condition_id
+    if convergence.rest_book.asset_id != observation.asset_id
+        || convergence.rest_book.market != observation.condition_id
         || generate_orderbook_summary_hash(&convergence.rest_book)
             .ok()
             .as_deref()

@@ -16,9 +16,9 @@ pub use clients::{
 };
 pub use evidence_io::{
     asset_reference_evidence_key, prove_reference_fork, source_reference_evidence_health_key,
-    RedisServerRole, ReferenceEvidenceRedisReader, ReferenceForkProofRequest,
-    ReferenceForkProofResult, ReferenceForkRuntimeError, ReferenceForkRuntimeErrorCode,
-    ReferenceForkRuntimeStage, ReferenceRedisReadFuture,
+    RedisServerRole, ReferenceEvidenceRedisReader, ReferenceForkProofAttempt,
+    ReferenceForkProofRequest, ReferenceForkProofResult, ReferenceForkRuntimeError,
+    ReferenceForkRuntimeErrorCode, ReferenceForkRuntimeStage, ReferenceRedisReadFuture,
 };
 pub use model::{
     BookDiff, ContentComparison, HashComparison, LevelDifference, ReferenceForkAcceptanceV2,
@@ -31,15 +31,16 @@ pub use model::{
     REFERENCE_FORK_SCHEMA_VERSION, VIEW_SCHEMA_VERSION,
 };
 pub use reconciliation::{
-    reference_raw_sha1, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
-    RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent, ReconciliationFailureReason,
-    ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
-    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceGateState,
-    ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
-    ReferenceForkVerification, ReferenceForkVerificationInput, ReferenceIngressFence,
-    ReferenceJournalCheckpoint, ReferenceJournalRecord, ReferenceLineageDescriptor,
-    ReferenceLineageStatus, ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState,
-    RestCausalContext, SequentialScanCoverage, StablePrefixWitness, WsCausalContext,
+    preflight_reference_fork, reference_raw_sha1, verify_reference_fork, RawIndexRecord,
+    RawPhysicalRecord, RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent,
+    ReconciliationFailureReason, ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext,
+    ReferenceDisposition, ReferenceEvidenceDocument, ReferenceEvidenceGate,
+    ReferenceEvidenceGateState, ReferenceEvidenceScan, ReferenceForkConvergence,
+    ReferenceForkObservation, ReferenceForkPreflightInput, ReferenceForkVerification,
+    ReferenceForkVerificationInput, ReferenceIngressFence, ReferenceJournalCheckpoint,
+    ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
+    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState, RestCausalContext,
+    SequentialScanCoverage, StablePrefixWitness, WsCausalContext,
 };
 pub use report::{
     HistoryTracker, JsonlWriteError, JsonlWriter, ReferenceForkTrackError, ReferenceForkTracker,
