@@ -407,7 +407,13 @@ pub enum ReconciliationFailureReason {
     JournalContinuityMismatch,
     RawEventUnjournaled,
     ReplayFailed,
-    ReplayStateMismatch,
+    ReplayRootStateMismatch,
+    ReplayTransitionBeforeMismatch,
+    ReplayTransitionAfterMismatch,
+    ReplayMaterializedTailMismatch,
+    ReplayVerifiedChainMismatch,
+    ReplayResponseMetadataMismatch,
+    ReplayResponseHashMismatch,
     CandidateNotFound,
     CandidateNotSelfVerified,
     RestNotSelfVerified,
@@ -445,7 +451,13 @@ impl ReconciliationFailureReason {
             Self::JournalContinuityMismatch => "journal_continuity_mismatch",
             Self::RawEventUnjournaled => "raw_event_unjournaled",
             Self::ReplayFailed => "replay_failed",
-            Self::ReplayStateMismatch => "replay_state_mismatch",
+            Self::ReplayRootStateMismatch => "replay_root_state_mismatch",
+            Self::ReplayTransitionBeforeMismatch => "replay_transition_before_mismatch",
+            Self::ReplayTransitionAfterMismatch => "replay_transition_after_mismatch",
+            Self::ReplayMaterializedTailMismatch => "replay_materialized_tail_mismatch",
+            Self::ReplayVerifiedChainMismatch => "replay_verified_chain_mismatch",
+            Self::ReplayResponseMetadataMismatch => "replay_response_metadata_mismatch",
+            Self::ReplayResponseHashMismatch => "replay_response_hash_mismatch",
             Self::CandidateNotFound => "candidate_not_found",
             Self::CandidateNotSelfVerified => "candidate_not_self_verified",
             Self::RestNotSelfVerified => "rest_not_self_verified",
@@ -1215,7 +1227,7 @@ fn replay_lineage(
         .ok_or(ReconciliationFailureReason::ReplayFailed)?;
     let mut book = replay_root(root, &raw, evidence)?;
     if !state_matches_book(&root.after, &book) {
-        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        return Err(ReconciliationFailureReason::ReplayRootStateMismatch);
     }
     let mut max_raw_recv_ts_us =
         raw_recv_ts(root, &raw).ok_or(ReconciliationFailureReason::RawMappingMissing)?;
@@ -1232,11 +1244,11 @@ fn replay_lineage(
     let mut tail_causal_seq = root.causal_seq;
     for record in journal.iter().skip(1) {
         if !state_matches_book(&record.before, &book) {
-            return Err(ReconciliationFailureReason::ReplayStateMismatch);
+            return Err(ReconciliationFailureReason::ReplayTransitionBeforeMismatch);
         }
         apply_record(&mut book, record, &raw, evidence)?;
         if !state_matches_book(&record.after, &book) {
-            return Err(ReconciliationFailureReason::ReplayStateMismatch);
+            return Err(ReconciliationFailureReason::ReplayTransitionAfterMismatch);
         }
         if let Some(received) = raw_recv_ts(record, &raw) {
             max_raw_recv_ts_us = max_raw_recv_ts_us.max(received);
@@ -1476,7 +1488,7 @@ fn validate_materialized_tail(
 ) -> Result<(), ReconciliationFailureReason> {
     let verified = book
         .verified_view()
-        .map_err(|_| ReconciliationFailureReason::ReplayStateMismatch)?;
+        .map_err(|_| ReconciliationFailureReason::ReplayMaterializedTailMismatch)?;
     if verified.last_verified_hash() != evidence.last_verified_hash
         || book.timestamp() != Some(evidence.timestamp.as_str())
         || book.bids_by_depth().collect::<Vec<_>>() != snapshot.bids
@@ -1485,13 +1497,13 @@ fn validate_materialized_tail(
         || verified.best_ask() != top.best_ask
         || lineage.tail_state.verified_hash() != Some(verified.last_verified_hash())
     {
-        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        return Err(ReconciliationFailureReason::ReplayMaterializedTailMismatch);
     }
     let Some(chain_tail) = snapshot.verified_ws_hash_chain.last() else {
         // Self-contained REST roots may have no WS chain, so an empty chain is valid only when the
         // complete lineage consists solely of that root.
         if lineage.root_seq != lineage.tail_seq {
-            return Err(ReconciliationFailureReason::ReplayStateMismatch);
+            return Err(ReconciliationFailureReason::ReplayVerifiedChainMismatch);
         }
         return Ok(());
     };
@@ -1500,7 +1512,7 @@ fn validate_materialized_tail(
         || chain_tail.proof_created_at_ms.is_some()
         || chain_tail.valid_until_ms.is_some()
     {
-        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        return Err(ReconciliationFailureReason::ReplayVerifiedChainMismatch);
     }
     Ok(())
 }
@@ -1590,19 +1602,19 @@ fn replay_orderbook_response(
         asks: book.asks_by_depth().collect(),
         min_order_size: book
             .min_order_size()
-            .ok_or(ReconciliationFailureReason::ReplayStateMismatch)?,
+            .ok_or(ReconciliationFailureReason::ReplayResponseMetadataMismatch)?,
         tick_size: book
             .tick_size()
-            .ok_or(ReconciliationFailureReason::ReplayStateMismatch)?,
+            .ok_or(ReconciliationFailureReason::ReplayResponseMetadataMismatch)?,
         neg_risk: book
             .neg_risk()
-            .ok_or(ReconciliationFailureReason::ReplayStateMismatch)?,
+            .ok_or(ReconciliationFailureReason::ReplayResponseMetadataMismatch)?,
         last_trade_price: book.last_trade_price_wire(),
     };
     if generate_orderbook_summary_hash(&response).ok().as_deref()
         != Some(evidence.last_verified_hash.as_str())
     {
-        return Err(ReconciliationFailureReason::ReplayStateMismatch);
+        return Err(ReconciliationFailureReason::ReplayResponseHashMismatch);
     }
     Ok(response)
 }

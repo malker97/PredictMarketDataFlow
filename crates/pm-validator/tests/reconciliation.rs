@@ -445,6 +445,14 @@ fn assert_unresolved(
     }
 }
 
+fn replace_synced_hash(state: &mut ReferenceBookState, hash: &str) {
+    state.calculated_hash = Some(hash.to_owned());
+    state.last_verified_hash = Some(hash.to_owned());
+    state.sync_state = ReferenceSyncState::Synced {
+        last_verified_hash: hash.to_owned(),
+    };
+}
+
 fn preflight(input: &ReferenceForkVerificationInput) -> Result<(), ReconciliationFailureReason> {
     preflight_reference_fork(ReferenceForkPreflightInput {
         source: &input.source,
@@ -686,16 +694,102 @@ fn persisted_market_resolution_without_barrier_is_unresolved() {
 }
 
 #[test]
-fn wrong_apply_state_is_unresolved() {
+fn replay_stage_reason_codes_are_stable() {
+    let cases = [
+        (
+            ReconciliationFailureReason::ReplayRootStateMismatch,
+            "replay_root_state_mismatch",
+        ),
+        (
+            ReconciliationFailureReason::ReplayTransitionBeforeMismatch,
+            "replay_transition_before_mismatch",
+        ),
+        (
+            ReconciliationFailureReason::ReplayTransitionAfterMismatch,
+            "replay_transition_after_mismatch",
+        ),
+        (
+            ReconciliationFailureReason::ReplayMaterializedTailMismatch,
+            "replay_materialized_tail_mismatch",
+        ),
+        (
+            ReconciliationFailureReason::ReplayVerifiedChainMismatch,
+            "replay_verified_chain_mismatch",
+        ),
+        (
+            ReconciliationFailureReason::ReplayResponseMetadataMismatch,
+            "replay_response_metadata_mismatch",
+        ),
+        (
+            ReconciliationFailureReason::ReplayResponseHashMismatch,
+            "replay_response_hash_mismatch",
+        ),
+    ];
+    for (reason, expected) in cases {
+        assert_eq!(reason.code(), expected);
+    }
+}
+
+#[test]
+fn wrong_root_state_reports_root_stage() {
     let mut input = fixture(false);
-    let wrong = "0000000000000000000000000000000000000000".to_owned();
-    input.scan.journal[1].after.calculated_hash = Some(wrong.clone());
-    input.scan.journal[1].after.last_verified_hash = Some(wrong.clone());
-    input.scan.journal[1].after.sync_state = ReferenceSyncState::Synced {
-        last_verified_hash: wrong.clone(),
-    };
+    let wrong = "0000000000000000000000000000000000000000";
+    let mut wrong_root = input.scan.journal[0].after.clone();
+    replace_synced_hash(&mut wrong_root, wrong);
+    input.scan.journal[0].after = wrong_root.clone();
+    input.scan.journal[1].before = wrong_root.clone();
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        asset
+            .evidence
+            .as_mut()
+            .expect("evidence")
+            .lineage
+            .root_state = Some(wrong_root.clone());
+    }
+    assert_unresolved(&input, ReconciliationFailureReason::ReplayRootStateMismatch);
+}
+
+#[test]
+fn wrong_apply_state_reports_transition_after_stage() {
+    let mut input = fixture(false);
+    let wrong = "0000000000000000000000000000000000000000";
+    replace_synced_hash(&mut input.scan.journal[1].after, wrong);
     input.scan.journal[2].before = input.scan.journal[1].after.clone();
-    assert_unresolved(&input, ReconciliationFailureReason::ReplayStateMismatch);
+    assert_unresolved(
+        &input,
+        ReconciliationFailureReason::ReplayTransitionAfterMismatch,
+    );
+}
+
+#[test]
+fn wrong_materialized_depth_reports_tail_stage() {
+    let mut input = fixture(false);
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        asset.snapshot.as_mut().expect("snapshot").bids[0].size = size("11");
+    }
+    assert_unresolved(
+        &input,
+        ReconciliationFailureReason::ReplayMaterializedTailMismatch,
+    );
+}
+
+#[test]
+fn wrong_verified_chain_metadata_reports_chain_stage() {
+    let mut input = fixture(false);
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        asset
+            .snapshot
+            .as_mut()
+            .expect("snapshot")
+            .verified_ws_hash_chain
+            .last_mut()
+            .expect("chain tail")
+            .proof_created_at_ms = Some(1);
+    }
+    assert_unresolved(
+        &input,
+        ReconciliationFailureReason::ReplayVerifiedChainMismatch,
+    );
 }
 
 #[test]
