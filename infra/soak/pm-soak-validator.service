@@ -1,7 +1,7 @@
 [Unit]
 Description=Polymarket crypto-only soak validator
 After=redis-server.service pm-marketdata@crypto-hourly.service
-Requires=pm-marketdata@crypto-hourly.service
+Wants=pm-marketdata@crypto-hourly.service
 
 [Service]
 Type=simple
