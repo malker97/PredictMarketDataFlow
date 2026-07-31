@@ -39,31 +39,42 @@ T3.5d `4937a51`、T1.3h `023b2cd`、T3.5e `a3aa43b`、T2.3d `4e1e48e`、T3.5f `b
 T2.3f `2593609`、T2.3g `a0d3bdb`、T1.4c `94170aa`、T3.1e `680469f`、T2.3i `688eabc`、
 T2.3j `e6868ca`、T3.5g `db8ab21`、T3.5h `8ac4d73`、T3.4 `58e857a`、T3.1f `ec468d5`、
 T3.1g `382ae14`、T3.4a `ae07db9`、T3.1h `cd320b3`、T2.3h `c9b4433`、T3.4b `0585096`、
-T3.4c `315575d`、T3.5i `本提交`。首次 `688eabc` VM canary 因 T2.3i same-incarnation admission
+T3.4c `315575d`、T3.5i `cd80bad`、T3.1i `996f75d`、T2.3k `9054299`、T3.2e `2765a72`、
+T3.4d `51766c5`、T2.3m 设计卡 `038371f`、T3.1j `5a4fe01`、T3.5j `本提交`。首次 `688eabc`
+VM canary 因 T2.3i same-incarnation admission
 liveness 回归被拒绝；T2.3j 修复后的 `e6868ca` 组合 short canary 已接受。T2.3h 随后增加
 restart-safe recording epochs、manifest、bounded retention 与 disk guard；全仓 offline
 build/test/clippy/fmt、外围脚本门禁与同一录制回放 `39912/34/3822/0` 全绿。
 
-T3.5i 已把 T3.1f/g/h 与 T2.3h 同步到 Proxmox VM 和 AWS Ireland。VM accepted release 为
-`/home/zhengmao/releases/polymarket-20260728T220245Z-c9b4433`；旧 soak 经逐文件 hash/字节验证
-归档，新 warmup 14 rounds / 336 validations PASS。当前 24/24 Synced、WS stable、NRestarts=0；
-正式 START `2026-07-28T22:24:39Z`、RUN `1785277479785-284698`、proof/baseline 已绑定，最早
-满 24h 为 `2026-07-29T22:24:39Z`。封存 early gate 12 rounds / 288 validations 的核心 fault
-全 0、rolling content-resolved 24/24，但它不替代 24h strict gate。
+T3.5j 已把 T3.1i/T2.3k/T3.2e/T3.4d/T3.1j 与 64 GiB effective proof scan cap 同步到
+Proxmox VM 和 AWS Ireland，精确 source 为 `5a4fe0179b0bb895b0202da812e7f6f7241a5e66`。
+VM accepted release 为 `/home/zhengmao/releases/polymarket-20260731T101003Z-5a4fe01`；warmup 在
+10 rounds / 280 validations 达到短门禁，最终归档 11 rounds / 308 validations，核心 fault 全 0。
+当前 14 markets / 28 assets 全 Synced、WS stable、
+marketdata/validator NRestarts=0；Dashboard/Redis PID、InvocationID 与 binary 未随发布改变。正式
+START `2026-07-31T10:31:13Z`、RUN `1785493873240-340265`、proof/baseline 已绑定，最早满
+24h 为 `2026-08-01T10:31:13Z`。11:20Z 滚动 verdict 为 round 98 / 2,744 validations，
+DRIFT/MISMATCH/non-resync true drift 全 0；latest 25/28 content-resolved，因此正确保持 REVIEW。
 
 AWS `i-09ec2838e7c2b69e5`（`t3.small`、`52.209.114.170`）当前 data-plane release 为
-`/opt/polymarket/releases/polymarket-20260728T221635Z-c9b4433`。12 markets / 24 assets 全
-Synced、全 catalog comparison 24/24 pass；T3.4c 对 validator run 的 sealed collector cutoff 内
-全部 54 rounds / 1,296 validations audit PASS，核心 fault 全 0、rolling resolved 24/24、最大
-连续 Dirty=1；cutoff 后继续追加的 records 不属于该封存快照。
-两地 retention 均 active=1、incomplete=0、planned/deleted/failure=0，legacy evidence 只保护不
-删除。AWS T3.4a/b maintenance policy/status timer 已安装；当前保留明确 kernel reboot debt，本次
-没有执行 APT/reboot。方向性延迟预览仍只作参考，正式两地结论需 raw event paired join。
+`/opt/polymarket/releases/polymarket-20260731T104111Z-5a4fe01`。28/28 Synced；新 validator
+run 的 schema-v4 sidecar sealed gate 为 12 rounds / 336 checks，主 run-scoped collector snapshot
+审计 31 rounds / 868 checks；二者与全 catalog comparison 均 PASS，核心 fault 全 0、最大连续
+Dirty=1。11:28Z live run 已到 round 61 / 1,708 checks，DRIFT/non-resync true drift 仍为 0。
+10:47:44Z 唯一 REST transport failure 在约 124ms 后重试成功，之后无增长、无 429，判定为已由
+现有 backoff 覆盖的单次网络抖动，不需代码修复。
 
-1. **T3.2c 跑满当前 24h soak** — 封存 early gate 12 rounds / 288 validations 已为 DRIFT、
-   CONTENT_MISMATCH、source error、non-resync drift 全 0；继续运行到最早完成时间后，执行
-   86,400 秒 duration、cadence、raw/summary、process/journal、WS、recorder/Redis、continuity 与
-   latest catalog 100% content-resolved strict coverage 终验。滚动 `REVIEW` 不能提前当作 PASS。
+两地 retention 首次 apply 各删除一个合格 closed managed epoch：VM `28,997,411,913` bytes、AWS
+`29,047,634,980` bytes；删除不可恢复，第二次 apply 均收敛为 0，active/incomplete/legacy 未触碰。
+两地 maintenance-status/retention timers active，未执行 APT/reboot；AWS kernel/libc reboot debt
+继续保留。完整证据见 `docs/tasks/T3.5j-dual-host-proof-liveness-rollout.md`。方向性延迟预览仍只作
+参考，正式两地结论需 raw event paired join。
+
+1. **T3.2c 跑满当前 24h soak** — T3.5j warmup 与当前滚动窗口的 DRIFT、
+   CONTENT_MISMATCH、source error、non-resync drift 全 0；继续运行到
+   `2026-08-01T10:31:13Z` 后，执行 86,400 秒 duration、cadence、raw/summary、schema-v4 proof、
+   process/journal、WS、recorder/Redis、continuity 与 latest catalog 100% content-resolved strict
+   coverage 终验。滚动 `REVIEW` 或 0 candidate 不能提前当作 PASS。
 
 已另卡、暂缓且不阻塞 M1：
 
@@ -73,11 +84,17 @@ Synced、全 catalog comparison 24/24 pass；T3.4c 对 validator run 的 sealed 
 - **T1.3e resync attempt ownership**（hardening，当前 singleton 下不可达）—
    generation/owner token 防未来多 caller ABA。它是 T1.3d 审查中新发现的超范围项，不自动
    插入原授权队列；需用户另行决定。卡：`docs/tasks/T1.3e-resync-attempt-ownership.md`。
-- **T2.3e fresh-session arbitration token** — invalid first full snapshot 当前会在验证前消费新
-  generation 的一次性仲裁 privilege；需要 commit-after-verify hardening，已另卡且不阻断当前
-  bounded reconnect 修复。卡：`docs/tasks/T2.3e-fresh-session-arbitration-token.md`。
+- **T2.3e fresh-session arbitration token** — T2.3k 已修复现场首 dump rollback 后的 orphan Dirty，
+  但一次性 privilege 仍在 verify 前消费；commit-after-verify 仍是可选 hardening，不阻断当前
+  strict 窗口。卡：`docs/tasks/T2.3e-fresh-session-arbitration-token.md`。
 - **T2.2b daily-temperature capacity** — 3,366 assets 现场不稳定，保持停止，另做容量阶梯
   与连接分片设计。卡：`docs/tasks/T2.2b-daily-temperature-capacity.md`。
+- **T2.3m lineage-root range scanning** — 当前 64 GiB effective cap 只覆盖约 54.1 GiB 单 proof
+  双遍读取；exact-root/range witness 的长期 I/O 优化已完成设计但尚未实现，不阻断当前低 candidate
+  密度 strict 窗口。卡：`docs/tasks/T2.3m-lineage-root-range-scanning.md`。
+- **T2.3l REST transport failure observability** — AWS 单次网络抖动已由现有 retry 恢复，数据面无需
+  修复；日志缺少 DNS/TLS/connect/timeout phase，按低优先级另卡。
+  卡：`docs/tasks/T2.3l-rest-transport-error-observability.md`。
 ## 部署到 VM（soak 用）
 本机 macOS ARM 与 VM x86_64 异构，不能直接 rsync 二进制，也不能使用只覆盖单组件的
 `infra/deploy.sh` 代替完整 release 切换。最小安全流程：
@@ -123,7 +140,8 @@ marketdata、validator、dashboard、retention 四个二进制，对应 unit/env
 6. 正式 soak 须绑定 marketdata InvocationID/MainPID/live binary SHA；任何 invocation 变化都使窗口
    失效。T3.2d 已实现，正式起跑时必须新建 `~/soak/SOAK-MARKETDATA-PROOF.json`，滚动 verdict/
    health 校验 process/release/journal continuity；T3.5g short canary 刻意没有该 proof，T3.5h
-   窗口已在 T2.3h 发布时归档，当前 T3.5i 正式窗口已重新生成并绑定。具体契约见
+   窗口已在 T2.3h 发布时归档，T3.5i 窗口随后因 proof-liveness 修复封存；当前 T3.5j 正式窗口已
+   重新生成并绑定。具体契约见
    `docs/tasks/T3.2d-marketdata-continuity-proof.md`。
 
 data-plane service units 刻意不设 `WantedBy`（旧 executor 停机后自启的教训）；其开机自启需操作员

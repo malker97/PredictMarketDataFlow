@@ -14,28 +14,27 @@
   `http://52.209.114.170:8765/` 仅 SG `/32` 可访问。
 
 ## 当前状态一句话
-里程碑 1 数据层：accepted `e6868ca` 已部署到 Proxmox 和 AWS Ireland。Proxmox 200 GiB 数据盘
-迁移完成，正式 T3.2c 从 `2026-07-26T15:58:46Z` 起、run `1785081526180-227029`，最早
-`2026-07-27T15:58:46Z` 才可终验；首 10 rounds / 260 validations 的 DRIFT、MISMATCH、source
-error、non-resync drift 全 0。AWS T3.4 已完成快照恢复门槛、Terraform 重建、200 GiB 数据盘、
-12 markets / 24 assets mirror 与 Dashboard 部署，AWS 独立 validator 10 rounds / 240 validations
-部署门禁 PASS：verdict EXACT 51 / VIEW_STALE 182 / RACE_INCONCLUSIVE 7，content EXACT 222 /
-NOT_COMPARABLE 18，rolling content-resolved 24/24，fault 计数全 0；这不表示每轮原生
-`soak.pass=true`，也不替代 24h strict soak。两地 summary 显示 Ireland receive latency 明显
-更低，但正式结论仍需 raw-event paired join，不能把独立 rolling window 当成逐事件比较。
+里程碑 1 数据层：proof-liveness 修复已以 source
+`5a4fe0179b0bb895b0202da812e7f6f7241a5e66` 同步到 Proxmox VM 和 AWS Ireland。两地当前
+14 markets / 28 assets、28/28 Synced，WS/discovery healthy/stable，DRIFT、CONTENT_MISMATCH、
+non-resync true drift 均为 0；Dashboard/Redis 未随发布重启。VM 正式 T3.2c 从
+`2026-07-31T10:31:13Z` 起、run `1785493873240-340265`，最早
+`2026-08-01T10:31:13Z` 才可终验；当前滚动 `REVIEW` 仅表示 duration/latest-round strict gate
+未满足，不是故障。AWS 唯一 REST transport failure 在约 124ms 后自动恢复，之后无增长或 429。
+两地各删除一个符合策略的 closed managed epoch并由第二次 apply 证明幂等；删除不可恢复，
+active/incomplete/legacy 未触碰。完整证据见 T3.5j 卡。
 
 ## 剩余任务队列（按序，一次一个）
 1. **T3.2 干净 soak 跑满 24h** — 当前窗口继续跑；最早
-   `2026-07-27T15:58:46Z` 完成，终验见下方完整标准。
-2. **T2.3h 长期 retention / disk guard** — 200 GiB 只解除当前窗口阻塞；按 9–14 GB/day 仍只有
-   约 12–20 天，需要 restart-safe retention/epoch manifest 与磁盘水位告警。
+   `2026-08-01T10:31:13Z` 完成，届时按下方完整标准终验。
 
-另卡但不自动插队：**T1.4b** causal live apply/resync journal（bug #4，低优先，已 defer）
-与 **T1.3e** resync attempt ownership hardening；后者当前 singleton + per-asset dedupe 下
-不可达。两者均需用户另行决定是否激活。
+另卡但不自动插队：**T1.4b** causal live apply/resync journal（bug #4，低优先，已 defer）、
+**T1.3e** resync attempt ownership、**T2.3e** commit-after-verify arbitration、**T2.3l** REST
+transport phase observability，以及 **T2.3m** lineage-root range scanner；当前 64 GiB cap 只解决
+本轮容量门槛，不等于长期 proof I/O 已优化。这些任务均需用户另行决定是否激活。
 
-（近期已完成：T2.3i `688eabc`、T2.3j `e6868ca`、T3.5g `db8ab21`、T3.5h `8ac4d73`、
-T3.4 本提交。）
+（近期已完成：T3.1i `996f75d`、T2.3k `9054299`、T3.2e `2765a72`、T3.4d `51766c5`、
+T3.1j `5a4fe01`、T3.5j 本提交。）
 
 ## 铁律
 - 所有 cargo 命令加 `--offline`（sandbox 无 crates.io，依赖已预取）。
@@ -59,10 +58,9 @@ T3.4 本提交。）
 掌握架构、已完成任务台账、剩余队列、工作协议与环境约束。
 
 然后按 ORCHESTRATION-HANDOFF.md 的「剩余任务队列」逐个推进（一次一个，做完提交再下一个）：
-1. T3.2 干净 24h soak 跑满并按完整标准终验
-2. T2.3h 长期 retention / disk guard
-（T3.4 AWS 已部署；正式两地 latency 结论需另做 raw-event paired join；T1.3e 是另卡 hardening；
-bug #4 已定界为 T1.4b 并 defer。）
+1. T3.2 当前干净 24h soak 跑满并按完整标准终验
+（T3.5j 已完成 VM/AWS 同步；正式两地 latency 结论需另做 raw-event paired join；
+T1.3e/T2.3e/T2.3m 是另卡 hardening，bug #4 已定界为 T1.4b 并 defer。）
 
 铁律：
 - 所有 cargo 命令加 --offline（sandbox 无 crates.io，依赖已预取）。
