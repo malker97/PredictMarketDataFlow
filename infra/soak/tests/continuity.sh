@@ -1236,8 +1236,18 @@ grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING=16' \
     "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
 grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES=34359738368' \
     "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+SOAK_VALIDATOR_UNIT="$REPO_ROOT/infra/soak/pm-soak-validator.service"
+grep -Fxq 'Wants=pm-marketdata@crypto-hourly.service' "$SOAK_VALIDATOR_UNIT"
+grep -Fxq \
+    'After=redis-server.service pm-marketdata@crypto-hourly.service' \
+    "$SOAK_VALIDATOR_UNIT"
+if grep -Eq '^(Requires|BindsTo|PartOf)=' "$SOAK_VALIDATOR_UNIT"; then
+    printf 'soak validator unit must not propagate marketdata stops\n' >&2
+    grep -En '^(Requires|BindsTo|PartOf)=' "$SOAK_VALIDATOR_UNIT" >&2
+    exit 1
+fi
 for unit in \
-    "$REPO_ROOT/infra/soak/pm-soak-validator.service" \
+    "$SOAK_VALIDATOR_UNIT" \
     "$REPO_ROOT/infra/systemd/pm-validator@.service"; do
     grep -Fxq 'SupplementaryGroups=pm-reference-audit' "$unit"
     grep -Fxq 'ReadOnlyPaths=/var/lib/pm-reference-evidence' "$unit"
