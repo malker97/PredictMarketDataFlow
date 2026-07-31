@@ -60,7 +60,7 @@ jq -cn \
 jq -cn \
     --arg run_id "1784901161061-33098" \
     --argjson generated_at_ms "$NOW_MS" \
-    '{record_type: "reference_fork_summary", schema_version: 2,
+    '{record_type: "reference_fork_summary", schema_version: 3,
       report_kind: "PERIODIC", run_id: $run_id,
       started_at_ms: 1784901161061,
       generated_at_ms: $generated_at_ms,
@@ -354,11 +354,13 @@ write_reconciled_reference_fork_fixture() {
         --arg run_id "1784901161061-33098" \
         --argjson checked_at_ms "$drift_checked_at_ms" \
         --argjson created_at_ms "$((NOW_MS - 3500))" \
-        '{record_type: "reference_fork_candidate", schema_version: 2,
+        '{record_type: "reference_fork_candidate", schema_version: 3,
           run_id: $run_id, candidate_id: ($run_id + ":reference-fork-candidate:1"),
           created_at_ms: $created_at_ms, original_event_id: ($run_id + ":1"),
           original_sequence: 1, original_round: 1, asset_id: "asset-a",
           condition_id: "condition-a", exchange_timestamp: "100",
+          reference_producer_instance_id: "producer-a",
+          reference_root_causal_seq: 1,
           status: "PENDING", inspection: {
             outcome: {asset_id: "asset-a", checked_at_ms: $checked_at_ms,
                       verdict: "DRIFT", content_comparison: "MISMATCH",
@@ -372,6 +374,8 @@ write_reconciled_reference_fork_fixture() {
                                rest_reported_calculated_match: true,
                                all_three_match: false}},
             view_snapshot_trusted: true, rest_book_trusted: true,
+            view_reference_producer_instance_id: "producer-a",
+            view_reference_root_causal_seq: 1,
             view_top: {asset_id: "asset-a", condition_id: "condition-a",
                        timestamp: "100", view_version: 7,
                        last_verified_hash: "ws-hash"},
@@ -401,7 +405,7 @@ write_reconciled_reference_fork_fixture() {
         --argjson raw_prefix "$raw_prefix" \
         --argjson index_prefix "$index_prefix" \
         --argjson journal_prefix "$journal_prefix" \
-        '{record_type: "reference_fork_reconciliation", schema_version: 2,
+        '{record_type: "reference_fork_reconciliation", schema_version: 3,
           run_id: $run_id,
           reconciliation_id: ($run_id + ":reference-fork-reconciliation:2"),
           candidate_id: ($run_id + ":reference-fork-candidate:1"),
@@ -444,9 +448,11 @@ write_reconciled_reference_fork_fixture() {
                     last_trade_price: "0.5"
                   },
                   evidence_manifest: {
-                    schema_version: 1, source: "crypto-hourly",
+                    schema_version: 2, source: "crypto-hourly",
                     verified_at_ms: $evidence_verified_at_ms,
                     gate_freshness_ms: 90000,
+                    gate_first_read_at_ms: ($gate_first_published_at_ms + 50),
+                    gate_second_read_at_ms: ($gate_second_published_at_ms + 50),
                     gate_first: {
                       schema_version: 1, source: "crypto-hourly",
                       producer_instance_id: "producer-a",
@@ -462,6 +468,13 @@ write_reconciled_reference_fork_fixture() {
                       raw_gap_epoch: 0, writers_healthy: true
                     },
                     asset_first: {
+                      retired_archive: {
+                        schema_version: 1, source: "crypto-hourly",
+                        producer_instance_id: "producer-a",
+                        archived_at_ms: $evidence_published_at_ms,
+                        view_version: 9, root_causal_seq: 1,
+                        payload_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                      },
                       top: {
                         schema_version: 2, view_version: 9,
                         asset_id: "asset-a", condition_id: "condition-a",
@@ -546,7 +559,7 @@ write_reconciled_reference_fork_fixture() {
     jq -cn \
         --arg run_id "1784901161061-33098" \
         --argjson generated_at_ms "$NOW_MS" \
-        '{record_type: "reference_fork_summary", schema_version: 2,
+        '{record_type: "reference_fork_summary", schema_version: 3,
           report_kind: "PERIODIC", run_id: $run_id,
           started_at_ms: 1784901161061, generated_at_ms: $generated_at_ms,
           raw_summary_generated_at_ms: $generated_at_ms,
@@ -625,6 +638,23 @@ jq -c \
            .proof.evidence_manifest.asset_first
      else . end' "$REFERENCE_FILE" > "$TAMPERED_FENCE_FILE"
 run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_FENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_LOCATOR_FILE="$TEST_TMP/tampered-locator-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_candidate" then
+       .reference_root_causal_seq = 2
+       | .inspection.view_reference_root_causal_seq = 2
+     else . end' "$REFERENCE_FILE" > "$TAMPERED_LOCATOR_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_LOCATOR_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_READ_TIME_FILE="$TEST_TMP/tampered-read-time-reference-fork.jsonl"
+jq -c \
+    'if .record_type == "reference_fork_reconciliation" then
+       .proof.evidence_manifest.gate_first_read_at_ms = 0
+     else . end' "$REFERENCE_FILE" > "$TAMPERED_READ_TIME_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_READ_TIME_FILE"
 assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
 
 TAMPERED_PREFIX_HASH_FILE="$TEST_TMP/tampered-prefix-hash-reference-fork.jsonl"
@@ -1234,8 +1264,18 @@ grep -Fxq 'PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS=90000' \
     "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
 grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING=16' \
     "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
-grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES=34359738368' \
+grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES=68719476736' \
     "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS=1000' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS=60000' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING_AGE_MS=43200000' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-validator.env"
+grep -Fxq 'PM_MD_REDIS_RETIRED_EVIDENCE_TTL_SECS=86400' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-marketdata.env"
+grep -Fxq 'PM_MD_REDIS_RETIRED_EVIDENCE_SETTLE_MS=30000' \
+    "$REPO_ROOT/infra/soak/crypto-hourly-marketdata.env"
 for unit in \
     "$REPO_ROOT/infra/soak/pm-soak-validator.service" \
     "$REPO_ROOT/infra/systemd/pm-validator@.service"; do

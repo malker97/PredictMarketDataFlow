@@ -9,7 +9,7 @@ use serde_json::Value;
 pub const VIEW_SCHEMA_VERSION: u8 = 2;
 
 /// Append-only reference-fork report schema emitted beside strict validation records.
-pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 2;
+pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 3;
 
 /// Synchronization state carried by the Redis top document.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -211,6 +211,11 @@ pub struct ValidationInspection {
     /// True only after the REST book independently passes identity, time, hash, and level checks.
     #[serde(default)]
     pub rest_book_trusted: bool,
+    /// Producer identity from reference evidence atomically MGET with the trusted view pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_reference_producer_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_reference_root_causal_seq: Option<u64>,
     pub view_top: Option<ViewTopDocument>,
     pub view_snapshot: Option<ViewSnapshotDocument>,
     pub rest_book: Option<OrderBookResponse>,
@@ -292,6 +297,9 @@ pub struct ReferenceForkCandidate {
     pub asset_id: String,
     pub condition_id: String,
     pub exchange_timestamp: String,
+    /// Producer-scoped retired archive locator captured with the candidate when available.
+    pub reference_producer_instance_id: Option<String>,
+    pub reference_root_causal_seq: Option<u64>,
     pub status: ReferenceForkStatus,
     pub inspection: ValidationInspection,
 }
@@ -320,6 +328,8 @@ pub struct ReferenceForkEvidenceManifest {
     pub source: String,
     pub verified_at_ms: u64,
     pub gate_freshness_ms: u64,
+    pub gate_first_read_at_ms: u64,
+    pub gate_second_read_at_ms: u64,
     pub gate_first: Value,
     pub gate_second: Value,
     pub asset_first: Value,

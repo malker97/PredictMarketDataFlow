@@ -8,6 +8,7 @@ mod book_set;
 mod io;
 mod protocol;
 
+pub(crate) use book_set::RetiredReferenceAsset;
 pub use book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
 pub use io::{
     AsyncJsonlRecorder, InboundMessage, LatencyObservation, LatencyObserver, MarketWsClient,

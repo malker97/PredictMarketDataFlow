@@ -15,6 +15,7 @@ use crate::model::{
     SourceKind, ValidationInspection, ValidationOutcome, Verdict, ViewSnapshotDocument,
     ViewSyncState, ViewTopDocument, VIEW_SCHEMA_VERSION,
 };
+use crate::reconciliation::ReferenceEvidenceDocument;
 
 /// Default maximum age for the view's exchange timestamp.
 pub const DEFAULT_EXCHANGE_FRESHNESS_MS: u64 = 10_000;
@@ -65,6 +66,7 @@ pub struct MirrorValidator<R, C> {
 struct InspectionSources {
     view_top: Option<ViewTopDocument>,
     view_snapshot: Option<ViewSnapshotDocument>,
+    view_reference_evidence: Option<ReferenceEvidenceDocument>,
     rest_book: Option<OrderBookResponse>,
 }
 
@@ -144,6 +146,11 @@ where
                 .as_ref()
                 .ok()
                 .and_then(|view| view.snapshot_json.as_deref())
+                .and_then(|json| serde_json::from_str(json).ok()),
+            view_reference_evidence: view_result
+                .as_ref()
+                .ok()
+                .and_then(|view| view.reference_evidence_json.as_deref())
                 .and_then(|json| serde_json::from_str(json).ok()),
             rest_book: rest_result.as_ref().ok().cloned(),
         };
@@ -748,14 +755,44 @@ fn finish_inspection(
     rest_book_trusted: bool,
     sources: &InspectionSources,
 ) -> ValidationInspection {
+    let reference_locator = view_snapshot_trusted
+        .then(|| trusted_reference_producer(sources))
+        .flatten();
     ValidationInspection {
         outcome: finish(outcome, verdict, elapsed),
         view_snapshot_trusted,
         rest_book_trusted,
+        view_reference_producer_instance_id: reference_locator
+            .as_ref()
+            .map(|(producer, _)| producer.clone()),
+        view_reference_root_causal_seq: reference_locator.map(|(_, root)| root),
         view_top: sources.view_top.clone(),
         view_snapshot: sources.view_snapshot.clone(),
         rest_book: sources.rest_book.clone(),
     }
+}
+
+fn trusted_reference_producer(sources: &InspectionSources) -> Option<(String, u64)> {
+    let top = sources.view_top.as_ref()?;
+    let snapshot = sources.view_snapshot.as_ref()?;
+    let evidence = sources.view_reference_evidence.as_ref()?;
+    let root_causal_seq = evidence.lineage.root_causal_seq?;
+    (evidence.schema_version == 1
+        && !evidence.producer_instance_id.is_empty()
+        && evidence.asset_id == top.asset_id
+        && evidence.asset_id == snapshot.asset_id
+        && evidence.condition_id == top.condition_id
+        && evidence.condition_id == snapshot.condition_id
+        && evidence.view_version == top.view_version
+        && evidence.view_version == snapshot.view_version
+        && top.timestamp.as_deref() == Some(evidence.timestamp.as_str())
+        && snapshot.timestamp == evidence.timestamp
+        && top.last_verified_hash.as_deref() == Some(evidence.last_verified_hash.as_str())
+        && snapshot.last_verified_hash == evidence.last_verified_hash
+        && top.published_at_ms == evidence.published_at_ms
+        && snapshot.published_at_ms == evidence.published_at_ms
+        && root_causal_seq > 0)
+        .then(|| (evidence.producer_instance_id.clone(), root_causal_seq))
 }
 
 fn rest_book_is_trusted(book: &OrderBookResponse, asset_id: &str, checked_at_ms: u64) -> bool {

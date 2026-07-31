@@ -23,7 +23,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 55] = [
+const FIELD_ENV: [(&str, &str); 57] = [
     ("source", "PM_MD_SOURCE"),
     ("crypto_symbols", "PM_MD_CRYPTO_SYMBOLS"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
@@ -80,6 +80,14 @@ const FIELD_ENV: [(&str, &str); 55] = [
     ("redis_coalesce_ms", "PM_MD_REDIS_COALESCE_MS"),
     ("redis_top_ttl_secs", "PM_MD_REDIS_TOP_TTL_SECS"),
     ("redis_snapshot_ttl_secs", "PM_MD_REDIS_SNAPSHOT_TTL_SECS"),
+    (
+        "redis_retired_evidence_ttl_secs",
+        "PM_MD_REDIS_RETIRED_EVIDENCE_TTL_SECS",
+    ),
+    (
+        "redis_retired_evidence_settle_ms",
+        "PM_MD_REDIS_RETIRED_EVIDENCE_SETTLE_MS",
+    ),
     ("redis_health_ttl_secs", "PM_MD_REDIS_HEALTH_TTL_SECS"),
     ("redis_heartbeat_secs", "PM_MD_REDIS_HEARTBEAT_SECS"),
     ("redis_republish_secs", "PM_MD_REDIS_REPUBLISH_SECS"),
@@ -208,6 +216,10 @@ pub struct DaemonConfig {
     pub redis_top_ttl: Duration,
     /// Verified snapshot TTL.
     pub redis_snapshot_ttl: Duration,
+    /// Immutable retired reference-proof bundle TTL.
+    pub redis_retired_evidence_ttl: Duration,
+    /// Delay before freezing a retired asset's post-convergence evidence.
+    pub redis_retired_evidence_settle_delay: Duration,
     /// Runtime health-key TTL.
     pub redis_health_ttl: Duration,
     /// Runtime health heartbeat interval.
@@ -293,6 +305,8 @@ impl Default for DaemonConfig {
             redis_coalesce_window: redis.coalesce_window,
             redis_top_ttl: redis.top_ttl,
             redis_snapshot_ttl: redis.snapshot_ttl,
+            redis_retired_evidence_ttl: redis.retired_reference_evidence_ttl,
+            redis_retired_evidence_settle_delay: redis.retired_reference_evidence_settle_delay,
             redis_health_ttl: redis.health_ttl,
             redis_heartbeat_interval: redis.heartbeat_interval,
             redis_republish_interval: redis.republish_interval,
@@ -441,6 +455,8 @@ impl DaemonConfig {
             coalesce_window: self.redis_coalesce_window,
             top_ttl: self.redis_top_ttl,
             snapshot_ttl: self.redis_snapshot_ttl,
+            retired_reference_evidence_ttl: self.redis_retired_evidence_ttl,
+            retired_reference_evidence_settle_delay: self.redis_retired_evidence_settle_delay,
             health_ttl: self.redis_health_ttl,
             heartbeat_interval: self.redis_heartbeat_interval,
             republish_interval: self.redis_republish_interval,
@@ -562,6 +578,14 @@ impl DaemonConfig {
         insert!("redis_coalesce_ms", duration_ms(self.redis_coalesce_window));
         insert!("redis_top_ttl_secs", self.redis_top_ttl.as_secs());
         insert!("redis_snapshot_ttl_secs", self.redis_snapshot_ttl.as_secs());
+        insert!(
+            "redis_retired_evidence_ttl_secs",
+            self.redis_retired_evidence_ttl.as_secs()
+        );
+        insert!(
+            "redis_retired_evidence_settle_ms",
+            duration_ms(self.redis_retired_evidence_settle_delay)
+        );
         insert!("redis_health_ttl_secs", self.redis_health_ttl.as_secs());
         insert!(
             "redis_heartbeat_secs",
@@ -704,6 +728,12 @@ impl DaemonConfig {
             "redis_snapshot_ttl_secs" => {
                 self.redis_snapshot_ttl = parse_seconds(field, value)?;
             }
+            "redis_retired_evidence_ttl_secs" => {
+                self.redis_retired_evidence_ttl = parse_seconds(field, value)?;
+            }
+            "redis_retired_evidence_settle_ms" => {
+                self.redis_retired_evidence_settle_delay = parse_millis(field, value)?;
+            }
             "redis_health_ttl_secs" => {
                 self.redis_health_ttl = parse_seconds(field, value)?;
             }
@@ -822,11 +852,12 @@ impl DaemonConfig {
             usize_u64(self.redis_channel_capacity),
         )?;
         if self.redis_snapshot_ttl.as_secs() == 0
+            || self.redis_retired_evidence_ttl.as_secs() == 0
             || self.redis_health_ttl.as_secs() == 0
             || (!self.redis_top_ttl.is_zero() && self.redis_top_ttl.as_secs() == 0)
         {
             return Err(DaemonConfigError::new(
-                "non-zero redis top TTL and redis snapshot/health TTLs must be at least one second",
+                "non-zero redis top TTL and redis snapshot/retired-evidence/health TTLs must be at least one second",
             ));
         }
         if !self.redis_top_ttl.is_zero() && self.redis_top_ttl <= self.redis_republish_interval {

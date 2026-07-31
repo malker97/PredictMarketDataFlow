@@ -15,10 +15,11 @@ pub use clients::{
     RestBookReadError, RestBookReadFuture, RestBookReader,
 };
 pub use evidence_io::{
-    asset_reference_evidence_key, prove_reference_fork, source_reference_evidence_health_key,
-    RedisServerRole, ReferenceEvidenceRedisReader, ReferenceForkProofAttempt,
-    ReferenceForkProofRequest, ReferenceForkProofResult, ReferenceForkRuntimeError,
-    ReferenceForkRuntimeErrorCode, ReferenceForkRuntimeStage, ReferenceRedisReadFuture,
+    asset_reference_evidence_key, prove_reference_fork, retired_reference_evidence_key,
+    source_reference_evidence_health_key, RedisServerRole, ReferenceEvidenceRedisReader,
+    ReferenceForkProofAttempt, ReferenceForkProofRequest, ReferenceForkProofResult,
+    ReferenceForkRuntimeError, ReferenceForkRuntimeErrorCode, ReferenceForkRuntimeStage,
+    ReferenceRedisReadFuture,
 };
 pub use model::{
     BookDiff, ContentComparison, HashComparison, LevelDifference, ReferenceForkAcceptanceV2,
@@ -39,8 +40,9 @@ pub use reconciliation::{
     ReferenceForkObservation, ReferenceForkPreflightInput, ReferenceForkVerification,
     ReferenceForkVerificationInput, ReferenceIngressFence, ReferenceJournalCheckpoint,
     ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
-    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState, RestCausalContext,
-    SequentialScanCoverage, StablePrefixWitness, WsCausalContext,
+    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceRetiredArchiveIdentity,
+    ReferenceSyncState, RestCausalContext, SequentialScanCoverage, StablePrefixWitness,
+    WsCausalContext,
 };
 pub use report::{
     HistoryTracker, JsonlWriteError, JsonlWriter, ReferenceForkTrackError, ReferenceForkTracker,

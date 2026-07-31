@@ -7,8 +7,8 @@ use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
     runtime_health_key, BackoffPolicy, BookSet, ComponentHealthState, ConnectionBackoff,
     DiscoveredMarket, DiscoveryHealth, HealthComponent, HealthPolicy, LatencyObservation,
-    MarketSource, MarketWsProtocol, MetricsConfig, MetricsRegistry, RedisPublisher,
-    RedisPublisherConfig, RedisRuntimeHealth, RedisViewClient, RedisViewFuture,
+    MarketSource, MarketWsProtocol, MetricsConfig, MetricsRegistry, RedisEpochFuture,
+    RedisPublisher, RedisPublisherConfig, RedisRuntimeHealth, RedisViewClient, RedisViewFuture,
     RuntimeHealthSnapshot, SharedBookSet, SloThresholds,
 };
 use pm_orderbook::{generate_orderbook_summary_hash, ApplyOutcome, DirtyReason};
@@ -438,6 +438,14 @@ fn orderbook_health_transitions_and_maps_counts_into_t24_health_payload() {
 struct AlwaysOkRedis;
 
 impl RedisViewClient for AlwaysOkRedis {
+    fn claim_producer_epoch<'a>(
+        &'a self,
+        _source: &'a str,
+        _producer_instance_id: &'a str,
+    ) -> RedisEpochFuture<'a> {
+        Box::pin(async { Ok(1) })
+    }
+
     fn write_asset<'a>(
         &'a self,
         _write: &'a pm_marketdata::RedisAssetWrite,

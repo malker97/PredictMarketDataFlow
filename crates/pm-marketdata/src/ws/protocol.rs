@@ -946,7 +946,10 @@ impl MarketWsProtocol {
         &mut self,
         diff: &SubscriptionDiff,
     ) -> Result<BookSetUpdate, BookSetError> {
-        let update = self.books.write().apply_subscription_diff(diff)?;
+        let (update, mut retired_reference_assets) = self
+            .books
+            .write()
+            .apply_subscription_diff_with_retired_evidence(diff)?;
         for asset_id in &update.removed_assets {
             self.fresh_session_snapshot_assets.remove(asset_id);
         }
@@ -954,7 +957,10 @@ impl MarketWsProtocol {
             .extend(update.added_assets.iter().cloned());
         if let Some(publisher) = &self.redis_publisher {
             for asset_id in &update.removed_assets {
-                let _ = publisher.retire_asset(asset_id);
+                let _ = publisher.retire_asset_with_evidence(
+                    asset_id,
+                    retired_reference_assets.remove(asset_id),
+                );
             }
         }
         self.notify_assets(&update.added_assets, RedisPublishChange::StateChanged);

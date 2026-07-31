@@ -515,6 +515,14 @@ def valid_sha1_hex(value):
     )
 
 
+def valid_sha256_hex(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
 def prefix_witness_valid(witness):
     if not isinstance(witness, dict):
         return False
@@ -627,13 +635,19 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
         and 0 < len(source) <= 64
         and all(character.isascii() and (character.isalnum() or character in "-_") for character in source)
     )
-    if not source_valid or manifest.get("schema_version") != 1:
+    if not source_valid or manifest.get("schema_version") != 2:
         return False
     verified_at_ms = manifest.get("verified_at_ms")
     gate_freshness_ms = manifest.get("gate_freshness_ms")
+    gate_first_read_at_ms = manifest.get("gate_first_read_at_ms")
+    gate_second_read_at_ms = manifest.get("gate_second_read_at_ms")
     if (
         not is_uint(verified_at_ms)
         or not is_uint(gate_freshness_ms, 1)
+        or not is_uint(gate_first_read_at_ms)
+        or not is_uint(gate_second_read_at_ms)
+        or gate_second_read_at_ms < gate_first_read_at_ms
+        or verified_at_ms < gate_second_read_at_ms
         or verified_at_ms < proof.get("convergence_checked_at_ms", verified_at_ms + 1)
         or decided_at_ms < verified_at_ms
     ):
@@ -643,7 +657,10 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     gate_second = manifest.get("gate_second")
     if not isinstance(gate_first, dict) or not isinstance(gate_second, dict):
         return False
-    for gate in (gate_first, gate_second):
+    for gate, read_at_ms in (
+        (gate_first, gate_first_read_at_ms),
+        (gate_second, gate_second_read_at_ms),
+    ):
         if not (
             gate.get("schema_version") == 1
             and gate.get("source") == source
@@ -655,8 +672,8 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
             and gate.get("raw_gap_epoch") == proof.get("raw_gap_epoch")
             and is_uint(gate.get("published_at_ms"))
             and gate.get("published_at_ms") >= proof.get("convergence_checked_at_ms")
-            and gate.get("published_at_ms") <= verified_at_ms
-            and verified_at_ms - gate.get("published_at_ms") <= gate_freshness_ms
+            and gate.get("published_at_ms") <= read_at_ms
+            and read_at_ms - gate.get("published_at_ms") <= gate_freshness_ms
         ):
             return False
     if gate_second["published_at_ms"] < gate_first["published_at_ms"]:
@@ -669,7 +686,10 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     top = asset_first.get("top")
     snapshot = asset_first.get("snapshot")
     evidence = asset_first.get("evidence")
-    if not all(isinstance(value, dict) for value in (top, snapshot, evidence)):
+    archive = asset_first.get("retired_archive")
+    if not all(
+        isinstance(value, dict) for value in (archive, top, snapshot, evidence)
+    ):
         return False
 
     asset_id = candidate.get("asset_id")
@@ -678,6 +698,8 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     tail_timestamp = proof.get("evidence_tail_timestamp")
     tail_hash = proof.get("evidence_tail_hash")
     tail_book = proof.get("evidence_tail_book")
+    candidate_producer = candidate.get("reference_producer_instance_id")
+    candidate_root = candidate.get("reference_root_causal_seq")
     if not (
         is_uint(evidence_version, 1)
         and evidence_version > proof.get("convergence_view_version", evidence_version)
@@ -690,6 +712,25 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
         and tail_book.get("timestamp") == tail_timestamp
         and tail_book.get("hash") == tail_hash
         and orderbook_summary_hash(tail_book) == tail_hash
+        and candidate_producer == proof.get("producer_instance_id")
+        and candidate_root == proof.get("root_causal_seq")
+        and candidate.get("inspection", {}).get(
+            "view_reference_producer_instance_id"
+        )
+        == candidate_producer
+        and candidate.get("inspection", {}).get("view_reference_root_causal_seq")
+        == candidate_root
+    ):
+        return False
+    if not (
+        archive.get("schema_version") == 1
+        and archive.get("source") == source
+        and archive.get("producer_instance_id") == candidate_producer
+        and archive.get("producer_instance_id") == proof.get("producer_instance_id")
+        and is_uint(archive.get("archived_at_ms"), 1)
+        and archive.get("view_version") == evidence_version
+        and archive.get("root_causal_seq") == candidate_root
+        and valid_sha256_hex(archive.get("payload_sha256"))
     ):
         return False
     if not (
@@ -720,6 +761,7 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
         and is_uint(top.get("published_at_ms"))
         and top.get("published_at_ms") == snapshot.get("published_at_ms")
         and top.get("published_at_ms") == evidence.get("published_at_ms")
+        and top.get("published_at_ms") == archive.get("archived_at_ms")
     ):
         return False
 
@@ -1018,7 +1060,7 @@ try:
             continue
         run_id = record.get("run_id")
         schema_valid = (
-            record.get("schema_version") == 2
+            record.get("schema_version") == 3
             and isinstance(run_id, str)
             and bool(run_id)
         )
@@ -1033,6 +1075,10 @@ try:
             asset_id = record.get("asset_id")
             condition_id = record.get("condition_id")
             exchange_timestamp = record.get("exchange_timestamp")
+            reference_producer_instance_id = record.get(
+                "reference_producer_instance_id"
+            )
+            reference_root_causal_seq = record.get("reference_root_causal_seq")
             inspection = record.get("inspection")
             validation = validation_by_event_id.get(original_event_id)
             outcome = inspection.get("outcome") if isinstance(inspection, dict) else None
@@ -1077,6 +1123,9 @@ try:
                 and bool(condition_id)
                 and isinstance(exchange_timestamp, str)
                 and exchange_timestamp.isdigit()
+                and isinstance(reference_producer_instance_id, str)
+                and bool(reference_producer_instance_id)
+                and is_uint(reference_root_causal_seq, 1)
                 and type(created_at_ms) is int
                 and start_ms is not None
                 and created_at_ms >= start_ms
@@ -1130,6 +1179,10 @@ try:
                 and view_top.get("last_verified_hash") != rest_book.get("hash")
                 and inspection.get("view_snapshot_trusted") is True
                 and inspection.get("rest_book_trusted") is True
+                and inspection.get("view_reference_producer_instance_id")
+                == reference_producer_instance_id
+                and inspection.get("view_reference_root_causal_seq")
+                == reference_root_causal_seq
             )
             if not candidate_valid:
                 reference_malformed_record_count += 1

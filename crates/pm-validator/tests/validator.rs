@@ -177,7 +177,65 @@ fn synced_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPaylo
             })
             .to_string(),
         ),
+        reference_evidence_json: None,
     }
+}
+
+fn attach_reference_evidence(
+    view: &mut RedisViewPayload,
+    book: &OrderBookResponse,
+    published_at_ms: u64,
+    producer_instance_id: &str,
+    root_causal_seq: u64,
+) {
+    view.reference_evidence_json = Some(
+        json!({
+            "schema_version": 1,
+            "view_version": 42,
+            "producer_instance_id": producer_instance_id,
+            "asset_id": book.asset_id,
+            "condition_id": book.market,
+            "published_at_ms": published_at_ms,
+            "timestamp": book.timestamp,
+            "last_verified_hash": book.hash,
+            "recovery_token": {"incarnation": 1, "revision": 1},
+            "global_invalidation_epoch": 0,
+            "ingress_fence": {"started_at_ms": published_at_ms, "ingress_seq": 1},
+            "lineage": {
+                "status": {"kind": "complete"},
+                "lineage_truncated": false,
+                "run_id": producer_instance_id,
+                "connection_generation": 1,
+                "root_causal_seq": root_causal_seq,
+                "tail_causal_seq": root_causal_seq,
+                "root_raw_record_id": 1,
+                "tail_raw_record_id": 1,
+                "max_raw_record_id": 1,
+                "raw_gap_epoch": 0,
+                "root_state": null,
+                "tail_state": null
+            },
+            "journal": {
+                "run_id": producer_instance_id,
+                "path": "/var/lib/pm-reference-evidence/crypto-hourly.reference-journal-v1.jsonl",
+                "accepted_causal_seq": root_causal_seq,
+                "persisted_causal_seq": root_causal_seq,
+                "writer_alive": true,
+                "raw": {
+                    "run_id": producer_instance_id,
+                    "base_path": "/var/lib/pm-reference-evidence/crypto-hourly.jsonl",
+                    "index_path": "/var/lib/pm-reference-evidence/crypto-hourly.jsonl.index.jsonl",
+                    "accepted_record_id": 1,
+                    "persisted_record_id": 1,
+                    "ingress_started_seq": 1,
+                    "ingress_completed_seq": 1,
+                    "gap_epoch": 0,
+                    "writer_alive": true
+                }
+            }
+        })
+        .to_string(),
+    );
 }
 
 fn set_verified_ws_hash_chain(view: &mut RedisViewPayload, chain: Value) {
@@ -322,6 +380,49 @@ async fn inspection_returns_the_exact_documents_used_for_classification() {
         book.bids
     );
     assert_eq!(inspection.rest_book, Some(book));
+}
+
+#[tokio::test]
+async fn atomic_view_reference_locator_is_exposed_only_when_bound_to_the_trusted_pair() {
+    let book = signed_book(10_000, "9");
+    let mut coherent = synced_view(&book, 10_050);
+    attach_reference_evidence(&mut coherent, &book, 10_050, "producer-a", 17);
+    let inspection = validator(Ok(coherent), Ok(book.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(inspection.outcome.verdict, Verdict::Exact);
+    assert_eq!(
+        inspection.view_reference_producer_instance_id.as_deref(),
+        Some("producer-a")
+    );
+    assert_eq!(inspection.view_reference_root_causal_seq, Some(17));
+
+    let mut raced = synced_view(&book, 10_050);
+    attach_reference_evidence(&mut raced, &book, 10_050, "producer-b", 23);
+    let mut evidence: Value = serde_json::from_str(
+        raced
+            .reference_evidence_json
+            .as_deref()
+            .expect("reference evidence"),
+    )
+    .unwrap();
+    evidence["view_version"] = json!(41);
+    raced.reference_evidence_json = Some(evidence.to_string());
+    let inspection = validator(Ok(raced), Ok(book.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(inspection.outcome.verdict, Verdict::Exact);
+    assert_eq!(inspection.view_reference_producer_instance_id, None);
+    assert_eq!(inspection.view_reference_root_causal_seq, None);
+
+    let mut malformed = synced_view(&book, 10_050);
+    malformed.reference_evidence_json = Some("{".to_owned());
+    let inspection = validator(Ok(malformed), Ok(book), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(inspection.outcome.verdict, Verdict::Exact);
+    assert_eq!(inspection.view_reference_producer_instance_id, None);
+    assert_eq!(inspection.view_reference_root_causal_seq, None);
 }
 
 #[tokio::test]

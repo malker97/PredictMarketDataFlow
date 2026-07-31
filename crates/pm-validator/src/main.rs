@@ -49,11 +49,13 @@ Options:
   --reference-fork-max-pending N
                                 Bounded proof queue capacity (default: 16)
   --reference-fork-max-scan-bytes N
-                                Maximum bytes read by one proof (default: 34359738368)
+                                Maximum bytes read by one proof (default: 68719476736)
   --reference-fork-retry-base-ms N
-                                Initial pending-proof retry delay (default: 60000)
+                                Initial pending-proof retry delay (default: 1000)
   --reference-fork-retry-max-ms N
-                                Maximum pending-proof retry delay (default: 900000)
+                                Maximum pending-proof retry delay (default: 60000)
+  --reference-fork-max-pending-age-ms N
+                                Maximum candidate pending age (default: 43200000)
   --reference-fork-max-scan-attempts N
                                 Maximum filesystem scans per candidate (default: 1)
   --once                        Run exactly one round, then emit the final report
@@ -69,17 +71,20 @@ Environment fallbacks:
   PM_VALIDATOR_REFERENCE_FORK_OUTPUT, PM_VALIDATOR_REFERENCE_EVIDENCE_DIR,
   PM_VALIDATOR_REFERENCE_EVIDENCE_FRESHNESS_MS, PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING,
   PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES, PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS,
-  PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS, PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS
+  PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS, PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING_AGE_MS,
+  PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS
 ";
 
 const DEFAULT_REFERENCE_EVIDENCE_FRESHNESS_MS: u64 = 90_000;
 const DEFAULT_REFERENCE_FORK_MAX_PENDING: u64 = 16;
 // The scanner is streaming and charges both acquisition and the independent stable-prefix reread.
 // A 24h raw run can exceed 2 GiB even though verifier heap use remains bounded.
-const DEFAULT_REFERENCE_FORK_MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024 * 1024;
-const DEFAULT_REFERENCE_FORK_RETRY_BASE_MS: u64 = 60_000;
-const DEFAULT_REFERENCE_FORK_RETRY_MAX_MS: u64 = 900_000;
+const DEFAULT_REFERENCE_FORK_MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const DEFAULT_REFERENCE_FORK_RETRY_BASE_MS: u64 = 1_000;
+const DEFAULT_REFERENCE_FORK_RETRY_MAX_MS: u64 = 60_000;
+const DEFAULT_REFERENCE_FORK_MAX_PENDING_AGE_MS: u64 = 12 * 60 * 60 * 1_000;
 const DEFAULT_REFERENCE_FORK_MAX_SCAN_ATTEMPTS: u64 = 1;
+const REFERENCE_PROOF_RETRY_TICK_MS: u64 = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReferenceProofRetryPolicy {
@@ -139,6 +144,7 @@ struct ReferenceForkCli {
     evidence_freshness: Duration,
     max_pending: usize,
     max_scan_bytes: u64,
+    max_pending_age_ms: u64,
     retry_policy: ReferenceProofRetryPolicy,
 }
 
@@ -146,6 +152,8 @@ struct ReferenceForkCli {
 struct ReferenceProofJob {
     candidate: ReferenceForkCandidate,
     convergence: ReferenceForkConvergence,
+    expected_producer_instance_id: String,
+    expected_root_causal_seq: u64,
 }
 
 #[derive(Debug)]
@@ -162,9 +170,13 @@ struct ReferenceForkRuntime {
     worker: Option<JoinHandle<()>>,
     open_candidates: BTreeSet<String>,
     queued_candidates: BTreeSet<String>,
+    retained_candidates: BTreeMap<String, ReferenceForkCandidate>,
     retained_convergences: BTreeMap<String, ReferenceForkConvergence>,
+    retained_locators: BTreeMap<String, (String, u64)>,
+    candidate_deadlines: BTreeMap<String, u64>,
     attempt_states: BTreeMap<String, ReferenceProofAttemptState>,
     retry_policy: ReferenceProofRetryPolicy,
+    max_pending_age_ms: u64,
     max_pending: usize,
 }
 
@@ -182,6 +194,42 @@ where
     let convergence = build()?;
     retained.insert(candidate_id.to_owned(), convergence.clone());
     Some(convergence)
+}
+
+fn proof_job_ready(
+    open_candidates: &BTreeSet<String>,
+    queued_candidates: &BTreeSet<String>,
+    attempt_states: &BTreeMap<String, ReferenceProofAttemptState>,
+    candidate_deadlines: &BTreeMap<String, u64>,
+    candidate_id: &str,
+    now_ms: u64,
+) -> bool {
+    candidate_completion_allowed(open_candidates, candidate_deadlines, candidate_id, now_ms)
+        && !queued_candidates.contains(candidate_id)
+        && attempt_states
+            .get(candidate_id)
+            .is_none_or(|state| state.ready(now_ms))
+}
+
+fn candidate_completion_allowed(
+    open_candidates: &BTreeSet<String>,
+    candidate_deadlines: &BTreeMap<String, u64>,
+    candidate_id: &str,
+    now_ms: u64,
+) -> bool {
+    open_candidates.contains(candidate_id)
+        && candidate_deadlines
+            .get(candidate_id)
+            .is_some_and(|deadline_ms| now_ms < *deadline_ms)
+}
+
+fn expired_candidate_ids(candidate_deadlines: &BTreeMap<String, u64>, now_ms: u64) -> Vec<String> {
+    candidate_deadlines
+        .iter()
+        .filter_map(|(candidate_id, deadline_ms)| {
+            (now_ms >= *deadline_ms).then_some(candidate_id.clone())
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -279,7 +327,7 @@ impl ReferenceForkRuntime {
         let redis = RedisViewReaderClient::new(redis_url, redis_timeout)?;
         let (job_sender, mut job_receiver) = mpsc::channel::<ReferenceProofJob>(config.max_pending);
         let (result_sender, result_receiver) = mpsc::unbounded_channel();
-        let source = source.to_owned();
+        let worker_source = source.to_owned();
         let evidence_root = config.evidence_dir.clone();
         let max_scan_bytes = config.max_scan_bytes;
         let gate_freshness_ms =
@@ -290,7 +338,9 @@ impl ReferenceForkRuntime {
                 let result = match reference_fork_observation(&job.candidate) {
                     Ok(observation) => {
                         let request = ReferenceForkProofRequest {
-                            source: source.clone(),
+                            source: worker_source.clone(),
+                            expected_producer_instance_id: job.expected_producer_instance_id,
+                            expected_root_causal_seq: job.expected_root_causal_seq,
                             evidence_root: evidence_root.clone(),
                             max_scan_bytes,
                             gate_freshness_ms,
@@ -320,9 +370,13 @@ impl ReferenceForkRuntime {
             worker: Some(worker),
             open_candidates: BTreeSet::new(),
             queued_candidates: BTreeSet::new(),
+            retained_candidates: BTreeMap::new(),
             retained_convergences: BTreeMap::new(),
+            retained_locators: BTreeMap::new(),
+            candidate_deadlines: BTreeMap::new(),
             attempt_states: BTreeMap::new(),
             retry_policy: config.retry_policy,
+            max_pending_age_ms: config.max_pending_age_ms,
             max_pending: config.max_pending,
         })
     }
@@ -357,7 +411,21 @@ impl ReferenceForkRuntime {
                 None,
             )?;
         } else {
-            self.open_candidates.insert(candidate.candidate_id);
+            self.open_candidates.insert(candidate.candidate_id.clone());
+            self.candidate_deadlines.insert(
+                candidate.candidate_id.clone(),
+                candidate
+                    .created_at_ms
+                    .saturating_add(self.max_pending_age_ms),
+            );
+            if let Some(locator) = candidate
+                .reference_producer_instance_id
+                .clone()
+                .zip(candidate.reference_root_causal_seq)
+            {
+                self.retained_locators
+                    .insert(candidate.candidate_id, locator);
+            }
         }
         Ok(())
     }
@@ -370,42 +438,97 @@ impl ReferenceForkRuntime {
         let candidates = self
             .tracker
             .pending_candidates_for_asset(&inspection.outcome.asset_id);
-        let now_ms = unix_timestamp_ms();
-        let mut worker_closed = Vec::new();
+        let mut first_convergences_without_producer = Vec::new();
         for candidate in candidates {
-            if !self.open_candidates.contains(&candidate.candidate_id)
-                || self.queued_candidates.contains(&candidate.candidate_id)
-                || self
-                    .attempt_states
-                    .get(&candidate.candidate_id)
-                    .is_some_and(|state| !state.ready(now_ms))
-            {
+            if !self.open_candidates.contains(&candidate.candidate_id) {
                 continue;
             }
-            let Some(convergence) = retain_first_convergence(
+            let had_convergence = self
+                .retained_convergences
+                .contains_key(&candidate.candidate_id);
+            let Some(_) = retain_first_convergence(
                 &mut self.retained_convergences,
                 &candidate.candidate_id,
                 || reference_fork_convergence(&candidate, event, inspection),
             ) else {
                 continue;
             };
+            self.retained_candidates
+                .entry(candidate.candidate_id.clone())
+                .or_insert(candidate.clone());
+            if let Some(locator) = candidate
+                .reference_producer_instance_id
+                .clone()
+                .zip(candidate.reference_root_causal_seq)
+            {
+                self.retained_locators
+                    .entry(candidate.candidate_id.clone())
+                    .or_insert(locator);
+            } else if !had_convergence
+                && !self.retained_locators.contains_key(&candidate.candidate_id)
+            {
+                first_convergences_without_producer.push(candidate.candidate_id);
+            }
+        }
+        for candidate_id in first_convergences_without_producer {
+            self.record_terminal(
+                &candidate_id,
+                ReferenceForkStatus::Unresolved,
+                vec!["producer_locator_unavailable".to_owned()],
+                None,
+            )?;
+        }
+        self.queue_ready_retries(unix_timestamp_ms())
+    }
+
+    fn queue_ready_retries(&mut self, now_ms: u64) -> Result<(), Box<dyn Error>> {
+        self.expire_pending_candidates(now_ms)?;
+        let candidate_ids = self
+            .retained_candidates
+            .keys()
+            .filter(|candidate_id| {
+                proof_job_ready(
+                    &self.open_candidates,
+                    &self.queued_candidates,
+                    &self.attempt_states,
+                    &self.candidate_deadlines,
+                    candidate_id,
+                    now_ms,
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut worker_closed = Vec::new();
+        for candidate_id in candidate_ids {
             let Some(sender) = self.job_sender.as_ref() else {
-                worker_closed.push(candidate.candidate_id);
+                worker_closed.push(candidate_id);
+                continue;
+            };
+            let Some(candidate) = self.retained_candidates.get(&candidate_id).cloned() else {
+                continue;
+            };
+            let Some(convergence) = self.retained_convergences.get(&candidate_id).cloned() else {
+                continue;
+            };
+            let Some((expected_producer_instance_id, expected_root_causal_seq)) =
+                self.retained_locators.get(&candidate_id).cloned()
+            else {
                 continue;
             };
             match sender.try_send(ReferenceProofJob {
-                candidate: candidate.clone(),
+                candidate,
                 convergence,
+                expected_producer_instance_id,
+                expected_root_causal_seq,
             }) {
                 Ok(()) => {
-                    self.queued_candidates.insert(candidate.candidate_id);
+                    self.queued_candidates.insert(candidate_id);
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Keep the candidate Pending. A later exact observation retries without
-                    // blocking the validator round or weakening acceptance.
+                    // Keep the immutable job Pending. The independent retry tick will try again.
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    worker_closed.push(candidate.candidate_id);
+                    worker_closed.push(candidate_id);
                 }
             }
         }
@@ -420,10 +543,29 @@ impl ReferenceForkRuntime {
         Ok(())
     }
 
+    fn expire_pending_candidates(&mut self, now_ms: u64) -> Result<(), Box<dyn Error>> {
+        for candidate_id in expired_candidate_ids(&self.candidate_deadlines, now_ms) {
+            self.record_terminal(
+                &candidate_id,
+                ReferenceForkStatus::Unresolved,
+                vec!["proof_pending_deadline_exceeded".to_owned()],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     fn drain_results(&mut self) -> Result<(), Box<dyn Error>> {
         while let Ok(completion) = self.result_receiver.try_recv() {
+            let now_ms = unix_timestamp_ms();
+            self.expire_pending_candidates(now_ms)?;
             self.queued_candidates.remove(&completion.candidate_id);
-            if !self.open_candidates.contains(&completion.candidate_id) {
+            if !candidate_completion_allowed(
+                &self.open_candidates,
+                &self.candidate_deadlines,
+                &completion.candidate_id,
+                now_ms,
+            ) {
                 continue;
             }
             match completion.result {
@@ -443,9 +585,8 @@ impl ReferenceForkRuntime {
                             .iter()
                             .map(|reason| reason.code().to_owned())
                             .collect::<Vec<_>>();
-                        if reasons
-                            .iter()
-                            .any(|reason| proof_reason_is_invalid(*reason))
+                        if proof_failure_terminal_status(&reasons)
+                            == Some(ReferenceForkStatus::Invalid)
                         {
                             self.record_terminal(
                                 &completion.candidate_id,
@@ -453,9 +594,8 @@ impl ReferenceForkRuntime {
                                 reason_codes,
                                 None,
                             )?;
-                        } else if reasons
-                            .iter()
-                            .any(|reason| proof_reason_is_irrecoverable(*reason))
+                        } else if proof_failure_terminal_status(&reasons)
+                            == Some(ReferenceForkStatus::Unresolved)
                         {
                             self.record_terminal(
                                 &completion.candidate_id,
@@ -551,7 +691,10 @@ impl ReferenceForkRuntime {
         self.writer.write_record(&reconciliation)?;
         self.open_candidates.remove(candidate_id);
         self.queued_candidates.remove(candidate_id);
+        self.retained_candidates.remove(candidate_id);
         self.retained_convergences.remove(candidate_id);
+        self.retained_locators.remove(candidate_id);
+        self.candidate_deadlines.remove(candidate_id);
         self.attempt_states.remove(candidate_id);
         Ok(())
     }
@@ -679,6 +822,7 @@ fn proof_reason_is_invalid(reason: ReconciliationFailureReason) -> bool {
             | ReconciliationFailureReason::RestNotSelfVerified
             | ReconciliationFailureReason::NotSameTimestampMismatch
             | ReconciliationFailureReason::IntraBatchPrefix
+            | ReconciliationFailureReason::RetiredEvidenceInvalid
     )
 }
 
@@ -695,6 +839,21 @@ fn proof_reason_is_irrecoverable(reason: ReconciliationFailureReason) -> bool {
             | ReconciliationFailureReason::JournalContinuityMismatch
             | ReconciliationFailureReason::PrefixEvidenceTruncated
     )
+}
+
+fn proof_failure_terminal_status<'a>(
+    reasons: impl IntoIterator<Item = &'a ReconciliationFailureReason>,
+) -> Option<ReferenceForkStatus> {
+    let mut status = None;
+    for reason in reasons {
+        if proof_reason_is_invalid(*reason) {
+            return Some(ReferenceForkStatus::Invalid);
+        }
+        if proof_reason_is_irrecoverable(*reason) {
+            status = Some(ReferenceForkStatus::Unresolved);
+        }
+    }
+    status
 }
 
 fn decode_catalog_assets(
@@ -801,6 +960,11 @@ impl Cli {
             &mut read_env,
             "PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS",
             DEFAULT_REFERENCE_FORK_RETRY_MAX_MS,
+        )?;
+        let mut reference_fork_max_pending_age_ms = env_millis(
+            &mut read_env,
+            "PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING_AGE_MS",
+            DEFAULT_REFERENCE_FORK_MAX_PENDING_AGE_MS,
         )?;
         let mut reference_fork_max_scan_attempts = env_u64(
             &mut read_env,
@@ -916,6 +1080,10 @@ impl Cli {
                     reference_fork_retry_max_ms =
                         parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
                 }
+                "--reference-fork-max-pending-age-ms" => {
+                    reference_fork_max_pending_age_ms =
+                        parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
                 "--reference-fork-max-scan-attempts" => {
                     reference_fork_max_scan_attempts =
                         parse_u64(flag, &option_value(inline_value, &mut arguments, flag)?)?;
@@ -1003,6 +1171,7 @@ impl Cli {
                     evidence_freshness: Duration::from_millis(reference_evidence_freshness_ms),
                     max_pending,
                     max_scan_bytes: reference_fork_max_scan_bytes,
+                    max_pending_age_ms: reference_fork_max_pending_age_ms,
                     retry_policy: ReferenceProofRetryPolicy {
                         base_ms: reference_fork_retry_base_ms,
                         max_ms: reference_fork_retry_max_ms,
@@ -1136,6 +1305,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     validation_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut summary_tick = interval_at(Instant::now() + cli.summary_interval, cli.summary_interval);
     summary_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut reference_retry_tick = interval(Duration::from_millis(REFERENCE_PROOF_RETRY_TICK_MS));
+    reference_retry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -1205,6 +1376,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     reference.write_summary(&report)?;
                 }
                 write_summary_stdout(&report)?;
+            }
+            _ = reference_retry_tick.tick(), if reference_fork.is_some() => {
+                if let Some(reference) = reference_fork.as_mut() {
+                    reference.drain_results()?;
+                    let now_ms = unix_timestamp_ms();
+                    reference.expire_pending_candidates(now_ms)?;
+                    reference.queue_ready_retries(now_ms)?;
+                }
             }
         }
     }
@@ -1419,6 +1598,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retired_archive_corruption_is_terminal_invalid_but_dynamic_gate_change_retries() {
+        assert_eq!(
+            proof_failure_terminal_status(&[ReconciliationFailureReason::RetiredEvidenceInvalid]),
+            Some(ReferenceForkStatus::Invalid)
+        );
+        assert_eq!(
+            proof_failure_terminal_status(&[ReconciliationFailureReason::GateChanged]),
+            None,
+            "a candidate-matching immutable archive may retry after the dynamic gate converges"
+        );
+    }
+
     fn take_resp_command(buffer: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> {
         fn line_end(bytes: &[u8], start: usize) -> Option<usize> {
             bytes[start..]
@@ -1590,6 +1782,108 @@ mod tests {
     }
 
     #[test]
+    fn autonomous_retry_selects_ready_jobs_without_a_new_validation() {
+        let open = BTreeSet::from(["candidate-a".to_owned(), "candidate-b".to_owned()]);
+        let mut queued = BTreeSet::from(["candidate-b".to_owned()]);
+        let mut states = BTreeMap::<String, ReferenceProofAttemptState>::new();
+        let deadlines = BTreeMap::from([
+            ("candidate-a".to_owned(), 3_000),
+            ("candidate-b".to_owned(), 3_000),
+        ]);
+        states.insert(
+            "candidate-a".to_owned(),
+            ReferenceProofAttemptState {
+                next_retry_at_ms: 2_000,
+                ..ReferenceProofAttemptState::default()
+            },
+        );
+
+        assert!(!proof_job_ready(
+            &open,
+            &queued,
+            &states,
+            &deadlines,
+            "candidate-a",
+            1_999
+        ));
+        assert!(proof_job_ready(
+            &open,
+            &queued,
+            &states,
+            &deadlines,
+            "candidate-a",
+            2_000
+        ));
+        assert!(!proof_job_ready(
+            &open,
+            &queued,
+            &states,
+            &deadlines,
+            "candidate-b",
+            2_000
+        ));
+        queued.remove("candidate-b");
+        assert!(proof_job_ready(
+            &open,
+            &queued,
+            &states,
+            &deadlines,
+            "candidate-b",
+            2_000
+        ));
+        assert!(!proof_job_ready(
+            &open, &queued, &states, &deadlines, "retired", 2_000
+        ));
+        assert!(proof_job_ready(
+            &open,
+            &queued,
+            &states,
+            &deadlines,
+            "candidate-a",
+            2_999
+        ));
+        assert!(!proof_job_ready(
+            &open,
+            &queued,
+            &states,
+            &deadlines,
+            "candidate-a",
+            3_000
+        ));
+    }
+
+    #[test]
+    fn pending_candidate_deadline_is_inclusive_and_candidate_scoped() {
+        let deadlines = BTreeMap::from([
+            ("candidate-a".to_owned(), 2_000),
+            ("candidate-b".to_owned(), 3_000),
+        ]);
+
+        assert!(expired_candidate_ids(&deadlines, 1_999).is_empty());
+        assert_eq!(
+            expired_candidate_ids(&deadlines, 2_000),
+            vec!["candidate-a".to_owned()]
+        );
+        assert_eq!(
+            expired_candidate_ids(&deadlines, 3_000),
+            vec!["candidate-a".to_owned(), "candidate-b".to_owned()]
+        );
+        let open = BTreeSet::from(["candidate-a".to_owned()]);
+        assert!(candidate_completion_allowed(
+            &open,
+            &deadlines,
+            "candidate-a",
+            1_999
+        ));
+        assert!(!candidate_completion_allowed(
+            &open,
+            &deadlines,
+            "candidate-a",
+            2_000
+        ));
+    }
+
+    #[test]
     fn split_freshness_defaults_match_validator_contract() {
         let cli = parse_cli(&["--asset", "asset-1"], &[]).unwrap();
 
@@ -1712,6 +2006,7 @@ mod tests {
                 ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES", "123456"),
                 ("PM_VALIDATOR_REFERENCE_FORK_RETRY_BASE_MS", "70000"),
                 ("PM_VALIDATOR_REFERENCE_FORK_RETRY_MAX_MS", "800000"),
+                ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING_AGE_MS", "900000"),
                 ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS", "2"),
             ],
         )
@@ -1725,6 +2020,7 @@ mod tests {
         assert_eq!(reference.evidence_freshness, Duration::from_millis(80_000));
         assert_eq!(reference.max_pending, 7);
         assert_eq!(reference.max_scan_bytes, 123_456);
+        assert_eq!(reference.max_pending_age_ms, 900_000);
         assert_eq!(
             reference.retry_policy,
             ReferenceProofRetryPolicy {
@@ -1753,12 +2049,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            cli.reference_fork.expect("reference mode").retry_policy,
+            cli.reference_fork
+                .as_ref()
+                .expect("reference mode")
+                .retry_policy,
             ReferenceProofRetryPolicy {
-                base_ms: 60_000,
-                max_ms: 900_000,
+                base_ms: 1_000,
+                max_ms: 60_000,
                 max_scan_attempts: 1,
             }
+        );
+        assert_eq!(
+            cli.reference_fork
+                .as_ref()
+                .expect("reference mode")
+                .max_scan_bytes,
+            64 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            cli.reference_fork
+                .expect("reference mode")
+                .max_pending_age_ms,
+            12 * 60 * 60 * 1_000
         );
     }
 
@@ -1816,6 +2128,7 @@ mod tests {
         for (name, value) in [
             ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING", "0"),
             ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_BYTES", "0"),
+            ("PM_VALIDATOR_REFERENCE_FORK_MAX_PENDING_AGE_MS", "0"),
             ("PM_VALIDATOR_REFERENCE_FORK_MAX_SCAN_ATTEMPTS", "0"),
         ] {
             let error = parse_cli(

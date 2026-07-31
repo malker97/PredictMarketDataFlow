@@ -25,7 +25,8 @@ use crate::reconciliation::{
     RawTargetEvent, ReferenceAssetRead, ReferenceEvidenceDocument, ReferenceEvidenceGate,
     ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
     ReferenceForkPreflightInput, ReferenceForkVerification, ReferenceForkVerificationInput,
-    ReferenceJournalRecord, SequentialScanCoverage, StablePrefixWitness,
+    ReferenceJournalRecord, ReferenceRetiredArchiveIdentity, SequentialScanCoverage,
+    StablePrefixWitness,
 };
 
 const EVIDENCE_SCHEMA_VERSION: u8 = 1;
@@ -34,6 +35,18 @@ const EVIDENCE_SCHEMA_VERSION: u8 = 1;
 #[must_use]
 pub fn asset_reference_evidence_key(asset_id: &str) -> String {
     format!("pm:v2:{{asset:{asset_id}}}:reference-evidence")
+}
+
+/// Redis key for one producer's immutable retired reference-proof bundle.
+#[must_use]
+pub fn retired_reference_evidence_key(
+    asset_id: &str,
+    producer_instance_id: &str,
+    root_causal_seq: u64,
+) -> String {
+    format!(
+        "pm:v2:{{asset:{asset_id}}}:retired-reference-evidence:{producer_instance_id}:{root_causal_seq}"
+    )
 }
 
 /// Redis source-wide seqlock/freshness gate for reference evidence.
@@ -63,8 +76,11 @@ pub trait ReferenceEvidenceRedisReader: Send + Sync {
         source: &'a str,
     ) -> ReferenceRedisReadFuture<'a, Option<ReferenceEvidenceGate>>;
 
-    fn read_reference_asset<'a>(
+    fn read_retired_reference_asset<'a>(
         &'a self,
+        source: &'a str,
+        producer_instance_id: &'a str,
+        root_causal_seq: u64,
         asset_id: &'a str,
     ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead>;
 }
@@ -95,27 +111,104 @@ impl ReferenceEvidenceRedisReader for RedisViewReaderClient {
         })
     }
 
-    fn read_reference_asset<'a>(
+    fn read_retired_reference_asset<'a>(
         &'a self,
+        source: &'a str,
+        producer_instance_id: &'a str,
+        root_causal_seq: u64,
         asset_id: &'a str,
     ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead> {
         Box::pin(async move {
-            let top_key = crate::asset_top_key(asset_id);
-            let snapshot_key = crate::asset_snapshot_key(asset_id);
-            let evidence_key = asset_reference_evidence_key(asset_id);
-            let values: (Option<String>, Option<String>, Option<String>) = self
-                .query_read(
-                    redis::cmd("MGET").arg(&[top_key, snapshot_key, evidence_key]),
-                    "MGET reference asset",
-                )
+            let key =
+                retired_reference_evidence_key(asset_id, producer_instance_id, root_causal_seq);
+            let json: Option<String> = self
+                .query_read(redis::cmd("GET").arg(&key), "GET retired reference asset")
                 .await?;
-            Ok(ReferenceAssetRead {
-                top: decode_optional_json(values.0, "top")?,
-                snapshot: decode_optional_json(values.1, "snapshot")?,
-                evidence: decode_optional_json(values.2, "reference evidence")?,
+            Ok(match json {
+                Some(json) => {
+                    decode_retired_reference_asset_or_invalid(&json, source, producer_instance_id)
+                }
+                None => ReferenceAssetRead::default(),
             })
         })
     }
+}
+
+fn invalid_retired_reference_asset(
+    json: &str,
+    expected_source: &str,
+    expected_producer_instance_id: &str,
+) -> ReferenceAssetRead {
+    ReferenceAssetRead {
+        retired_archive: Some(ReferenceRetiredArchiveIdentity {
+            schema_version: 0,
+            source: expected_source.to_owned(),
+            producer_instance_id: expected_producer_instance_id.to_owned(),
+            archived_at_ms: 0,
+            view_version: 0,
+            root_causal_seq: 0,
+            payload_sha256: format!("{:x}", Sha256::digest(json.as_bytes())),
+        }),
+        top: None,
+        snapshot: None,
+        evidence: None,
+    }
+}
+
+fn decode_retired_reference_asset_or_invalid(
+    json: &str,
+    expected_source: &str,
+    expected_producer_instance_id: &str,
+) -> ReferenceAssetRead {
+    decode_retired_reference_asset(json, expected_source, expected_producer_instance_id)
+        .unwrap_or_else(|_| {
+            invalid_retired_reference_asset(json, expected_source, expected_producer_instance_id)
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredReferenceEvidenceDocument {
+    schema_version: u8,
+    source: String,
+    producer_instance_id: String,
+    archived_at_ms: u64,
+    view_version: u64,
+    root_causal_seq: u64,
+    top_json: String,
+    snapshot_json: String,
+    reference_evidence_json: String,
+}
+
+fn decode_retired_reference_asset(
+    json: &str,
+    _expected_source: &str,
+    _expected_producer_instance_id: &str,
+) -> Result<ReferenceAssetRead, RedisReadError> {
+    let archive: RetiredReferenceEvidenceDocument =
+        serde_json::from_str(json).map_err(|error| {
+            RedisReadError(format!("retired reference archive decode failed: {error}"))
+        })?;
+    let identity = ReferenceRetiredArchiveIdentity {
+        schema_version: archive.schema_version,
+        source: archive.source,
+        producer_instance_id: archive.producer_instance_id,
+        archived_at_ms: archive.archived_at_ms,
+        view_version: archive.view_version,
+        root_causal_seq: archive.root_causal_seq,
+        payload_sha256: format!("{:x}", Sha256::digest(json.as_bytes())),
+    };
+    // Keep mismatched identity visible to the pure verifier so it becomes a stable fail-closed
+    // reason instead of an unstructured Redis transport retry.
+    Ok(ReferenceAssetRead {
+        retired_archive: Some(identity),
+        top: decode_optional_json(Some(archive.top_json), "retired top")?,
+        snapshot: decode_optional_json(Some(archive.snapshot_json), "retired snapshot")?,
+        evidence: decode_optional_json(
+            Some(archive.reference_evidence_json),
+            "retired reference evidence",
+        )?,
+    })
 }
 
 fn decode_optional_json<T: for<'de> Deserialize<'de>>(
@@ -158,6 +251,9 @@ fn redis_value_text(value: &Value) -> Option<String> {
 #[derive(Clone, Debug)]
 pub struct ReferenceForkProofRequest {
     pub source: String,
+    /// Producer-scoped archive locator frozen with the candidate or its first convergence.
+    pub expected_producer_instance_id: String,
+    pub expected_root_causal_seq: u64,
     pub evidence_root: PathBuf,
     pub max_scan_bytes: u64,
     pub gate_freshness_ms: u64,
@@ -290,8 +386,22 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
+    let gate_first_read_at_ms = match unix_timestamp_ms() {
+        Ok(read_at_ms) => read_at_ms,
+        Err(error) => {
+            return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
+                error,
+            ));
+        }
+    };
+    let archive_producer = request.expected_producer_instance_id.as_str();
     let asset_first = match redis
-        .read_reference_asset(&request.observation.asset_id)
+        .read_retired_reference_asset(
+            &request.source,
+            archive_producer,
+            request.expected_root_causal_seq,
+            &request.observation.asset_id,
+        )
         .await
     {
         Ok(asset) => asset,
@@ -301,17 +411,11 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
-    let preflight_now_ms = match unix_timestamp_ms() {
-        Ok(now_ms) => now_ms,
-        Err(error) => {
-            return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
-                error,
-            ));
-        }
-    };
     if let Err(reason) = preflight_reference_fork(ReferenceForkPreflightInput {
         source: &request.source,
-        now_ms: preflight_now_ms,
+        expected_producer_instance_id: archive_producer,
+        expected_root_causal_seq: request.expected_root_causal_seq,
+        gate_first_read_at_ms,
         gate_freshness_ms: request.gate_freshness_ms,
         gate_first: gate_first.as_ref(),
         asset_first: &asset_first,
@@ -336,7 +440,12 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     // Complete the second half of the seqlock protocol even when the scanner failed. This keeps
     // operational diagnostics explicit and prevents a failed local read from hiding a failover.
     let asset_second = match redis
-        .read_reference_asset(&request.observation.asset_id)
+        .read_retired_reference_asset(
+            &request.source,
+            archive_producer,
+            request.expected_root_causal_seq,
+            &request.observation.asset_id,
+        )
         .await
     {
         Ok(asset) => asset,
@@ -351,6 +460,14 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
         Err(error) => {
             return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
                 redis_runtime_error(ReferenceForkRuntimeStage::GateSecond, error),
+            ));
+        }
+    };
+    let gate_second_read_at_ms = match unix_timestamp_ms() {
+        Ok(read_at_ms) => read_at_ms,
+        Err(error) => {
+            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
+                error,
             ));
         }
     };
@@ -375,8 +492,8 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
-    let now_ms = match unix_timestamp_ms() {
-        Ok(now_ms) => now_ms,
+    let verified_at_ms = match unix_timestamp_ms() {
+        Ok(verified_at_ms) => verified_at_ms,
         Err(error) => {
             return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
                 error,
@@ -386,7 +503,11 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Verification(
         verify_reference_fork(&ReferenceForkVerificationInput {
             source: request.source,
-            now_ms,
+            expected_producer_instance_id: request.expected_producer_instance_id,
+            expected_root_causal_seq: request.expected_root_causal_seq,
+            gate_first_read_at_ms,
+            gate_second_read_at_ms,
+            verified_at_ms,
             gate_freshness_ms: request.gate_freshness_ms,
             gate_first,
             asset_first,
@@ -1990,8 +2111,11 @@ mod tests {
             Box::pin(async move { Ok(gate) })
         }
 
-        fn read_reference_asset<'a>(
+        fn read_retired_reference_asset<'a>(
             &'a self,
+            _source: &'a str,
+            _producer_instance_id: &'a str,
+            _root_causal_seq: u64,
             _asset_id: &'a str,
         ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead> {
             let asset = self.asset.clone();
@@ -2053,6 +2177,40 @@ mod tests {
         assert!(decode_redis_role(&Value::Nil).is_err());
     }
 
+    #[test]
+    fn malformed_retired_archive_is_a_typed_invalid_read_not_an_absent_retry() {
+        let absent = ReferenceAssetRead::default();
+        assert!(absent.retired_archive.is_none());
+
+        let malformed = decode_retired_reference_asset_or_invalid("{", SOURCE, RUN_ID);
+        let identity = malformed
+            .retired_archive
+            .as_ref()
+            .expect("malformed bytes retain a terminal invalid identity");
+        assert_eq!(identity.schema_version, 0);
+        assert_eq!(identity.source, SOURCE);
+        assert_eq!(identity.producer_instance_id, RUN_ID);
+        assert_eq!(identity.root_causal_seq, 0);
+        assert_eq!(identity.payload_sha256.len(), 64);
+        assert!(identity
+            .payload_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        assert!(malformed.top.is_none());
+        assert!(malformed.snapshot.is_none());
+        assert!(malformed.evidence.is_none());
+
+        let different = decode_retired_reference_asset_or_invalid("[]", SOURCE, RUN_ID);
+        assert_ne!(
+            identity.payload_sha256,
+            different
+                .retired_archive
+                .expect("invalid identity")
+                .payload_sha256,
+            "invalid classification still binds the exact malformed bytes"
+        );
+    }
+
     #[tokio::test]
     async fn preflight_failure_does_not_start_a_filesystem_scan() {
         let now_ms = unix_timestamp_ms().expect("clock");
@@ -2087,6 +2245,8 @@ mod tests {
             &redis,
             ReferenceForkProofRequest {
                 source: SOURCE.to_owned(),
+                expected_producer_instance_id: RUN_ID.to_owned(),
+                expected_root_causal_seq: 1,
                 evidence_root: PathBuf::from("/this/path/must/not/be-read"),
                 max_scan_bytes: 1,
                 gate_freshness_ms: 1_000,
@@ -2115,7 +2275,7 @@ mod tests {
             attempt.result,
             ReferenceForkProofResult::Verification(
                 ReferenceForkVerification::Unresolved { ref reasons }
-            ) if reasons.contains(&crate::ReconciliationFailureReason::MissingEvidence)
+            ) if reasons.contains(&crate::ReconciliationFailureReason::AwaitingRetiredEvidence)
         ));
     }
 
@@ -2181,6 +2341,15 @@ mod tests {
             },
         };
         let asset = ReferenceAssetRead {
+            retired_archive: Some(ReferenceRetiredArchiveIdentity {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                source: SOURCE.to_owned(),
+                producer_instance_id: RUN_ID.to_owned(),
+                archived_at_ms: published_at_ms,
+                view_version: 3,
+                root_causal_seq: 1,
+                payload_sha256: "1".repeat(64),
+            }),
             top: Some(crate::ViewTopDocument {
                 schema_version: crate::VIEW_SCHEMA_VERSION,
                 view_version: 3,
@@ -2229,6 +2398,8 @@ mod tests {
             &redis,
             ReferenceForkProofRequest {
                 source: SOURCE.to_owned(),
+                expected_producer_instance_id: RUN_ID.to_owned(),
+                expected_root_causal_seq: 1,
                 evidence_root: fixture._directory.path.clone(),
                 max_scan_bytes: 1,
                 gate_freshness_ms: 1_000,

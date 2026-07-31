@@ -458,7 +458,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     let (discovery_update_sender, mut discovery_updates) = mpsc::channel(8);
     let mut discovery_task =
         tokio::spawn(async move { discovery_runner.run(discovery_update_sender).await });
-    drop(recorder);
+    // Keep this original sender as a liveness guard. Data-plane tasks own their own clones, but
+    // they all stop before the Redis publisher drains retirement archives during shutdown.
+    // Dropping this guard earlier would let the raw writer exit before the archive settle fence.
 
     tracing::info!(
         component = "daemon",
@@ -663,7 +665,30 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         publisher_handle.as_ref(),
     );
 
-    // 6. No mutation producer remains; close and flush the causal journal.
+    // 6. No mutation producer remains. Drain the publisher while the evidence writers are still
+    // alive so a retirement received immediately before shutdown can wait out its settle delay,
+    // fence durable raw/journal evidence, and publish its immutable archive.
+    drop(publisher_handle.take());
+    if let Some(task) = publisher_task.take() {
+        match task.await {
+            Ok(report) => {
+                if stop_reason == StopReason::PublisherEnded {
+                    errors.push("Redis publisher ended before its handle was dropped".to_owned());
+                }
+                if report.drain_incomplete {
+                    errors.push(format!(
+                        "Redis publisher shutdown drain incomplete: pending_asset_intents={}, pending_retired_archives={}",
+                        report.pending_asset_intents, report.pending_retired_archives
+                    ));
+                }
+                log_publisher_report(&report, config.source.as_str());
+            }
+            Err(error) => errors.push(format!("Redis publisher task failed: {error}")),
+        }
+    }
+
+    // 7. The publisher has completed every evidence-dependent archive; close and flush the causal
+    // journal only now.
     let mut evidence_flush_succeeded = true;
     if let Err(error) = reference_journal.shutdown().await {
         evidence_flush_succeeded = false;
@@ -683,7 +708,8 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         }
     }
 
-    // 7. Every raw recorder clone is now gone; await its writer and final flush.
+    // 8. Every raw recorder clone is now gone; await its writer and final flush.
+    drop(recorder);
     match recorder_writer.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -709,20 +735,6 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
                 "recording epoch closed after all evidence writers flushed"
             ),
             Err(error) => errors.push(format!("recording epoch close failed: {error}")),
-        }
-    }
-
-    // 8. Dropping the last publisher handle closes its channel; join its final drain/report.
-    drop(publisher_handle.take());
-    if let Some(task) = publisher_task.take() {
-        match task.await {
-            Ok(report) => {
-                if stop_reason == StopReason::PublisherEnded {
-                    errors.push("Redis publisher ended before its handle was dropped".to_owned());
-                }
-                log_publisher_report(&report, config.source.as_str());
-            }
-            Err(error) => errors.push(format!("Redis publisher task failed: {error}")),
         }
     }
 
@@ -934,6 +946,9 @@ fn log_publisher_report(report: &RedisPublisherReport, source: &str) {
         publish_failures = report.metrics.publish_failures,
         asset_writes_succeeded = report.metrics.asset_writes_succeeded,
         health_writes_succeeded = report.metrics.health_writes_succeeded,
+        pending_asset_intents = report.pending_asset_intents,
+        pending_retired_archives = report.pending_retired_archives,
+        drain_incomplete = report.drain_incomplete,
         "Redis publisher stopped"
     );
 }
@@ -1002,5 +1017,21 @@ mod tests {
         assert!(error
             .to_string()
             .contains("--offline is only valid together"));
+    }
+
+    #[test]
+    fn graceful_shutdown_drains_publisher_before_closing_evidence_writers() {
+        let source = include_str!("main.rs");
+        let publisher_drain = source
+            .find("Drain the publisher while the evidence writers are still")
+            .expect("publisher drain phase must remain explicit");
+        let journal_shutdown = source
+            .find("The publisher has completed every evidence-dependent archive")
+            .expect("journal shutdown phase must remain explicit");
+        let recorder_guard_drop = source
+            .find("    drop(recorder);")
+            .expect("raw recorder liveness guard must be released explicitly");
+        assert!(publisher_drain < journal_shutdown);
+        assert!(journal_shutdown < recorder_guard_drop);
     }
 }

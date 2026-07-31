@@ -1,6 +1,6 @@
 # Redis 物化视图 Schema（pm-marketdata v2）
 
-更新时间：2026-07-24
+更新时间：2026-07-31
 
 ## 定位与一致性约束
 
@@ -28,7 +28,8 @@ top key 不存在也必须 fail closed；这表示市场已从当前跟踪集合
 同时重发 snapshot。每次 top 发布都用 `SET ... EX` 把默认 180 秒 TTL
 （`redis_top_ttl_secs` / `PM_MD_REDIS_TOP_TTL_SECS`）重新计时。因此 Redis 可用且
 publisher 正常运行时，即使市场完全安静，当前 asset 的 `published_at_ms` 也会持续单调
-推进且 top 不会过期；市场退役、停止进入心跳全量集合后，top 会在剩余 TTL 内自然消失。
+推进且 top 不会过期；市场退役时 publisher 会用带 server-side lifecycle fence 的 tombstone
+立即删除 top/snapshot/reference-evidence，TTL 仍作为异常退出时的兜底。
 交易所 `timestamp` 在无行情时可以保持不变。消费端对发布链路的合理 freshness 上限应至少取
 `redis_republish_secs × 2 + 调度/Redis 延迟余量`，不能要求交易所 `timestamp` 随心跳
 推进。`redis_republish_secs = 0` 会禁用该保证并恢复仅由发布意图、启动及故障恢复触发
@@ -61,14 +62,16 @@ fallback，同时填充两维。
 | `pm:v2:{asset:<asset_id>}:top` | STRING（紧凑 JSON） | 默认 180 秒；0 可禁用 | 每次合并后的 asset 发布意图，以及启动、Redis 恢复和默认每 60 秒 publisher 心跳的全量重发；每次写入均续期 |
 | `pm:v2:{asset:<asset_id>}:snapshot` | STRING（紧凑 JSON） | 默认 3600 秒 | 仅当内存 book 为 `Synced`；与 top 在同一 `MULTI/EXEC` pipeline 写入 |
 | `pm:v2:{asset:<asset_id>}:reference-evidence` | STRING（独立 schema v1） | 与 top 相同 | 仅当 raw sidecar 与 causal journal 已持久化到当前完整 lineage tail 时 SET；其他状态与 top 在同一事务 DEL |
+| `pm:v2:{asset:<asset_id>}:lifecycle-revision` | STRING（`producer_epoch:revision:producer_instance_id`） | live 时持久；退役后默认 24 小时 | 每次 live write 或 retirement tombstone 由 Lua CAS 更新，拒绝旧 producer/revision 的迟到写删 |
+| `pm:v2:{asset:<asset_id>}:retired-reference-evidence:<producer_instance_id>:<root_causal_seq>` | STRING（不可变 archive） | 默认 24 小时 | 退役 tombstone 后默认等待 30 秒，raw ingress drain 且 checkpoint 持久化后只写一次；同值重试成功、异值冲突 fail closed |
 | `pm:v2:reference-evidence-health:<source>` | STRING（独立 schema v1） | 与 health 相同，默认 90 秒且不可禁用 | 全量 evidence sweep 前先写 `invalid`，稳定完成后写 `ready`；默认每 30 秒 heartbeat 续期 |
 | `pm:v1:runtime:<source>:market_ws` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 | `pm:v1:runtime:<source>:discovery` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 | `pm:v1:runtime:<source>:orderbook_validation` | HASH | 默认 90 秒 | 状态改变时立即写，默认每 30 秒刷新 |
 
-`{asset:<asset_id>}` 是 Redis Cluster hash tag，使同一 asset 的 top、snapshot 与
-reference-evidence 落在同一
-slot。top 默认 TTL 是 publisher 心跳的三倍：增量、心跳和恢复全量发布都原子执行
+`{asset:<asset_id>}` 是 Redis Cluster hash tag，使同一 asset 的 top、snapshot、
+reference-evidence、lifecycle fence 与 retired archive 落在同一 slot。top 默认 TTL 是
+publisher 心跳的三倍：增量、心跳和恢复全量发布都原子执行
 `SET key value EX <ttl>`，所以仍在跟踪的市场持续续期，退役市场则不需要 tombstone。
 消费者仍必须检查 freshness，不能把 key 存在当成健康。snapshot 使用较长 TTL：短暂
 resync 时保留最后一份已验证快照供诊断，但持续失步后会自动消失。
@@ -84,7 +87,8 @@ snapshot 已先因 TTL 到期而消失。若显式禁用 top TTL，则此关系�
 ## Source catalog 文档
 
 catalog 是当前 daemon 成功发现并实际安装到 `BookSet` 的完整市场集合，不是历史 key
-索引。消费者必须先从 catalog 取得允许的 asset id，再读取对应 top/snapshot；禁止扫描
+索引。消费者必须先从 catalog 取得允许的 asset id，再读取对应
+top/snapshot/reference-evidence；禁止扫描
 `pm:v2:{asset:*}:top` 来推断当前订阅集合。这样即便 Redis 中仍有旧 key，也不会混入
 validator 或 dashboard。
 
@@ -153,9 +157,10 @@ ZSET/HASH。`bids` 为 best → worst（价格降序），`asks` 为 best → wo
 publisher 只从 `SyncState::Synced` 构造 snapshot；Pending/Dirty/Resyncing pipeline
 不包含 snapshot 命令，因此旧 snapshot 保留至下一次验证成功覆盖或 TTL 到期。
 
-同一 asset 的 Synced top 与 snapshot 通过一个原子 Redis transaction 写入，并共享
-`view_version`、`timestamp` 和 `last_verified_hash`。建议读侧对两个 key 使用同一次
-`MGET`，再按本文开头的四项规则验证。
+同一 asset 的 Synced top、snapshot 与 reference-evidence 通过一个原子 Redis Lua 写入，并共享
+`view_version`、`timestamp` 和 `last_verified_hash`。需要 reference-fork locator 的消费者必须
+对三个 key 使用同一次 `MGET`，再按本文开头的规则验证。普通 live reader 绝不读取 retired
+archive。
 
 `verified_ws_hash_chain` 是可选的兼容字段（旧文档缺失时按空数组读取），最多 64 项，按
 同一 WS session 内的到达顺序保存当前 timestamp 的 hash lineage。非空时每项 timestamp 必须
@@ -209,6 +214,44 @@ checkpoint 都覆盖 tail；两个 writer 仍存活。否则必须在写 top 的
 跨 Dirty/Resyncing、REST recovery、target refresh、disconnect、recording/journal gap 或进程重启
 继续存在。
 
+### Producer/lifecycle fence 与退役 archive
+
+publisher 启动后先对 `pm:v2:producer-epoch:<source>` 执行 `INCR`，在本进程的每个 live
+write/tombstone 中携带该 `producer_epoch`、进程内单调 `revision` 与
+`producer_instance_id`。同 asset 的 Lua CAS 只允许同 producer/epoch 的非倒退 revision；
+更高 epoch 仅可由 full-resync live write 接管。退役 tombstone 不允许接管，因此旧进程延迟
+完成的 delete 不能删除新进程或 re-add 后的新 book。live write 会清除 lifecycle TTL；退役
+tombstone 给 fence 设置与 archive 相同的默认 24 小时 TTL。
+
+退役先立即 tombstone live top/snapshot/reference-evidence；archive 是独立的、仅追加的审计
+材料，不得重新进入 live 热路径。producer 默认等待 30 秒让 validator 已开始的 live read 和
+in-flight raw ingress 收敛，然后冻结完整 archive JSON，并在网络 retry 中复用完全相同的 bytes。
+archive key 同时包含 producer 和 lineage `root_causal_seq`，因此同 asset 被 re-add 后的新一代
+lineage 不会覆盖旧代。Redis 仅在 key 不存在时创建；已存在且 bytes 完全相同视为幂等成功，
+任何不同 bytes 都是 collision 并 fail closed。archive 第一次物化时同时冻结绝对
+`expires_at_ms = archived_at_ms + TTL`；Redis Lua 用 server `TIME` 与 `PXAT` 写入。网络响应丢失后
+可按同一 deadline 幂等重试，但 deadline 已过时只返回成功 no-op，绝不重新创建并延长证据生命期。
+
+archive 内嵌 frozen `top_json`、`snapshot_json`、`reference_evidence_json`，并记录 source、
+producer、view version、root causal sequence 和 archive 时间。journal checkpoint 固定在
+asset retirement barrier 之前；raw checkpoint 则在 settle 时取 drain 后的值，并且只有
+`accepted_record_id == persisted_record_id`、ingress started/completed 相等、无 gap 时才发布
+ingress fence。这样证明窗口不包含 asset-retired barrier，同时不会遗漏 retirement 发生时仍
+在持久化中的 raw frame。
+
+validator 从原始 live 三键 `MGET` 捕获候选的 `(producer_instance_id, root_causal_seq)`，之后
+只按这个不可变 locator 读取 archive；不得从更晚的 gate 或 re-add view 猜测。两次 archive
+读取除 typed 字段完全相同外，还必须绑定外层 JSON bytes 的 SHA-256。未知/malformed archive、
+producer/root/view 不符或同 key collision 都是 terminal invalid。候选最多 pending 12 小时，
+archive 默认保留 24 小时，proof retry 默认 1 秒指数退避到 60 秒，单 proof scan 默认最多
+64 GiB。
+
+优雅停机时，所有 mutation producer 退出后必须先关闭并 join Redis publisher，同时保持 causal
+journal handle 与一个 raw recorder sender 存活；这样 pending archive 仍可等待默认 30 秒 settle
+并取得 durable checkpoint。publisher 完成后才关闭/flush journal 与 raw writer。archive 写失败时
+停机 drain 有界退出，但 report 必须标记 `drain_incomplete` 和 pending archive 数，daemon 将其视为
+停机错误并返回非零，不能静默丢失。
+
 raw 主文件仍是冻结的 T1.4 v1。`<raw>.index.jsonl` 以 `(run_id,raw_record_id)` 映射 raw
 segment 与一基物理行，并保存 exact v1 JSON bytes 的 SHA-1；causal journal 以同进程严格递增
 `causal_seq` 记录 lock-scoped before/after 与 raw frame/event/asset ordinal。独立 auditor 必须读取
@@ -236,19 +279,25 @@ health；完成后重新采样完整 health tuple，只有 tuple 未变、writer
 中途任一步失败都保持 `invalid`。异步 gate 不宣称在内存发现 gap 的同一瞬间线性失效；它只为
 事后 reconciliation 提供新鲜、可双读的稳定 fence。
 
-T3.1e auditor 必须直读 Redis primary，并按以下顺序独立双读：
+T3.1e auditor 必须直读 Redis primary。候选只能来自退役前 live 三键同一次 `MGET` 所记录的
+`(producer_instance_id, root_causal_seq)` locator；proof 按以下顺序独立双读：
 
-1. 读取 `G1`（source gate），再以一次 `MGET` 读取 `A1`（top/snapshot/evidence）。
+1. 读取 `G1`（source gate），再按候选 locator `GET` 不可变 retired archive `A1`。
 2. 扫描 raw/index/journal 到稳定 EOF，验证 sidecar SHA-1、连续 causal sequence、无 gap/barrier，
    并独立重放 root 到 candidate/tail；Redis descriptor 只允许作为 bounded hint。
-3. 再读 `A2`，最后读 `G2`。
+3. 按完全相同的 locator 再 `GET` archive `A2`，最后读取 `G2`。
 
 G1/G2 必须都是 fresh、非未来时间、`ready`、writer healthy 且语义 token 相同；heartbeat 造成的
-`published_at_ms` 前进允许存在，但 gate publication 必须晚于 observation/proof end 和 A1 evidence
-publication。A1/A2 的 view/recovery/root/tail/checkpoint 必须相同；top/snapshot/evidence 的
-asset、condition、view、timestamp、hash 必须一致，且 evidence 的 producer/global epoch/raw gap
-必须匹配 gate。缺 key、旧/未知 schema、任一 `invalid`/stale、两次读取变化、checkpoint 未覆盖
-`tail_causal_seq` 或 `max_raw_record_id`，一律 `unresolved`。
+`published_at_ms` 前进允许存在，但 gate publication 必须晚于 observation/proof end 和 archive
+内嵌 evidence publication。A1/A2 的 exact outer JSON bytes 及其 SHA-256 必须完全相同，外层
+producer/root/view 必须匹配候选 locator；解析出的 frozen top/snapshot/reference-evidence 内层文档
+还必须在 asset、condition、view、timestamp、hash、recovery、root/tail/checkpoint 上相互一致，且
+evidence 的 producer/global epoch/raw gap 必须匹配 gate。缺 archive 或动态 gate
+not-ready/stale/changed 可在 12 小时窗口内继续 pending，最终才 `unresolved`；不可变 archive
+本身的未知 schema、malformed payload、producer/root/view/candidate identity 错误必须立即 terminal
+`INVALID`，不得重试。文件证据的不可恢复 schema/digest/gap/barrier 错误按 verifier 的固定 reason
+terminal `unresolved`；两次 archive 读取变化或 checkpoint 未覆盖 `tail_causal_seq` /
+`max_raw_record_id` 同样不能升级为 reconciled。
 
 ## 健康 HASH
 

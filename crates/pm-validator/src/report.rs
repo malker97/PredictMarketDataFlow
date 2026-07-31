@@ -443,6 +443,13 @@ impl ReferenceForkTracker {
             asset_id: event.outcome.asset_id.clone(),
             condition_id: identity.condition_id,
             exchange_timestamp: identity.exchange_timestamp,
+            reference_producer_instance_id: inspection
+                .view_reference_producer_instance_id
+                .clone()
+                .filter(|producer| !producer.is_empty()),
+            reference_root_causal_seq: inspection
+                .view_reference_root_causal_seq
+                .filter(|root| *root > 0),
             status: ReferenceForkStatus::Pending,
             inspection: inspection.clone(),
         };
@@ -775,6 +782,9 @@ fn validate_reconciliation_payload(
             let evidence_tail_hash = generate_orderbook_summary_hash(&proof.evidence_tail_book)
                 .map_err(|_| ReferenceForkTrackError::InvalidProof)?;
             if proof.candidate_timestamp != candidate.exchange_timestamp
+                || candidate.reference_producer_instance_id.as_deref()
+                    != Some(proof.producer_instance_id.as_str())
+                || candidate.reference_root_causal_seq != Some(proof.root_causal_seq)
                 || proof.ws_hash != ws_hash
                 || proof.rest_hash != rest_hash
                 || candidate.inspection.outcome.view_version != Some(proof.candidate_view_version)
@@ -859,6 +869,9 @@ fn reference_evidence_manifest_matches(
     ) else {
         return false;
     };
+    let Some(archive) = asset_first.retired_archive.as_ref() else {
+        return false;
+    };
     let (Some(root_state), Some(tail_state)) = (
         evidence.lineage.root_state.as_ref(),
         evidence.lineage.tail_state.as_ref(),
@@ -916,10 +929,13 @@ fn reference_evidence_manifest_matches(
             .source
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    manifest.schema_version == 1
+    manifest.schema_version == 2
         && source_valid
         && manifest.gate_freshness_ms > 0
-        && manifest.verified_at_ms >= proof.convergence_checked_at_ms
+        && manifest.gate_first_read_at_ms >= gate_first.published_at_ms
+        && manifest.gate_second_read_at_ms >= gate_second.published_at_ms
+        && manifest.gate_second_read_at_ms >= manifest.gate_first_read_at_ms
+        && manifest.verified_at_ms >= manifest.gate_second_read_at_ms
         && decided_at_ms >= manifest.verified_at_ms
         && manifest.asset_first == manifest.asset_second
         && asset_first == asset_second
@@ -939,15 +955,24 @@ fn reference_evidence_manifest_matches(
         && gate_second.raw_gap_epoch == Some(proof.raw_gap_epoch)
         && gate_first.published_at_ms >= proof.convergence_checked_at_ms
         && gate_second.published_at_ms >= gate_first.published_at_ms
-        && gate_second.published_at_ms <= manifest.verified_at_ms
         && manifest
-            .verified_at_ms
+            .gate_first_read_at_ms
             .saturating_sub(gate_first.published_at_ms)
             <= manifest.gate_freshness_ms
         && manifest
-            .verified_at_ms
+            .gate_second_read_at_ms
             .saturating_sub(gate_second.published_at_ms)
             <= manifest.gate_freshness_ms
+        && archive.schema_version == 1
+        && archive.source == manifest.source
+        && archive.producer_instance_id == proof.producer_instance_id
+        && archive.archived_at_ms > 0
+        && archive.archived_at_ms == top.published_at_ms
+        && archive.archived_at_ms == snapshot.published_at_ms
+        && archive.archived_at_ms == evidence.published_at_ms
+        && archive.view_version == proof.evidence_view_version
+        && archive.root_causal_seq == proof.root_causal_seq
+        && valid_sha256_hex(&archive.payload_sha256)
         && top.schema_version == 2
         && snapshot.schema_version == 2
         && evidence.schema_version == 1
@@ -1034,6 +1059,13 @@ fn reference_evidence_manifest_matches(
 
 fn valid_sha1_hex(value: &str) -> bool {
     value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
@@ -1178,6 +1210,8 @@ mod tests {
             "outcome": outcome,
             "view_snapshot_trusted": true,
             "rest_book_trusted": true,
+            "view_reference_producer_instance_id": "producer-1",
+            "view_reference_root_causal_seq": 10,
             "view_top": {
                 "schema_version": 2,
                 "view_version": 42,
@@ -1353,6 +1387,15 @@ mod tests {
             },
         };
         let asset = ReferenceAssetRead {
+            retired_archive: Some(crate::reconciliation::ReferenceRetiredArchiveIdentity {
+                schema_version: 1,
+                source: "crypto-hourly".to_owned(),
+                producer_instance_id: "producer-1".to_owned(),
+                archived_at_ms: published_at_ms,
+                view_version: 44,
+                root_causal_seq: 10,
+                payload_sha256: "1".repeat(64),
+            }),
             top: Some(top),
             snapshot: Some(snapshot),
             evidence: Some(evidence),
@@ -1380,10 +1423,12 @@ mod tests {
             second_prefix_sha1: "1111111111111111111111111111111111111111".to_owned(),
         };
         let evidence_manifest = ReferenceForkEvidenceManifest {
-            schema_version: 1,
+            schema_version: 2,
             source: "crypto-hourly".to_owned(),
-            verified_at_ms: 3_001,
+            verified_at_ms: 3_004,
             gate_freshness_ms: 90_000,
+            gate_first_read_at_ms: 3_002,
+            gate_second_read_at_ms: 3_003,
             gate_first: serde_json::to_value(&gate).expect("gate serializes"),
             gate_second: serde_json::to_value(&gate).expect("gate serializes"),
             asset_first: serde_json::to_value(&asset).expect("asset serializes"),
@@ -1496,6 +1541,21 @@ mod tests {
         prefix.evidence_manifest.raw_index_prefix.first_prefix_sha1 =
             "2222222222222222222222222222222222222222".to_owned();
         assert_reference_proof_rejected(prefix);
+
+        let mut locator = reference_fork_proof();
+        locator.root_causal_seq = 9;
+        for asset in [
+            &mut locator.evidence_manifest.asset_first,
+            &mut locator.evidence_manifest.asset_second,
+        ] {
+            asset["retired_archive"]["root_causal_seq"] = json!(9);
+            asset["evidence"]["lineage"]["root_causal_seq"] = json!(9);
+        }
+        assert_reference_proof_rejected(locator);
+
+        let mut read_time = reference_fork_proof();
+        read_time.evidence_manifest.gate_first_read_at_ms = 0;
+        assert_reference_proof_rejected(read_time);
     }
 
     #[test]
@@ -1596,7 +1656,7 @@ mod tests {
         let terminal = tracker
             .record_reconciliation(
                 &candidate.candidate_id,
-                3_001,
+                4_002,
                 ReferenceForkStatus::Reconciled,
                 Vec::new(),
                 Some(reference_fork_proof()),
@@ -1604,7 +1664,7 @@ mod tests {
             .expect("valid proof closes candidate");
         let mut duplicate_terminal = terminal;
         duplicate_terminal.reconciliation_id.push_str(":duplicate");
-        duplicate_terminal.decided_at_ms = 3_002;
+        duplicate_terminal.decided_at_ms = 4_003;
         assert_eq!(
             tracker.apply_reconciliation(&duplicate_terminal),
             Err(ReferenceForkTrackError::AlreadyFinalized)
@@ -1697,7 +1757,7 @@ mod tests {
         tracker
             .record_reconciliation(
                 &candidate.candidate_id,
-                3_001,
+                4_002,
                 ReferenceForkStatus::Reconciled,
                 Vec::new(),
                 Some(reference_fork_proof()),
@@ -1746,7 +1806,7 @@ mod tests {
             ReferenceForkTracker::new(RUN_ID, 1_000).observe_validation(
                 &event,
                 &original_inspection,
-                2_001
+                2_001,
             ),
             Err(ReferenceForkTrackError::CandidateAssociationMismatch)
         );

@@ -8,14 +8,15 @@ use pm_core::types::recording::{RecordingKind, RecordingLine};
 use pm_core::types::rest::OrderBookResponse;
 use pm_core::types::{BookLevel, Price, Size};
 use pm_marketdata::{
-    asset_snapshot_key, asset_top_key, redis::REDIS_VIEW_SCHEMA_VERSION, source_catalog_key,
-    source_reference_evidence_health_key, AsyncJsonlRecorder, BackoffPolicy, BookSet,
-    DiscoveredMarket, HealthComponent, MarketSource, MarketWsProtocol, RecordingHook,
-    RedisAssetDelete, RedisAssetWrite, RedisCatalogDocument, RedisCatalogWrite, RedisEnqueueResult,
-    RedisHealthWrite, RedisPublishChange, RedisPublisher, RedisPublisherConfig,
-    RedisPublisherConfigError, RedisPublisherHandle, RedisReferenceEvidenceHealthWrite,
-    RedisReferenceEvidenceWrite, RedisRuntimeHealth, RedisViewClient, RedisViewError,
-    RedisViewFuture, ReferenceJournalHandle, SharedBookSet, SubscriptionDiff,
+    asset_lifecycle_key, asset_snapshot_key, asset_top_key, redis::REDIS_VIEW_SCHEMA_VERSION,
+    retired_reference_evidence_key, source_catalog_key, source_reference_evidence_health_key,
+    AsyncJsonlRecorder, BackoffPolicy, BookSet, DiscoveredMarket, HealthComponent, MarketSource,
+    MarketWsProtocol, RecordingHook, RedisAssetDelete, RedisAssetWrite, RedisCatalogDocument,
+    RedisCatalogWrite, RedisEnqueueResult, RedisEpochFuture, RedisHealthWrite, RedisPublishChange,
+    RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError, RedisPublisherHandle,
+    RedisReferenceEvidenceHealthWrite, RedisReferenceEvidenceWrite,
+    RedisRetiredReferenceEvidenceWrite, RedisRuntimeHealth, RedisSnapshotWrite, RedisViewClient,
+    RedisViewError, RedisViewFuture, ReferenceJournalHandle, SharedBookSet, SubscriptionDiff,
 };
 use pm_orderbook::{
     generate_orderbook_summary_hash, ApplyOutcome, BatchFinalizeOutcome, DirtyReason, SyncState,
@@ -146,6 +147,8 @@ fn test_config() -> RedisPublisherConfig {
         coalesce_window: Duration::from_millis(30),
         top_ttl: Duration::from_secs(3),
         snapshot_ttl: Duration::from_secs(3_600),
+        retired_reference_evidence_ttl: Duration::from_secs(86_400),
+        retired_reference_evidence_settle_delay: Duration::ZERO,
         health_ttl: Duration::from_secs(3),
         heartbeat_interval: Duration::from_secs(10),
         republish_interval: Duration::ZERO,
@@ -164,10 +167,13 @@ struct FakeRedisClient {
 #[derive(Debug)]
 struct FakeRedisState {
     available: bool,
+    fail_retired_reference_evidence: bool,
     asset_attempts: u64,
     health_attempts: u64,
     catalog_attempts: u64,
     reference_evidence_health_attempts: u64,
+    retired_reference_evidence_attempts: u64,
+    producer_epoch_attempts: u64,
     invalidations: u64,
     asset_writes: Vec<RedisAssetWrite>,
     asset_deletes: Vec<RedisAssetDelete>,
@@ -175,6 +181,33 @@ struct FakeRedisState {
     catalog_writes: Vec<RedisCatalogWrite>,
     reference_evidence_health_writes: Vec<RedisReferenceEvidenceHealthWrite>,
     snapshots: BTreeMap<String, String>,
+    retired_reference_evidence: BTreeMap<String, String>,
+    retired_reference_evidence_expiries: BTreeMap<String, u64>,
+    lifecycle: BTreeMap<String, (u64, u64, String)>,
+    producer_epoch_counter: u64,
+}
+
+fn fake_lifecycle_allows(
+    state: &FakeRedisState,
+    key: &str,
+    producer_epoch: u64,
+    revision: u64,
+    producer_instance_id: &str,
+    allow_takeover: bool,
+) -> Result<bool, RedisViewError> {
+    let Some((current_epoch, current_revision, current_producer)) = state.lifecycle.get(key) else {
+        return Ok(true);
+    };
+    if *current_epoch > producer_epoch {
+        return Ok(false);
+    }
+    if *current_epoch == producer_epoch {
+        if current_producer != producer_instance_id {
+            return Err(RedisViewError::new("fake producer epoch collision"));
+        }
+        return Ok(*current_revision <= revision);
+    }
+    Ok(allow_takeover)
 }
 
 impl FakeRedisClient {
@@ -182,10 +215,13 @@ impl FakeRedisClient {
         Self {
             state: Arc::new(Mutex::new(FakeRedisState {
                 available,
+                fail_retired_reference_evidence: false,
                 asset_attempts: 0,
                 health_attempts: 0,
                 catalog_attempts: 0,
                 reference_evidence_health_attempts: 0,
+                retired_reference_evidence_attempts: 0,
+                producer_epoch_attempts: 0,
                 invalidations: 0,
                 asset_writes: Vec::new(),
                 asset_deletes: Vec::new(),
@@ -193,6 +229,10 @@ impl FakeRedisClient {
                 catalog_writes: Vec::new(),
                 reference_evidence_health_writes: Vec::new(),
                 snapshots: BTreeMap::new(),
+                retired_reference_evidence: BTreeMap::new(),
+                retired_reference_evidence_expiries: BTreeMap::new(),
+                lifecycle: BTreeMap::new(),
+                producer_epoch_counter: 0,
             })),
             changed: Arc::new(Notify::new()),
         }
@@ -200,6 +240,11 @@ impl FakeRedisClient {
 
     fn set_available(&self, available: bool) {
         self.lock().available = available;
+        self.changed.notify_waiters();
+    }
+
+    fn fail_retired_reference_evidence(&self) {
+        self.lock().fail_retired_reference_evidence = true;
         self.changed.notify_waiters();
     }
 
@@ -254,6 +299,27 @@ impl FakeRedisClient {
 }
 
 impl RedisViewClient for FakeRedisClient {
+    fn claim_producer_epoch<'a>(
+        &'a self,
+        _source: &'a str,
+        _producer_instance_id: &'a str,
+    ) -> RedisEpochFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                state.producer_epoch_attempts = state.producer_epoch_attempts.saturating_add(1);
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else {
+                    state.producer_epoch_counter = state.producer_epoch_counter.saturating_add(1);
+                    Ok(state.producer_epoch_counter)
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
     fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
         Box::pin(async move {
             let result = {
@@ -261,7 +327,24 @@ impl RedisViewClient for FakeRedisClient {
                 state.asset_attempts = state.asset_attempts.saturating_add(1);
                 if !state.available {
                     Err(RedisViewError::new("fake Redis unavailable"))
+                } else if !fake_lifecycle_allows(
+                    &state,
+                    &write.lifecycle_key,
+                    write.producer_epoch,
+                    write.revision,
+                    &write.producer_instance_id,
+                    write.allow_producer_takeover,
+                )? {
+                    Ok(())
                 } else {
+                    state.lifecycle.insert(
+                        write.lifecycle_key.clone(),
+                        (
+                            write.producer_epoch,
+                            write.revision,
+                            write.producer_instance_id.clone(),
+                        ),
+                    );
                     state.asset_writes.push(write.clone());
                     if let Some(snapshot) = &write.snapshot {
                         state
@@ -282,9 +365,79 @@ impl RedisViewClient for FakeRedisClient {
                 let mut state = self.lock();
                 if !state.available {
                     Err(RedisViewError::new("fake Redis unavailable"))
+                } else if !fake_lifecycle_allows(
+                    &state,
+                    &delete.lifecycle_key,
+                    delete.producer_epoch,
+                    delete.revision,
+                    &delete.producer_instance_id,
+                    delete.allow_producer_takeover,
+                )? {
+                    Ok(())
                 } else {
+                    state.lifecycle.insert(
+                        delete.lifecycle_key.clone(),
+                        (
+                            delete.producer_epoch,
+                            delete.revision,
+                            delete.producer_instance_id.clone(),
+                        ),
+                    );
                     state.asset_deletes.push(delete.clone());
                     state.snapshots.remove(&delete.snapshot_key);
+                    Ok(())
+                }
+            };
+            self.changed.notify_waiters();
+            result
+        })
+    }
+
+    fn write_retired_reference_evidence<'a>(
+        &'a self,
+        write: &'a RedisRetiredReferenceEvidenceWrite,
+    ) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            let result = {
+                let mut state = self.lock();
+                state.retired_reference_evidence_attempts =
+                    state.retired_reference_evidence_attempts.saturating_add(1);
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or_default();
+                let expired = state
+                    .retired_reference_evidence_expiries
+                    .iter()
+                    .filter_map(|(key, expires_at_ms)| {
+                        (*expires_at_ms <= now_ms).then_some(key.clone())
+                    })
+                    .collect::<Vec<_>>();
+                for key in expired {
+                    state.retired_reference_evidence.remove(&key);
+                    state.retired_reference_evidence_expiries.remove(&key);
+                }
+                if !state.available {
+                    Err(RedisViewError::new("fake Redis unavailable"))
+                } else if state.fail_retired_reference_evidence {
+                    Err(RedisViewError::new("fake retired archive failure"))
+                } else if write.expires_at_ms <= now_ms {
+                    Ok(())
+                } else if state
+                    .retired_reference_evidence
+                    .get(&write.key)
+                    .is_some_and(|existing| existing != &write.json)
+                {
+                    Err(RedisViewError::new("fake retired archive collision"))
+                } else {
+                    state
+                        .retired_reference_evidence
+                        .entry(write.key.clone())
+                        .or_insert_with(|| write.json.clone());
+                    state
+                        .retired_reference_evidence_expiries
+                        .entry(write.key.clone())
+                        .or_insert(write.expires_at_ms);
                     Ok(())
                 }
             };
@@ -383,6 +536,8 @@ struct BlockingRedisClient {
     block_next_asset_delete: Arc<AtomicBool>,
     asset_delete_blocked: Arc<Notify>,
     release_asset_delete: Arc<Notify>,
+    block_next_retired_archive_after_commit: Arc<AtomicBool>,
+    retired_archive_blocked: Arc<Notify>,
 }
 
 impl BlockingRedisClient {
@@ -395,6 +550,8 @@ impl BlockingRedisClient {
             block_next_asset_delete: Arc::new(AtomicBool::new(false)),
             asset_delete_blocked: Arc::new(Notify::new()),
             release_asset_delete: Arc::new(Notify::new()),
+            block_next_retired_archive_after_commit: Arc::new(AtomicBool::new(false)),
+            retired_archive_blocked: Arc::new(Notify::new()),
         }
     }
 
@@ -425,9 +582,32 @@ impl BlockingRedisClient {
     fn release_asset_delete(&self) {
         self.release_asset_delete.notify_one();
     }
+
+    fn block_next_retired_archive_after_commit(&self) {
+        self.block_next_retired_archive_after_commit
+            .store(true, Ordering::Release);
+    }
+
+    async fn wait_until_retired_archive_is_blocked(&self) {
+        timeout(
+            Duration::from_secs(2),
+            self.retired_archive_blocked.notified(),
+        )
+        .await
+        .expect("publisher did not commit the blocked retired archive");
+    }
 }
 
 impl RedisViewClient for BlockingRedisClient {
+    fn claim_producer_epoch<'a>(
+        &'a self,
+        source: &'a str,
+        producer_instance_id: &'a str,
+    ) -> RedisEpochFuture<'a> {
+        self.inner
+            .claim_producer_epoch(source, producer_instance_id)
+    }
+
     fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
         Box::pin(async move {
             if self.block_next_asset_write.swap(false, Ordering::AcqRel) {
@@ -440,6 +620,23 @@ impl RedisViewClient for BlockingRedisClient {
 
     fn write_health<'a>(&'a self, writes: &'a [RedisHealthWrite]) -> RedisViewFuture<'a> {
         self.inner.write_health(writes)
+    }
+
+    fn write_retired_reference_evidence<'a>(
+        &'a self,
+        write: &'a RedisRetiredReferenceEvidenceWrite,
+    ) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            self.inner.write_retired_reference_evidence(write).await?;
+            if self
+                .block_next_retired_archive_after_commit
+                .swap(false, Ordering::AcqRel)
+            {
+                self.retired_archive_blocked.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
     }
 
     fn delete_asset<'a>(&'a self, delete: &'a RedisAssetDelete) -> RedisViewFuture<'a> {
@@ -544,7 +741,10 @@ async fn source_catalog_is_published_on_startup_and_full_resync() {
     fake.wait_until(|state| state.catalog_writes.len() > baseline)
         .await;
     assert!(handle.metrics().catalog_writes_succeeded >= 2);
-    shutdown(handle, task).await;
+    let report = shutdown(handle, task).await;
+    assert!(!report.drain_incomplete);
+    assert_eq!(report.pending_asset_intents, 0);
+    assert_eq!(report.pending_retired_archives, 0);
 }
 
 #[tokio::test]
@@ -576,6 +776,536 @@ async fn retired_asset_immediately_deletes_top_snapshot_and_reference_evidence()
         pm_marketdata::asset_reference_evidence_key(YES_ASSET)
     );
     shutdown(handle, task).await;
+}
+
+#[tokio::test]
+async fn retired_archive_create_exact_retry_collision_and_ttl_are_fail_closed() {
+    let fake = FakeRedisClient::new(true);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap())
+        .unwrap();
+    let write = RedisRetiredReferenceEvidenceWrite {
+        key: retired_reference_evidence_key(YES_ASSET, "producer-a", 17),
+        json: "{\"frozen\":true}".to_owned(),
+        expires_at_ms: now_ms + 86_400_000,
+    };
+
+    fake.write_retired_reference_evidence(&write).await.unwrap();
+    fake.write_retired_reference_evidence(&write).await.unwrap();
+    {
+        let state = fake.lock();
+        assert_eq!(state.retired_reference_evidence.len(), 1);
+        assert_eq!(state.retired_reference_evidence[&write.key], write.json);
+        assert_eq!(
+            state.retired_reference_evidence_expiries[&write.key],
+            write.expires_at_ms
+        );
+        assert_eq!(state.retired_reference_evidence_attempts, 2);
+    }
+
+    let collision = RedisRetiredReferenceEvidenceWrite {
+        json: "{\"frozen\":false}".to_owned(),
+        ..write.clone()
+    };
+    let error = fake
+        .write_retired_reference_evidence(&collision)
+        .await
+        .expect_err("same archive locator with different bytes must fail");
+    assert!(error.to_string().contains("collision"));
+    {
+        let state = fake.lock();
+        assert_eq!(state.retired_reference_evidence[&write.key], write.json);
+        assert_eq!(
+            state.retired_reference_evidence_expiries[&write.key],
+            write.expires_at_ms
+        );
+        assert_eq!(state.retired_reference_evidence_attempts, 3);
+    }
+
+    let expired = RedisRetiredReferenceEvidenceWrite {
+        key: retired_reference_evidence_key(YES_ASSET, "producer-a", 18),
+        json: "{\"expired\":true}".to_owned(),
+        expires_at_ms: now_ms,
+    };
+    fake.write_retired_reference_evidence(&expired)
+        .await
+        .expect("an expired frozen retry is a successful no-op");
+    assert!(!fake
+        .lock()
+        .retired_reference_evidence
+        .contains_key(&expired.key));
+}
+
+#[tokio::test]
+async fn producer_epoch_and_revision_fence_reject_old_late_write_and_delete() {
+    let fake = FakeRedisClient::new(true);
+    let lifecycle_key = asset_lifecycle_key(YES_ASSET);
+    let snapshot_key = asset_snapshot_key(YES_ASSET);
+    let reference_evidence_key = pm_marketdata::asset_reference_evidence_key(YES_ASSET);
+    let write = |producer: &str,
+                 producer_epoch: u64,
+                 revision: u64,
+                 allow_producer_takeover: bool,
+                 snapshot_json: &str| RedisAssetWrite {
+        lifecycle_key: lifecycle_key.clone(),
+        producer_instance_id: producer.to_owned(),
+        producer_epoch,
+        revision,
+        allow_producer_takeover,
+        top_key: asset_top_key(YES_ASSET),
+        top_json: format!("{{\"producer\":\"{producer}\"}}"),
+        top_ttl_seconds: Some(180),
+        snapshot_key: snapshot_key.clone(),
+        snapshot: Some(RedisSnapshotWrite {
+            key: snapshot_key.clone(),
+            json: snapshot_json.to_owned(),
+            ttl_seconds: 3_600,
+        }),
+        reference_evidence: RedisReferenceEvidenceWrite::Delete {
+            key: reference_evidence_key.clone(),
+        },
+    };
+
+    fake.write_asset(&write("producer-a", 1, 10, true, "snapshot-a"))
+        .await
+        .unwrap();
+    fake.write_asset(&write("producer-b", 2, 1, true, "snapshot-b"))
+        .await
+        .unwrap();
+    fake.write_asset(&write("producer-a", 1, u64::MAX, false, "late-a"))
+        .await
+        .unwrap();
+    fake.delete_asset(&RedisAssetDelete {
+        lifecycle_key: lifecycle_key.clone(),
+        producer_instance_id: "producer-a".to_owned(),
+        producer_epoch: 1,
+        revision: u64::MAX,
+        allow_producer_takeover: false,
+        lifecycle_ttl_seconds: 86_400,
+        top_key: asset_top_key(YES_ASSET),
+        snapshot_key: snapshot_key.clone(),
+        reference_evidence_key,
+    })
+    .await
+    .unwrap();
+
+    let state = fake.lock();
+    assert_eq!(state.snapshots[&snapshot_key], "snapshot-b");
+    assert_eq!(state.lifecycle[&lifecycle_key].0, 2);
+    assert_eq!(state.lifecycle[&lifecycle_key].2, "producer-b");
+    assert!(state.asset_deletes.is_empty());
+    assert_eq!(state.asset_writes.len(), 2);
+}
+
+#[tokio::test]
+async fn retirement_archive_waits_for_settle_and_raw_drain_then_retries_exact_frozen_bytes() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-retired-archive-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        32,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let raw_status = recorder.status();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, raw_status.clone())
+            .await
+            .unwrap();
+
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let mut payload = serde_json::to_value(signed_snapshot(YES_ASSET, "100", "0.4")).unwrap();
+    payload
+        .as_object_mut()
+        .unwrap()
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let blocking = BlockingRedisClient::new();
+    let fake = blocking.inner.clone();
+    let mut config = test_config();
+    config.coalesce_window = Duration::ZERO;
+    config.retired_reference_evidence_settle_delay = Duration::from_millis(80);
+    config.operation_timeout = Duration::from_millis(60);
+    let (handle, task) =
+        RedisPublisher::spawn(blocking.clone(), books, config).expect("publisher starts");
+    protocol.set_redis_publisher(handle.clone());
+    fake.wait_until(|state| {
+        state.asset_writes.iter().any(|write| {
+            write.top_key == asset_top_key(YES_ASSET)
+                && matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+        })
+    })
+    .await;
+
+    let ingress = raw_status.ingress_guard();
+    blocking.block_next_retired_archive_after_commit();
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    fake.wait_until(|state| {
+        state
+            .asset_deletes
+            .iter()
+            .any(|delete| delete.top_key == asset_top_key(YES_ASSET))
+    })
+    .await;
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        fake.lock().retired_reference_evidence.is_empty(),
+        "settle expiration alone cannot archive while raw ingress remains in flight"
+    );
+
+    let failure_baseline = handle.metrics().publish_failures;
+    drop(ingress);
+    blocking.wait_until_retired_archive_is_blocked().await;
+    wait_for_metric(&handle, |metrics| {
+        metrics.publish_failures > failure_baseline
+    })
+    .await;
+    fake.wait_until(|state| state.retired_reference_evidence_attempts >= 2)
+        .await;
+
+    let (archive_key, archive_json, archive_expires_at_ms) = {
+        let state = fake.lock();
+        assert_eq!(state.retired_reference_evidence.len(), 1);
+        let (key, json) = state.retired_reference_evidence.first_key_value().unwrap();
+        (
+            key.clone(),
+            json.clone(),
+            state.retired_reference_evidence_expiries[key],
+        )
+    };
+    let archive: Value = serde_json::from_str(&archive_json).unwrap();
+    let root_causal_seq = archive["root_causal_seq"].as_u64().unwrap();
+    assert_eq!(
+        archive_key,
+        retired_reference_evidence_key(YES_ASSET, "test-marketdata-1", root_causal_seq)
+    );
+    assert_eq!(
+        archive_expires_at_ms,
+        archive["archived_at_ms"].as_u64().unwrap() + 86_400_000
+    );
+    assert_eq!(archive["source"], "test-source");
+    assert_eq!(archive["producer_instance_id"], "test-marketdata-1");
+    let evidence: Value = serde_json::from_str(
+        archive["reference_evidence_json"]
+            .as_str()
+            .expect("embedded evidence JSON"),
+    )
+    .unwrap();
+    let boundary_causal_seq = evidence["journal"]["accepted_causal_seq"].as_u64().unwrap();
+    assert_eq!(
+        evidence["journal"]["persisted_causal_seq"],
+        boundary_causal_seq
+    );
+    assert_eq!(
+        evidence["journal"]["raw"]["accepted_record_id"],
+        evidence["journal"]["raw"]["persisted_record_id"]
+    );
+    assert_eq!(
+        evidence["journal"]["raw"]["ingress_started_seq"],
+        evidence["journal"]["raw"]["ingress_completed_seq"]
+    );
+    assert_eq!(
+        archive["archived_at_ms"], evidence["published_at_ms"],
+        "outer archive and frozen evidence share one publication time"
+    );
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if journal.checkpoint().persisted_causal_seq > boundary_causal_seq {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("retirement barrier must eventually persist after the frozen boundary");
+
+    drop(protocol);
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+
+    let journal_text = tokio::fs::read_to_string(&journal_path).await.unwrap();
+    let retirement_barrier = journal_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record["barrier_reason"] == "asset_retired")
+        .expect("retirement barrier must be persisted for audit");
+    assert!(
+        retirement_barrier["causal_seq"].as_u64().unwrap() > boundary_causal_seq,
+        "archive journal checkpoint must end immediately before retirement authority is revoked"
+    );
+
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn publisher_shutdown_drains_nonzero_settle_archive_while_evidence_writers_are_alive() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-shutdown-retired-archive-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        32,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let raw_status = recorder.status();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, raw_status.clone())
+            .await
+            .unwrap();
+
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let mut payload = serde_json::to_value(signed_snapshot(YES_ASSET, "100", "0.4")).unwrap();
+    payload
+        .as_object_mut()
+        .unwrap()
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::ZERO;
+    config.retired_reference_evidence_settle_delay = Duration::from_millis(120);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+    protocol.set_redis_publisher(handle.clone());
+    fake.wait_until(|state| {
+        state.asset_writes.iter().any(|write| {
+            write.top_key == asset_top_key(YES_ASSET)
+                && matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+        })
+    })
+    .await;
+
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    drop(protocol);
+    assert!(
+        fake.lock().retired_reference_evidence.is_empty(),
+        "the nonzero settle interval must still be pending at immediate shutdown"
+    );
+
+    let report = shutdown(handle, task).await;
+    assert!(!report.drain_incomplete);
+    assert_eq!(report.pending_asset_intents, 0);
+    assert_eq!(report.pending_retired_archives, 0);
+    assert!(
+        raw_status.checkpoint().writer_alive,
+        "the retained recorder sender must keep the raw writer alive through publisher drain"
+    );
+    assert!(
+        journal.checkpoint().writer_alive,
+        "the journal writer must remain alive through publisher drain"
+    );
+    let archive_json = fake
+        .lock()
+        .retired_reference_evidence
+        .values()
+        .next()
+        .cloned()
+        .expect("shutdown drain must publish the settled retirement archive");
+    let archive: Value = serde_json::from_str(&archive_json).unwrap();
+    let evidence: Value = serde_json::from_str(
+        archive["reference_evidence_json"]
+            .as_str()
+            .expect("embedded evidence JSON"),
+    )
+    .unwrap();
+    assert_eq!(evidence["journal"]["writer_alive"], true);
+    assert_eq!(evidence["journal"]["raw"]["writer_alive"], true);
+
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_retirement_archive_makes_bounded_shutdown_drain_fail_closed() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "pm-redis-failed-shutdown-archive-{}-{unique}",
+        std::process::id()
+    ));
+    let raw_path = base.with_extension("jsonl");
+    let journal_path = base.with_extension("causal.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        32,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, recorder.status())
+            .await
+            .unwrap();
+
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let mut payload = serde_json::to_value(signed_snapshot(YES_ASSET, "100", "0.4")).unwrap();
+    payload
+        .as_object_mut()
+        .unwrap()
+        .insert("event_type".to_owned(), Value::String("book".to_owned()));
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::ZERO;
+    config.retired_reference_evidence_settle_delay = Duration::from_millis(120);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books, config).unwrap();
+    protocol.set_redis_publisher(handle.clone());
+    fake.wait_until(|state| {
+        state.asset_writes.iter().any(|write| {
+            write.top_key == asset_top_key(YES_ASSET)
+                && matches!(
+                    write.reference_evidence,
+                    RedisReferenceEvidenceWrite::Set { .. }
+                )
+        })
+    })
+    .await;
+
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    fake.wait_until(|state| {
+        state
+            .asset_deletes
+            .iter()
+            .any(|delete| delete.top_key == asset_top_key(YES_ASSET))
+    })
+    .await;
+    fake.fail_retired_reference_evidence();
+    drop(protocol);
+
+    let report = shutdown(handle, task).await;
+    assert!(report.drain_incomplete);
+    assert_eq!(report.pending_retired_archives, 1);
+    assert!(report.metrics.publish_failures >= 1);
+    assert!(
+        fake.lock().retired_reference_evidence.is_empty(),
+        "a failed archive cannot be reported as drained"
+    );
+
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let index_path = raw_path.with_file_name(format!(
+        "{}.index.jsonl",
+        raw_path.file_name().unwrap().to_string_lossy()
+    ));
+    tokio::fs::remove_file(raw_path).await.unwrap();
+    tokio::fs::remove_file(index_path).await.unwrap();
+    tokio::fs::remove_file(journal_path).await.unwrap();
 }
 
 #[tokio::test]
@@ -764,6 +1494,7 @@ async fn equal_cutoff_lineage_materializes_and_validates_reference_stale() {
         StaticValidatorRedis(RedisViewPayload {
             top_json: Some(write.top_json),
             snapshot_json: Some(snapshot_json),
+            reference_evidence_json: None,
         }),
         StaticValidatorRest(after_first.clone()),
         ValidatorConfig {
@@ -947,6 +1678,7 @@ async fn derived_prefix_deadline_survives_heartbeat_and_gates_validator_classifi
         StaticValidatorRedis(RedisViewPayload {
             top_json: Some(heartbeat.top_json.clone()),
             snapshot_json: Some(heartbeat_snapshot_json.clone()),
+            reference_evidence_json: None,
         }),
         StaticValidatorRest(after_first.clone()),
         validator_config,
@@ -964,6 +1696,7 @@ async fn derived_prefix_deadline_survives_heartbeat_and_gates_validator_classifi
         StaticValidatorRedis(RedisViewPayload {
             top_json: Some(heartbeat.top_json),
             snapshot_json: Some(heartbeat_snapshot_json),
+            reference_evidence_json: None,
         }),
         StaticValidatorRest(after_first),
         validator_config,
@@ -1370,7 +2103,7 @@ async fn redis_outage_does_not_block_or_change_book_application() {
     let fake = FakeRedisClient::new(false);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), test_config()).unwrap();
 
-    fake.wait_until(|state| state.reference_evidence_health_attempts >= 1)
+    fake.wait_until(|state| state.producer_epoch_attempts >= 1)
         .await;
     let outcome = install_verified_snapshot(&books, YES_ASSET, "100", "0.4");
     assert!(matches!(
@@ -1403,7 +2136,7 @@ async fn redis_recovery_republishes_every_asset_before_marking_recovered() {
     let fake = FakeRedisClient::new(false);
     let (handle, task) = RedisPublisher::spawn(fake.clone(), books, test_config()).unwrap();
 
-    fake.wait_until(|state| state.reference_evidence_health_attempts >= 1)
+    fake.wait_until(|state| state.producer_epoch_attempts >= 1)
         .await;
     wait_for_metric(&handle, |metrics| metrics.publish_failures >= 1).await;
     fake.set_available(true);
@@ -1565,6 +2298,39 @@ async fn redis_recovery_does_not_delete_readded_asset_with_stale_retirement_inte
         assert!(
             state.asset_deletes.is_empty(),
             "stale retirement must not delete the re-added top/snapshot/evidence keys"
+        );
+    }
+
+    fake.wait_until(|state| state.retired_reference_evidence.len() == 1)
+        .await;
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    fake.wait_until(|state| state.retired_reference_evidence.len() == 2)
+        .await;
+    {
+        let state = fake.lock();
+        let mut roots = BTreeSet::new();
+        for (key, json) in &state.retired_reference_evidence {
+            let archive: Value = serde_json::from_str(json).unwrap();
+            let root = archive["root_causal_seq"].as_u64().unwrap();
+            roots.insert(root);
+            assert_eq!(
+                key,
+                &retired_reference_evidence_key(YES_ASSET, "test-marketdata-1", root)
+            );
+            assert_eq!(
+                state.retired_reference_evidence_expiries[key],
+                archive["archived_at_ms"].as_u64().unwrap() + 86_400_000
+            );
+        }
+        assert_eq!(
+            roots.len(),
+            2,
+            "same producer re-add generations must retain distinct root-scoped archives"
         );
     }
 
@@ -2392,17 +3158,189 @@ async fn optional_real_redis_pipeline_smoke_test() {
         .expect("PM_TEST_REDIS_URL must point to the disposable integration Redis");
     let client =
         pm_marketdata::RedisMaterializedViewClient::from_url(&url).expect("Redis URL must parse");
-    let write = RedisAssetWrite {
-        top_key: "pm:v2:{asset:integration-test}:top".to_owned(),
-        top_json: r#"{"schema_version":2,"sync_state":"Dirty"}"#.to_owned(),
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let asset_id = format!("integration-test-{}-{unique}", std::process::id());
+    let lifecycle_key = asset_lifecycle_key(&asset_id);
+    let top_key = asset_top_key(&asset_id);
+    let snapshot_key = asset_snapshot_key(&asset_id);
+    let evidence_key = pm_marketdata::asset_reference_evidence_key(&asset_id);
+    let producer_a = format!("integration-producer-a-{unique}");
+    let producer_b = format!("integration-producer-b-{unique}");
+    let epoch_a = client
+        .claim_producer_epoch("integration-test", &producer_a)
+        .await
+        .unwrap();
+    let epoch_b = client
+        .claim_producer_epoch("integration-test", &producer_b)
+        .await
+        .unwrap();
+    assert!(epoch_b > epoch_a);
+    let write = |producer: &str, epoch: u64, revision: u64, json: &str| RedisAssetWrite {
+        lifecycle_key: lifecycle_key.clone(),
+        producer_instance_id: producer.to_owned(),
+        producer_epoch: epoch,
+        revision,
+        allow_producer_takeover: true,
+        top_key: top_key.clone(),
+        top_json: json.to_owned(),
         top_ttl_seconds: Some(180),
+        snapshot_key: snapshot_key.clone(),
         snapshot: None,
         reference_evidence: RedisReferenceEvidenceWrite::Delete {
-            key: pm_marketdata::asset_reference_evidence_key("integration-test"),
+            key: evidence_key.clone(),
         },
     };
     client
-        .write_asset(&write)
+        .write_asset(&write(&producer_a, epoch_a, 10, r#"{"producer":"a"}"#))
         .await
-        .expect("real Redis top pipeline must succeed");
+        .expect("first producer write succeeds");
+    client
+        .write_asset(&write(&producer_b, epoch_b, 1, r#"{"producer":"b"}"#))
+        .await
+        .expect("new producer full-resync takeover succeeds");
+    client
+        .delete_asset(&RedisAssetDelete {
+            lifecycle_key: lifecycle_key.clone(),
+            producer_instance_id: producer_a,
+            producer_epoch: epoch_a,
+            revision: u64::MAX,
+            allow_producer_takeover: false,
+            lifecycle_ttl_seconds: 86_400,
+            top_key: top_key.clone(),
+            snapshot_key: snapshot_key.clone(),
+            reference_evidence_key: evidence_key.clone(),
+        })
+        .await
+        .expect("old late delete is a successful no-op");
+
+    let archive = RedisRetiredReferenceEvidenceWrite {
+        key: retired_reference_evidence_key(&asset_id, &producer_b, 17),
+        json: r#"{"frozen":"exact"}"#.to_owned(),
+        expires_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap())
+            .unwrap()
+            + 60_000,
+    };
+    client
+        .write_retired_reference_evidence(&archive)
+        .await
+        .unwrap();
+    client
+        .write_retired_reference_evidence(&archive)
+        .await
+        .expect("exact retry is idempotent");
+    let collision = RedisRetiredReferenceEvidenceWrite {
+        json: r#"{"frozen":"different"}"#.to_owned(),
+        ..archive.clone()
+    };
+    assert!(client
+        .write_retired_reference_evidence(&collision)
+        .await
+        .is_err());
+
+    let raw_client = redis::Client::open(url).unwrap();
+    let mut connection = raw_client.get_multiplexed_async_connection().await.unwrap();
+    let retained_top: Option<String> = redis::cmd("GET")
+        .arg(&top_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(retained_top.as_deref(), Some(r#"{"producer":"b"}"#));
+    let live_lifecycle_pttl: i64 = redis::cmd("PTTL")
+        .arg(&lifecycle_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        live_lifecycle_pttl, -1,
+        "a live lifecycle fence must be persistent"
+    );
+
+    client
+        .delete_asset(&RedisAssetDelete {
+            lifecycle_key: lifecycle_key.clone(),
+            producer_instance_id: producer_b.clone(),
+            producer_epoch: epoch_b,
+            revision: 2,
+            allow_producer_takeover: false,
+            lifecycle_ttl_seconds: 86_400,
+            top_key: top_key.clone(),
+            snapshot_key: snapshot_key.clone(),
+            reference_evidence_key: evidence_key.clone(),
+        })
+        .await
+        .expect("current producer tombstone succeeds");
+    let retired_lifecycle_pttl: i64 = redis::cmd("PTTL")
+        .arg(&lifecycle_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert!(
+        retired_lifecycle_pttl > 0 && retired_lifecycle_pttl <= 86_400_000,
+        "a retirement lifecycle fence must retain the configured TTL"
+    );
+    client
+        .write_asset(&write(
+            &producer_b,
+            epoch_b,
+            3,
+            r#"{"producer":"b-readded"}"#,
+        ))
+        .await
+        .expect("same producer re-add clears the tombstone TTL");
+    let readded_lifecycle_pttl: i64 = redis::cmd("PTTL")
+        .arg(&lifecycle_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        readded_lifecycle_pttl, -1,
+        "a live re-add must replace the expiring tombstone with a persistent fence"
+    );
+    let archive_ttl: i64 = redis::cmd("TTL")
+        .arg(&archive.key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert!(archive_ttl > 0 && archive_ttl <= 60);
+    let short_archive = RedisRetiredReferenceEvidenceWrite {
+        key: retired_reference_evidence_key(&asset_id, &producer_b, 18),
+        json: r#"{"frozen":"short"}"#.to_owned(),
+        expires_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap())
+            .unwrap()
+            + 100,
+    };
+    client
+        .write_retired_reference_evidence(&short_archive)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(150)).await;
+    client
+        .write_retired_reference_evidence(&short_archive)
+        .await
+        .expect("expired retry is refused without transport failure");
+    let expired_value: Option<String> = redis::cmd("GET")
+        .arg(&short_archive.key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(expired_value, None, "expired archive must not be recreated");
+    let _: usize = redis::cmd("DEL")
+        .arg(&[
+            &lifecycle_key,
+            &top_key,
+            &snapshot_key,
+            &evidence_key,
+            &archive.key,
+            &short_archive.key,
+        ])
+        .query_async(&mut connection)
+        .await
+        .unwrap();
 }

@@ -7,9 +7,9 @@ use thiserror::Error;
 use crate::discovery::{DiscoveredMarket, SubscriptionDiff, SubscriptionSet};
 use crate::reference_evidence::{
     ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
-    ReferenceIngressFence, ReferenceJournalHandle, ReferenceJournalRecord,
-    ReferenceLineageDescriptor, ReferenceLineageStatus, ReferenceMutationSource,
-    ReferenceTransition, REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceJournalHandle,
+    ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
+    ReferenceMutationSource, ReferenceTransition, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 
 /// A validated change to the asset ids represented by a [`BookSet`].
@@ -19,6 +19,54 @@ pub struct BookSetUpdate {
     pub removed_assets: Vec<String>,
     /// Asset ids newly added to the desired subscription.
     pub added_assets: Vec<String>,
+}
+
+/// Frozen pre-retirement book authority retained only long enough to publish an immutable
+/// reference-proof archive. It is never reinserted into the live catalog or book set.
+#[derive(Clone, Debug)]
+pub(crate) struct RetiredReferenceAsset {
+    pub(crate) book: OrderBook,
+    lineage: ReferenceLineageDescriptor,
+    global_invalidation_epoch: u64,
+    journal: ReferenceJournalHandle,
+    retirement_boundary: ReferenceJournalCheckpoint,
+}
+
+impl RetiredReferenceAsset {
+    pub(crate) fn root_causal_seq(&self) -> Option<u64> {
+        self.lineage.root_causal_seq
+    }
+
+    /// Captures a fresh ingress/checkpoint fence around the frozen pre-retirement lineage.
+    ///
+    /// The journal handle remains live after catalog retirement, so a publisher retry can wait
+    /// for accepted raw/journal records to become durable without reviving the retired book.
+    pub(crate) fn fenced_reference_evidence(
+        &self,
+        fence_started_at_ms: u64,
+    ) -> ReferenceAssetEvidence {
+        let current = self.journal.checkpoint();
+        let mut checkpoint = self.retirement_boundary.clone();
+        checkpoint.persisted_causal_seq = current
+            .persisted_causal_seq
+            .min(checkpoint.accepted_causal_seq);
+        checkpoint.writer_alive = current.writer_alive;
+        checkpoint.raw = current.raw.clone();
+        let boundary_is_durable = checkpoint.persisted_causal_seq == checkpoint.accepted_causal_seq
+            && current.raw.persisted_record_id == current.raw.accepted_record_id
+            && current.raw.ingress_completed_seq == current.raw.ingress_started_seq
+            && checkpoint.raw.gap_epoch == self.retirement_boundary.raw.gap_epoch;
+        let ingress_fence = boundary_is_durable.then_some(ReferenceIngressFence {
+            started_at_ms: fence_started_at_ms,
+            ingress_seq: current.raw.ingress_started_seq,
+        });
+        ReferenceAssetEvidence {
+            global_invalidation_epoch: self.global_invalidation_epoch,
+            lineage: self.lineage.clone(),
+            journal: checkpoint,
+            ingress_fence,
+        }
+    }
 }
 
 impl BookSetUpdate {
@@ -677,6 +725,16 @@ impl BookSet {
         &mut self,
         diff: &SubscriptionDiff,
     ) -> Result<BookSetUpdate, BookSetError> {
+        self.apply_subscription_diff_with_retired_evidence(diff)
+            .map(|(update, _)| update)
+    }
+
+    /// Applies a subscription diff and returns frozen proof authority for every removed asset.
+    /// Live callers hand these snapshots to the Redis publisher before dropping the last handle.
+    pub(crate) fn apply_subscription_diff_with_retired_evidence(
+        &mut self,
+        diff: &SubscriptionDiff,
+    ) -> Result<(BookSetUpdate, BTreeMap<String, RetiredReferenceAsset>), BookSetError> {
         let mut next_markets = self.markets.clone();
 
         for market in &diff.removed {
@@ -732,6 +790,30 @@ impl BookSet {
                     .map(|book| (asset_id.clone(), ReferenceBookState::capture(book)))
             })
             .collect::<BTreeMap<_, _>>();
+        let retired_reference_assets = self
+            .reference_evidence
+            .journal
+            .as_ref()
+            .map(|journal| {
+                removed_assets
+                    .iter()
+                    .filter_map(|asset_id| {
+                        Some((
+                            asset_id.clone(),
+                            RetiredReferenceAsset {
+                                book: self.books.get(asset_id)?.clone(),
+                                lineage: self.reference_evidence.lineages.get(asset_id)?.clone(),
+                                global_invalidation_epoch: self
+                                    .reference_evidence
+                                    .global_invalidation_epoch,
+                                journal: journal.clone(),
+                                retirement_boundary: journal.checkpoint(),
+                            },
+                        ))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
         self.mark_assets_dirty(&removed_assets, DirtyReason::Disconnected);
 
         if let Some(journal) = self.reference_evidence.journal.clone() {
@@ -776,9 +858,12 @@ impl BookSet {
         // Retained books came from the pre-update collection. Assign only after every validation
         // above has succeeded, so a malformed diff cannot partially mutate the live set.
         std::mem::swap(self, &mut next);
-        Ok(BookSetUpdate {
-            removed_assets,
-            added_assets,
-        })
+        Ok((
+            BookSetUpdate {
+                removed_assets,
+                added_assets,
+            },
+            retired_reference_assets,
+        ))
     }
 }

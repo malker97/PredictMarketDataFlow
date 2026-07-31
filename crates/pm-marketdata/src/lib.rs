@@ -40,17 +40,18 @@ pub use recording_retention::{
     RetentionMode, RetentionReport, RECORDING_EPOCH_SCHEMA_VERSION,
 };
 pub use redis::{
-    asset_reference_evidence_key, asset_snapshot_key, asset_top_key, runtime_health_key,
-    source_catalog_key, source_reference_evidence_health_key, HealthComponent, RedisAssetDelete,
-    RedisAssetWrite, RedisCatalogDocument, RedisCatalogMarket, RedisCatalogOutcome,
-    RedisCatalogWrite, RedisEnqueueResult, RedisHealthWrite, RedisMaterializedViewClient,
+    asset_lifecycle_key, asset_reference_evidence_key, asset_snapshot_key, asset_top_key,
+    retired_reference_evidence_key, runtime_health_key, source_catalog_key,
+    source_reference_evidence_health_key, HealthComponent, RedisAssetDelete, RedisAssetWrite,
+    RedisCatalogDocument, RedisCatalogMarket, RedisCatalogOutcome, RedisCatalogWrite,
+    RedisEnqueueResult, RedisEpochFuture, RedisHealthWrite, RedisMaterializedViewClient,
     RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
     RedisPublisherHandle, RedisPublisherMetrics, RedisPublisherReport, RedisRecoveryToken,
     RedisReferenceEvidenceDocument, RedisReferenceEvidenceHealthDocument,
     RedisReferenceEvidenceHealthState, RedisReferenceEvidenceHealthWrite,
-    RedisReferenceEvidenceWrite, RedisRuntimeHealth, RedisSnapshotDocument, RedisSnapshotWrite,
-    RedisSyncReason, RedisSyncState, RedisTopDocument, RedisViewClient, RedisViewError,
-    RedisViewFuture,
+    RedisReferenceEvidenceWrite, RedisRetiredReferenceEvidenceWrite, RedisRuntimeHealth,
+    RedisSnapshotDocument, RedisSnapshotWrite, RedisSyncReason, RedisSyncState, RedisTopDocument,
+    RedisViewClient, RedisViewError, RedisViewFuture,
 };
 pub use reference_evidence::{
     new_evidence_run_id, RawIngressGuard, RawRecordingCheckpoint, RawRecordingReceipt,

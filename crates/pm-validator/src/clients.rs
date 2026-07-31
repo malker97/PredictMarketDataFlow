@@ -25,6 +25,8 @@ pub fn asset_snapshot_key(asset_id: &str) -> String {
 pub struct RedisViewPayload {
     pub top_json: Option<String>,
     pub snapshot_json: Option<String>,
+    /// Reference evidence read in the same Redis MGET/hash slot as top and snapshot.
+    pub reference_evidence_json: Option<String>,
 }
 
 /// Error isolated from redis-rs so fakes do not depend on its error type.
@@ -128,12 +130,19 @@ impl RedisViewReaderClient {
     async fn read_view_inner(&self, asset_id: &str) -> Result<RedisViewPayload, RedisReadError> {
         let top_key = asset_top_key(asset_id);
         let snapshot_key = asset_snapshot_key(asset_id);
+        let reference_evidence_key = crate::evidence_io::asset_reference_evidence_key(asset_id);
         let mut command = redis::cmd("MGET");
-        command.arg(&[top_key.as_str(), snapshot_key.as_str()]);
-        let (top_json, snapshot_json) = self.query_read(&mut command, "MGET view").await?;
+        command.arg(&[
+            top_key.as_str(),
+            snapshot_key.as_str(),
+            reference_evidence_key.as_str(),
+        ]);
+        let (top_json, snapshot_json, reference_evidence_json) =
+            self.query_read(&mut command, "MGET view").await?;
         Ok(RedisViewPayload {
             top_json,
             snapshot_json,
+            reference_evidence_json,
         })
     }
 }

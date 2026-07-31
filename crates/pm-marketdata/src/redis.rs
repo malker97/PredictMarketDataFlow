@@ -26,7 +26,7 @@ use crate::reference_evidence::{
     ReferenceAssetEvidence, ReferenceBookState, ReferenceIngressFence, ReferenceJournalCheckpoint,
     ReferenceLineageDescriptor, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
-use crate::ws::SharedBookSet;
+use crate::ws::{RetiredReferenceAsset, SharedBookSet};
 
 /// Schema version embedded in every v2 JSON materialized view.
 pub const REDIS_VIEW_SCHEMA_VERSION: u8 = 2;
@@ -47,6 +47,24 @@ pub fn asset_snapshot_key(asset_id: &str) -> String {
 #[must_use]
 pub fn asset_reference_evidence_key(asset_id: &str) -> String {
     format!("pm:v2:{{asset:{asset_id}}}:reference-evidence")
+}
+
+/// Redis-side monotonic lifecycle fence for one asset's live materialized keys.
+#[must_use]
+pub fn asset_lifecycle_key(asset_id: &str) -> String {
+    format!("pm:v2:{{asset:{asset_id}}}:lifecycle-revision")
+}
+
+/// Redis key for one producer's immutable, bounded-TTL retired proof bundle.
+#[must_use]
+pub fn retired_reference_evidence_key(
+    asset_id: &str,
+    producer_instance_id: &str,
+    root_causal_seq: u64,
+) -> String {
+    format!(
+        "pm:v2:{{asset:{asset_id}}}:retired-reference-evidence:{producer_instance_id}:{root_causal_seq}"
+    )
 }
 
 /// Redis gate that every evidence consumer must read before and after per-asset proof material.
@@ -343,6 +361,13 @@ pub enum RedisReferenceEvidenceWrite {
 /// One atomic per-asset Redis write request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisAssetWrite {
+    /// Monotonic server-side lifecycle fence in the same hash slot as every live key.
+    pub lifecycle_key: String,
+    pub producer_instance_id: String,
+    pub producer_epoch: u64,
+    pub revision: u64,
+    /// Full-resync writes may claim the lifecycle key from a prior producer.
+    pub allow_producer_takeover: bool,
     /// Top-of-book key.
     pub top_key: String,
     /// Compact serialized [`RedisTopDocument`].
@@ -350,6 +375,7 @@ pub struct RedisAssetWrite {
     /// Top-document lifetime in whole seconds; `None` preserves a persistent key.
     pub top_ttl_seconds: Option<u64>,
     /// Present only when the source book is Synced.
+    pub snapshot_key: String,
     pub snapshot: Option<RedisSnapshotWrite>,
     /// SET for a complete persisted lineage, otherwise DEL to prevent stale proof reuse.
     pub reference_evidence: RedisReferenceEvidenceWrite,
@@ -358,9 +384,37 @@ pub struct RedisAssetWrite {
 /// Explicit tombstone for a catalog-retired asset; all keys share one Redis hash slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisAssetDelete {
+    pub lifecycle_key: String,
+    pub producer_instance_id: String,
+    pub producer_epoch: u64,
+    pub revision: u64,
+    pub allow_producer_takeover: bool,
+    pub lifecycle_ttl_seconds: u64,
     pub top_key: String,
     pub snapshot_key: String,
     pub reference_evidence_key: String,
+}
+
+/// Immutable archive write issued after the retired asset's live tombstone and settle delay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedisRetiredReferenceEvidenceWrite {
+    pub key: String,
+    pub json: String,
+    /// Absolute Unix-millisecond expiry frozen with the archive bytes.
+    pub expires_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct RedisRetiredReferenceEvidenceDocument {
+    schema_version: u8,
+    source: String,
+    producer_instance_id: String,
+    archived_at_ms: u64,
+    view_version: u64,
+    root_causal_seq: u64,
+    top_json: String,
+    snapshot_json: String,
+    reference_evidence_json: String,
 }
 
 /// One legacy-compatible health hash update.
@@ -394,15 +448,33 @@ impl RedisViewError {
 /// Boxed asynchronous result used by [`RedisViewClient`].
 pub type RedisViewFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), RedisViewError>> + Send + 'a>>;
+/// Boxed producer-epoch claim used to fence commands across process restarts.
+pub type RedisEpochFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<u64, RedisViewError>> + Send + 'a>>;
 
 /// Injectable Redis boundary. Catalog writes default to a no-op for source-compatible fakes.
 pub trait RedisViewClient: Send + Sync {
+    /// Claims a Redis-monotonic producer epoch before any per-asset mutation is issued.
+    fn claim_producer_epoch<'a>(
+        &'a self,
+        source: &'a str,
+        producer_instance_id: &'a str,
+    ) -> RedisEpochFuture<'a>;
+
     /// Atomically writes one top document and, when present, its verified snapshot.
     fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a>;
 
     /// Deletes every materialized key for one catalog-retired asset.
     fn delete_asset<'a>(&'a self, delete: &'a RedisAssetDelete) -> RedisViewFuture<'a> {
         let _ = delete;
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Creates one immutable retired archive or verifies an exact idempotent retry.
+    fn write_retired_reference_evidence<'a>(
+        &'a self,
+        _write: &'a RedisRetiredReferenceEvidenceWrite,
+    ) -> RedisViewFuture<'a> {
         Box::pin(async { Ok(()) })
     }
 
@@ -479,55 +551,171 @@ impl RedisMaterializedViewClient {
 }
 
 impl RedisViewClient for RedisMaterializedViewClient {
+    fn claim_producer_epoch<'a>(
+        &'a self,
+        source: &'a str,
+        _producer_instance_id: &'a str,
+    ) -> RedisEpochFuture<'a> {
+        Box::pin(async move {
+            let key = format!("pm:v2:producer-epoch:{source}");
+            let mut connection = self.connection().await?;
+            ::redis::cmd("INCR")
+                .arg(key)
+                .query_async(&mut connection)
+                .await
+                .map_err(|error| {
+                    self.invalidate();
+                    RedisViewError::new(error.to_string())
+                })
+        })
+    }
+
     fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
         Box::pin(async move {
-            let mut pipeline = ::redis::pipe();
-            pipeline.atomic();
-            let top_command = pipeline.cmd("SET").arg(&write.top_key).arg(&write.top_json);
-            if let Some(ttl_seconds) = write.top_ttl_seconds {
-                top_command.arg("EX").arg(ttl_seconds);
-            }
-            top_command.ignore();
-            if let Some(snapshot) = &write.snapshot {
-                pipeline
-                    .cmd("SET")
-                    .arg(&snapshot.key)
-                    .arg(&snapshot.json)
-                    .arg("EX")
-                    .arg(snapshot.ttl_seconds)
-                    .ignore();
-            }
-            match &write.reference_evidence {
-                RedisReferenceEvidenceWrite::Set {
-                    key,
-                    json,
-                    ttl_seconds,
-                } => {
-                    let command = pipeline.cmd("SET").arg(key).arg(json);
-                    if let Some(ttl_seconds) = ttl_seconds {
-                        command.arg("EX").arg(ttl_seconds);
-                    }
-                    command.ignore();
-                }
-                RedisReferenceEvidenceWrite::Delete { key } => {
-                    pipeline.cmd("DEL").arg(key).ignore();
-                }
-            }
-            self.execute(&pipeline).await
+            const SCRIPT: &str = r#"
+local current = redis.call('GET', KEYS[1])
+if current then
+  local first = string.find(current, ':', 1, true)
+  local second = first and string.find(current, ':', first + 1, true)
+  if not first or not second then return redis.error_reply('invalid lifecycle token') end
+  local current_epoch = tonumber(string.sub(current, 1, first - 1))
+  local current_revision = tonumber(string.sub(current, first + 1, second - 1))
+  local current_producer = string.sub(current, second + 1)
+  local incoming_epoch = tonumber(ARGV[2])
+  local incoming_revision = tonumber(ARGV[3])
+  if current_epoch > incoming_epoch then return 0 end
+  if current_epoch == incoming_epoch then
+    if current_producer ~= ARGV[1] then return redis.error_reply('producer epoch collision') end
+    if current_revision > incoming_revision then return 0 end
+  elseif ARGV[4] ~= '1' then
+    return 0
+  end
+end
+if ARGV[6] == '0' then redis.call('SET', KEYS[2], ARGV[5])
+else redis.call('SET', KEYS[2], ARGV[5], 'EX', ARGV[6]) end
+if ARGV[7] == '1' then redis.call('SET', KEYS[3], ARGV[8], 'EX', ARGV[9]) end
+if ARGV[10] == 'set' then
+  if ARGV[12] == '0' then redis.call('SET', KEYS[4], ARGV[11])
+  else redis.call('SET', KEYS[4], ARGV[11], 'EX', ARGV[12]) end
+else redis.call('DEL', KEYS[4]) end
+redis.call('SET', KEYS[1], ARGV[2] .. ':' .. ARGV[3] .. ':' .. ARGV[1])
+return 1
+"#;
+            let (snapshot_present, snapshot_json, snapshot_ttl) = write
+                .snapshot
+                .as_ref()
+                .map_or((0_u8, "", 0_u64), |snapshot| {
+                    (1, snapshot.json.as_str(), snapshot.ttl_seconds)
+                });
+            let (evidence_mode, evidence_json, evidence_ttl, evidence_key) =
+                match &write.reference_evidence {
+                    RedisReferenceEvidenceWrite::Set {
+                        key,
+                        json,
+                        ttl_seconds,
+                    } => ("set", json.as_str(), ttl_seconds.unwrap_or_default(), key),
+                    RedisReferenceEvidenceWrite::Delete { key } => ("delete", "", 0, key),
+                };
+            let mut connection = self.connection().await?;
+            let result: ::redis::RedisResult<i64> = ::redis::Script::new(SCRIPT)
+                .key(&write.lifecycle_key)
+                .key(&write.top_key)
+                .key(&write.snapshot_key)
+                .key(evidence_key)
+                .arg(&write.producer_instance_id)
+                .arg(write.producer_epoch)
+                .arg(write.revision)
+                .arg(u8::from(write.allow_producer_takeover))
+                .arg(&write.top_json)
+                .arg(write.top_ttl_seconds.unwrap_or_default())
+                .arg(snapshot_present)
+                .arg(snapshot_json)
+                .arg(snapshot_ttl)
+                .arg(evidence_mode)
+                .arg(evidence_json)
+                .arg(evidence_ttl)
+                .invoke_async(&mut connection)
+                .await;
+            result.map(|_| ()).map_err(|error| {
+                self.invalidate();
+                RedisViewError::new(error.to_string())
+            })
         })
     }
 
     fn delete_asset<'a>(&'a self, delete: &'a RedisAssetDelete) -> RedisViewFuture<'a> {
         Box::pin(async move {
-            let mut pipeline = ::redis::pipe();
-            pipeline
-                .atomic()
-                .cmd("DEL")
-                .arg(&delete.top_key)
-                .arg(&delete.snapshot_key)
-                .arg(&delete.reference_evidence_key)
-                .ignore();
-            self.execute(&pipeline).await
+            const SCRIPT: &str = r#"
+local current = redis.call('GET', KEYS[1])
+if current then
+  local first = string.find(current, ':', 1, true)
+  local second = first and string.find(current, ':', first + 1, true)
+  if not first or not second then return redis.error_reply('invalid lifecycle token') end
+  local current_epoch = tonumber(string.sub(current, 1, first - 1))
+  local current_revision = tonumber(string.sub(current, first + 1, second - 1))
+  local current_producer = string.sub(current, second + 1)
+  local incoming_epoch = tonumber(ARGV[2])
+  local incoming_revision = tonumber(ARGV[3])
+  if current_epoch > incoming_epoch then return 0 end
+  if current_epoch == incoming_epoch then
+    if current_producer ~= ARGV[1] then return redis.error_reply('producer epoch collision') end
+    if current_revision > incoming_revision then return 0 end
+  elseif ARGV[4] ~= '1' then
+    return 0
+  end
+end
+redis.call('DEL', KEYS[2], KEYS[3], KEYS[4])
+redis.call('SET', KEYS[1], ARGV[2] .. ':' .. ARGV[3] .. ':' .. ARGV[1], 'EX', ARGV[5])
+return 1
+"#;
+            let mut connection = self.connection().await?;
+            let result: ::redis::RedisResult<i64> = ::redis::Script::new(SCRIPT)
+                .key(&delete.lifecycle_key)
+                .key(&delete.top_key)
+                .key(&delete.snapshot_key)
+                .key(&delete.reference_evidence_key)
+                .arg(&delete.producer_instance_id)
+                .arg(delete.producer_epoch)
+                .arg(delete.revision)
+                .arg(u8::from(delete.allow_producer_takeover))
+                .arg(delete.lifecycle_ttl_seconds)
+                .invoke_async(&mut connection)
+                .await;
+            result.map(|_| ()).map_err(|error| {
+                self.invalidate();
+                RedisViewError::new(error.to_string())
+            })
+        })
+    }
+
+    fn write_retired_reference_evidence<'a>(
+        &'a self,
+        write: &'a RedisRetiredReferenceEvidenceWrite,
+    ) -> RedisViewFuture<'a> {
+        Box::pin(async move {
+            const SCRIPT: &str = r#"
+local current = redis.call('GET', KEYS[1])
+if not current then
+  local clock = redis.call('TIME')
+  local now_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+  if tonumber(ARGV[2]) <= now_ms then return 0 end
+  redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[2])
+  return 1
+end
+if current == ARGV[1] then return 2 end
+return redis.error_reply('retired archive collision')
+"#;
+            let mut connection = self.connection().await?;
+            let result: ::redis::RedisResult<i64> = ::redis::Script::new(SCRIPT)
+                .key(&write.key)
+                .arg(&write.json)
+                .arg(write.expires_at_ms)
+                .invoke_async(&mut connection)
+                .await;
+            result.map(|_| ()).map_err(|error| {
+                self.invalidate();
+                RedisViewError::new(error.to_string())
+            })
         })
     }
 
@@ -661,6 +849,10 @@ pub struct RedisPublisherConfig {
     pub top_ttl: Duration,
     /// TTL applied only to verified full snapshots.
     pub snapshot_ttl: Duration,
+    /// TTL applied to immutable retired reference-proof bundles.
+    pub retired_reference_evidence_ttl: Duration,
+    /// Delay after live retirement before freezing post-convergence proof evidence.
+    pub retired_reference_evidence_settle_delay: Duration,
     /// TTL applied to legacy runtime health hashes.
     pub health_ttl: Duration,
     /// Interval at which cached health states are refreshed.
@@ -685,6 +877,8 @@ impl Default for RedisPublisherConfig {
             coalesce_window: Duration::from_millis(2),
             top_ttl: republish_interval.saturating_mul(3),
             snapshot_ttl: Duration::from_secs(60 * 60),
+            retired_reference_evidence_ttl: Duration::from_secs(24 * 60 * 60),
+            retired_reference_evidence_settle_delay: Duration::from_secs(30),
             health_ttl: Duration::from_secs(90),
             heartbeat_interval: Duration::from_secs(30),
             republish_interval,
@@ -709,7 +903,7 @@ pub enum RedisPublisherConfigError {
     ZeroChannelCapacity,
     /// Redis `EX` uses whole seconds, so sub-second TTLs are invalid.
     #[error(
-        "Redis publisher non-zero top TTL and snapshot/health TTLs must be at least one second"
+        "Redis publisher non-zero top TTL and snapshot/retired-evidence/health TTLs must be at least one second"
     )]
     TtlBelowOneSecond,
     /// A live asset must be republished before its top key can expire.
@@ -742,6 +936,7 @@ impl RedisPublisherConfig {
             return Err(RedisPublisherConfigError::ZeroChannelCapacity);
         }
         if self.snapshot_ttl.as_secs() == 0
+            || self.retired_reference_evidence_ttl.as_secs() == 0
             || self.health_ttl.as_secs() == 0
             || (!self.top_ttl.is_zero() && self.top_ttl.as_secs() == 0)
         {
@@ -853,6 +1048,12 @@ impl PublisherCounters {
 pub struct RedisPublisherReport {
     /// All counters accumulated by this publisher task.
     pub metrics: RedisPublisherMetrics,
+    /// Coalesced live/tombstone intents that could not be flushed before shutdown.
+    pub pending_asset_intents: u64,
+    /// Immutable retirement archives that could not be flushed before shutdown.
+    pub pending_retired_archives: u64,
+    /// True when the bounded shutdown drain left a Redis publication obligation unresolved.
+    pub drain_incomplete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -861,6 +1062,7 @@ struct AssetIntent {
     change: RedisPublishChange,
     retired: bool,
     revision: u64,
+    retired_reference_asset: Option<RetiredReferenceAsset>,
 }
 
 #[derive(Clone, Debug)]
@@ -872,7 +1074,7 @@ struct HealthIntent {
 
 #[derive(Clone, Debug)]
 enum PublishIntent {
-    Asset(AssetIntent),
+    Asset(Box<AssetIntent>),
     Health(HealthIntent),
     FullResync,
 }
@@ -887,7 +1089,7 @@ struct OverflowIntents {
 #[derive(Clone)]
 pub struct RedisPublisherHandle {
     sender: mpsc::Sender<PublishIntent>,
-    retirement_sender: mpsc::UnboundedSender<AssetIntent>,
+    retirement_sender: mpsc::UnboundedSender<Box<AssetIntent>>,
     overflow: Arc<Mutex<OverflowIntents>>,
     force_full_resync: Arc<AtomicBool>,
     next_revision: Arc<AtomicU64>,
@@ -911,27 +1113,38 @@ impl RedisPublisherHandle {
         asset_id: impl Into<String>,
         change: RedisPublishChange,
     ) -> RedisEnqueueResult {
-        let intent = PublishIntent::Asset(AssetIntent {
+        let intent = PublishIntent::Asset(Box::new(AssetIntent {
             asset_id: asset_id.into(),
             change,
             retired: false,
             revision: self.next_revision(),
-        });
+            retired_reference_asset: None,
+        }));
         self.enqueue(intent)
     }
 
     /// Immediately tombstones every materialized key for a catalog-retired asset.
     pub fn retire_asset(&self, asset_id: impl Into<String>) -> RedisEnqueueResult {
+        self.retire_asset_with_evidence(asset_id, None)
+    }
+
+    /// Tombstones a retired asset while atomically preserving its frozen proof authority.
+    pub(crate) fn retire_asset_with_evidence(
+        &self,
+        asset_id: impl Into<String>,
+        retired_reference_asset: Option<RetiredReferenceAsset>,
+    ) -> RedisEnqueueResult {
         let intent = AssetIntent {
             asset_id: asset_id.into(),
             change: RedisPublishChange::StateChanged,
             retired: true,
             revision: self.next_revision(),
+            retired_reference_asset,
         };
         self.counters
             .intents_received
             .fetch_add(1, Ordering::Relaxed);
-        match self.retirement_sender.send(intent) {
+        match self.retirement_sender.send(Box::new(intent)) {
             Ok(()) => RedisEnqueueResult::Enqueued,
             Err(_) => {
                 self.counters.closed_intents.fetch_add(1, Ordering::Relaxed);
@@ -993,12 +1206,12 @@ impl RedisPublisherHandle {
         match intent {
             PublishIntent::Asset(intent) => match self.overflow.try_lock() {
                 Ok(mut overflow) => {
-                    merge_asset_intent(&mut overflow.assets, intent, &self.counters);
+                    merge_asset_intent(&mut overflow.assets, *intent, &self.counters);
                     RedisEnqueueResult::Coalesced
                 }
                 Err(TryLockError::Poisoned(error)) => {
                     let mut overflow = error.into_inner();
-                    merge_asset_intent(&mut overflow.assets, intent, &self.counters);
+                    merge_asset_intent(&mut overflow.assets, *intent, &self.counters);
                     RedisEnqueueResult::Coalesced
                 }
                 Err(TryLockError::WouldBlock) => {
@@ -1073,6 +1286,7 @@ impl RedisPublisher {
             next_revision,
             reference_evidence_failure_notify,
             last_published_at_ms: AtomicU64::new(0),
+            producer_epoch: 0,
             counters,
         };
         let task = tokio::spawn(worker.run());
@@ -1085,12 +1299,13 @@ struct PublisherWorker<C> {
     books: SharedBookSet,
     config: RedisPublisherConfig,
     receiver: mpsc::Receiver<PublishIntent>,
-    retirement_receiver: mpsc::UnboundedReceiver<AssetIntent>,
+    retirement_receiver: mpsc::UnboundedReceiver<Box<AssetIntent>>,
     overflow: Arc<Mutex<OverflowIntents>>,
     force_full_resync: Arc<AtomicBool>,
     next_revision: Arc<AtomicU64>,
     reference_evidence_failure_notify: Option<Arc<tokio::sync::Notify>>,
     last_published_at_ms: AtomicU64,
+    producer_epoch: u64,
     counters: Arc<PublisherCounters>,
 }
 
@@ -1108,7 +1323,15 @@ struct WorkerState {
     published_reference_health: Option<ReferenceEvidenceHealthSnapshot>,
     evidence_checkpoint_retry_assets: BTreeSet<String>,
     asset_lifecycle_revisions: BTreeMap<String, (u64, bool)>,
-    retired_assets: BTreeMap<String, u64>,
+    retired_assets: BTreeMap<String, AssetIntent>,
+    pending_retired_archives: BTreeMap<String, PendingRetiredArchive>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRetiredArchive {
+    intent: AssetIntent,
+    not_before: Instant,
+    frozen_write: Option<RedisRetiredReferenceEvidenceWrite>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1148,6 +1371,7 @@ impl WorkerState {
             evidence_checkpoint_retry_assets: BTreeSet::new(),
             asset_lifecycle_revisions: BTreeMap::new(),
             retired_assets: BTreeMap::new(),
+            pending_retired_archives: BTreeMap::new(),
         }
     }
 }
@@ -1158,6 +1382,10 @@ where
 {
     async fn run(mut self) -> RedisPublisherReport {
         let mut state = WorkerState::new();
+        let Some(producer_epoch) = self.claim_producer_epoch(&mut state).await else {
+            return self.report(&state);
+        };
+        self.producer_epoch = producer_epoch;
         let mut health_heartbeat = interval(self.config.heartbeat_interval);
         health_heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         health_heartbeat.tick().await;
@@ -1204,11 +1432,8 @@ where
                     state
                         .retired_assets
                         .retain(|asset_id, _| !current_assets.contains(asset_id));
-                    let target_retired_assets = state
-                        .retired_assets
-                        .keys()
-                        .cloned()
-                        .collect::<BTreeSet<_>>();
+                    let target_retired_assets =
+                        state.retired_assets.values().cloned().collect::<Vec<_>>();
                     match self
                         .full_resync(
                             &state.health,
@@ -1257,8 +1482,14 @@ where
                             state.published_reference_health = Some(reference_health);
                             state.evidence_checkpoint_retry_assets =
                                 coverage.evidence_checkpoint_pending_assets;
-                            for asset_id in target_retired_assets {
-                                state.retired_assets.remove(&asset_id);
+                            for intent in target_retired_assets {
+                                if state
+                                    .retired_assets
+                                    .get(&intent.asset_id)
+                                    .is_some_and(|current| current.revision == intent.revision)
+                                {
+                                    state.retired_assets.remove(&intent.asset_id);
+                                }
                             }
                         }
                         Err(error) => self.record_failure(&mut state, error),
@@ -1279,6 +1510,23 @@ where
                                 .extend(evidence_pending);
                         }
                         Err(error) => self.record_failure(&mut state, error),
+                    }
+                    continue;
+                }
+
+                let ready_archive = state
+                    .pending_retired_archives
+                    .iter()
+                    .find(|(_, pending)| pending.not_before <= Instant::now())
+                    .map(|(asset_id, _)| asset_id.clone());
+                if let Some(asset_id) = ready_archive {
+                    let mut pending = state
+                        .pending_retired_archives
+                        .remove(&asset_id)
+                        .expect("selected retired archive remains pending");
+                    if let Err(error) = self.publish_retired_archive(&mut pending).await {
+                        state.pending_retired_archives.insert(asset_id, pending);
+                        self.record_failure(&mut state, error);
                     }
                     continue;
                 }
@@ -1340,7 +1588,10 @@ where
                 if state.retry_at.is_some() {
                     break;
                 }
-                if !state.needs_full_resync && state.pending_assets.is_empty() && !state.health_due
+                if !state.needs_full_resync
+                    && state.pending_assets.is_empty()
+                    && state.pending_retired_archives.is_empty()
+                    && !state.health_due
                 {
                     break;
                 }
@@ -1361,7 +1612,7 @@ where
                         state.needs_full_resync = true;
                         state.heartbeat_republish_due = true;
                     }
-                    _ = evidence_checkpoint_retry.tick(), if !state.evidence_checkpoint_retry_assets.is_empty() => {
+                    _ = evidence_checkpoint_retry.tick(), if !state.evidence_checkpoint_retry_assets.is_empty() || !state.pending_retired_archives.is_empty() => {
                         self.schedule_evidence_checkpoint_retries(&mut state);
                     }
                     _ = reference_evidence_failure_tick(&self.reference_evidence_failure_notify) => {
@@ -1386,7 +1637,7 @@ where
                         state.needs_full_resync = true;
                         state.heartbeat_republish_due = true;
                     }
-                    _ = evidence_checkpoint_retry.tick(), if !state.evidence_checkpoint_retry_assets.is_empty() => {
+                    _ = evidence_checkpoint_retry.tick(), if !state.evidence_checkpoint_retry_assets.is_empty() || !state.pending_retired_archives.is_empty() => {
                         self.schedule_evidence_checkpoint_retries(&mut state);
                     }
                     _ = reference_evidence_failure_tick(&self.reference_evidence_failure_notify) => {
@@ -1396,8 +1647,109 @@ where
             }
         }
 
+        self.report(&state)
+    }
+
+    fn report(&self, state: &WorkerState) -> RedisPublisherReport {
+        let pending_asset_intents = state
+            .pending_assets
+            .len()
+            .saturating_add(state.retired_assets.len());
+        let pending_retired_archives = state.pending_retired_archives.len();
+        let drain_incomplete = pending_asset_intents != 0
+            || pending_retired_archives != 0
+            || state.retry_at.is_some()
+            || state.needs_full_resync
+            || state.health_due;
         RedisPublisherReport {
             metrics: self.counters.snapshot(),
+            pending_asset_intents: u64::try_from(pending_asset_intents).unwrap_or(u64::MAX),
+            pending_retired_archives: u64::try_from(pending_retired_archives).unwrap_or(u64::MAX),
+            drain_incomplete,
+        }
+    }
+
+    async fn claim_producer_epoch(&mut self, state: &mut WorkerState) -> Option<u64> {
+        enum ClaimWait {
+            Claim(Result<Result<u64, RedisViewError>, tokio::time::error::Elapsed>),
+            Intent(Option<PublishIntent>),
+            Retirement(Option<Box<AssetIntent>>),
+        }
+
+        let mut delay = self.config.initial_backoff;
+        loop {
+            let wait = tokio::select! {
+                claim = timeout(
+                    self.config.operation_timeout,
+                    self.client.claim_producer_epoch(
+                        &self.config.source,
+                        &self.config.producer_instance_id,
+                    ),
+                ) => ClaimWait::Claim(claim),
+                intent = self.receiver.recv(), if state.channel_open => ClaimWait::Intent(intent),
+                retirement = self.retirement_receiver.recv(), if state.retirement_channel_open => {
+                    ClaimWait::Retirement(retirement)
+                }
+            };
+            let claim = match wait {
+                ClaimWait::Claim(claim) => claim,
+                ClaimWait::Intent(intent) => {
+                    self.receive_intent(intent, state).await;
+                    if !state.channel_open && !state.retirement_channel_open {
+                        return None;
+                    }
+                    continue;
+                }
+                ClaimWait::Retirement(retirement) => {
+                    self.receive_retirement(retirement, state);
+                    if !state.channel_open && !state.retirement_channel_open {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            match claim {
+                Ok(Ok(epoch)) if epoch > 0 => return Some(epoch),
+                Ok(Ok(_)) => tracing::warn!(
+                    component = "redis_publisher",
+                    "Redis returned an invalid zero producer epoch"
+                ),
+                Ok(Err(error)) => tracing::warn!(
+                    component = "redis_publisher",
+                    error = %error,
+                    "Redis producer epoch claim failed"
+                ),
+                Err(_) => tracing::warn!(
+                    component = "redis_publisher",
+                    "Redis producer epoch claim timed out"
+                ),
+            }
+            self.counters
+                .publish_failures
+                .fetch_add(1, Ordering::Relaxed);
+            self.client.invalidate();
+            // An epoch-claim failure is the same Redis outage boundary as any later publish
+            // failure. Keep the intents accumulated while retrying, but preserve the outage
+            // state so the first successful full resync is counted as a recovery.
+            state.redis_unavailable = true;
+            state.needs_full_resync = true;
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            let retry_at = Instant::now() + delay;
+            loop {
+                tokio::select! {
+                    _ = sleep_until(retry_at) => break,
+                    intent = self.receiver.recv(), if state.channel_open => {
+                        self.receive_intent(intent, state).await;
+                    }
+                    retirement = self.retirement_receiver.recv(), if state.retirement_channel_open => {
+                        self.receive_retirement(retirement, state);
+                    }
+                }
+                if !state.channel_open && !state.retirement_channel_open {
+                    return None;
+                }
+            }
+            delay = delay.saturating_mul(2).min(self.config.max_backoff);
         }
     }
 
@@ -1416,18 +1768,18 @@ where
         self.drain_retirements(state);
     }
 
-    fn receive_retirement(&self, intent: Option<AssetIntent>, state: &mut WorkerState) {
+    fn receive_retirement(&self, intent: Option<Box<AssetIntent>>, state: &mut WorkerState) {
         let Some(intent) = intent else {
             state.retirement_channel_open = false;
             return;
         };
-        self.merge_asset_lifecycle_intent(intent, state);
+        self.merge_asset_lifecycle_intent(*intent, state);
     }
 
     fn merge_intent(&self, intent: PublishIntent, state: &mut WorkerState) {
         match intent {
             PublishIntent::Asset(intent) => {
-                self.merge_asset_lifecycle_intent(intent, state);
+                self.merge_asset_lifecycle_intent(*intent, state);
             }
             PublishIntent::Health(intent) => {
                 merge_health_intent(&mut state.health, intent, &self.counters);
@@ -1461,7 +1813,13 @@ where
         if !intent.retired && self.books.read().get(&intent.asset_id).is_none() {
             return;
         }
-        if track_asset_lifecycle(state, &intent) {
+        if advance_asset_lifecycle_state(
+            state,
+            &intent,
+            &self.config.producer_instance_id,
+            self.config.retired_reference_evidence_settle_delay,
+            Instant::now(),
+        ) {
             merge_asset_intent(&mut state.pending_assets, intent, &self.counters);
         }
     }
@@ -1507,6 +1865,7 @@ where
                 change: RedisPublishChange::StateChanged,
                 retired: false,
                 revision: self.next_revision(),
+                retired_reference_asset: None,
             };
             merge_asset_intent(&mut state.pending_assets, intent, &self.counters);
         }
@@ -1516,7 +1875,7 @@ where
         &self,
         health: &BTreeMap<HealthComponent, HealthIntent>,
         heartbeat_republish: bool,
-        retired_assets: &BTreeSet<String>,
+        retired_assets: &[AssetIntent],
         reference_health: ReferenceEvidenceHealthSnapshot,
     ) -> Result<FullRepublishCoverage, RedisViewError> {
         self.publish_reference_evidence_health(
@@ -1547,11 +1906,15 @@ where
             let materialized = materialize_asset(
                 &book,
                 evidence,
-                revision,
-                self.next_published_at_ms(),
-                &self.config.producer_instance_id,
-                self.config.top_ttl,
-                self.config.snapshot_ttl,
+                MaterializeAssetOptions {
+                    view_version: revision,
+                    published_at_ms: self.next_published_at_ms(),
+                    producer_instance_id: &self.config.producer_instance_id,
+                    producer_epoch: self.producer_epoch,
+                    allow_producer_takeover: true,
+                    top_ttl: self.config.top_ttl,
+                    snapshot_ttl: self.config.snapshot_ttl,
+                },
             )?;
             if materialized.evidence_checkpoint_pending {
                 evidence_checkpoint_pending_assets.insert(asset_id.clone());
@@ -1564,8 +1927,8 @@ where
             }
             asset_revisions.insert(asset_id, revision);
         }
-        for asset_id in retired_assets {
-            self.delete_asset(asset_id).await?;
+        for intent in retired_assets {
+            self.delete_asset(intent).await?;
         }
         self.publish_health(health).await?;
         let current_reference_health = self.reference_evidence_health_snapshot();
@@ -1676,7 +2039,7 @@ where
         let mut evidence_checkpoint_pending_assets = BTreeSet::new();
         for (_, intent) in pending {
             if intent.retired {
-                self.delete_asset(&intent.asset_id).await?;
+                self.delete_asset(&intent).await?;
                 continue;
             }
             let fence_started_at_ms = unix_timestamp_ms();
@@ -1695,11 +2058,15 @@ where
             let materialized = materialize_asset(
                 &book,
                 evidence,
-                intent.revision,
-                self.next_published_at_ms(),
-                &self.config.producer_instance_id,
-                self.config.top_ttl,
-                self.config.snapshot_ttl,
+                MaterializeAssetOptions {
+                    view_version: intent.revision,
+                    published_at_ms: self.next_published_at_ms(),
+                    producer_instance_id: &self.config.producer_instance_id,
+                    producer_epoch: self.producer_epoch,
+                    allow_producer_takeover: false,
+                    top_ttl: self.config.top_ttl,
+                    snapshot_ttl: self.config.snapshot_ttl,
+                },
             )?;
             if materialized.evidence_checkpoint_pending {
                 evidence_checkpoint_pending_assets.insert(intent.asset_id.clone());
@@ -1709,8 +2076,15 @@ where
         Ok(evidence_checkpoint_pending_assets)
     }
 
-    async fn delete_asset(&self, asset_id: &str) -> Result<(), RedisViewError> {
+    async fn delete_asset(&self, intent: &AssetIntent) -> Result<(), RedisViewError> {
+        let asset_id = &intent.asset_id;
         let delete = RedisAssetDelete {
+            lifecycle_key: asset_lifecycle_key(asset_id),
+            producer_instance_id: self.config.producer_instance_id.clone(),
+            producer_epoch: self.producer_epoch,
+            revision: intent.revision,
+            allow_producer_takeover: false,
+            lifecycle_ttl_seconds: self.config.retired_reference_evidence_ttl.as_secs(),
             top_key: asset_top_key(asset_id),
             snapshot_key: asset_snapshot_key(asset_id),
             reference_evidence_key: asset_reference_evidence_key(asset_id),
@@ -1726,6 +2100,103 @@ where
                 "asset retirement delete timed out after {} ms",
                 self.config.operation_timeout.as_millis()
             ))),
+        }
+    }
+
+    async fn publish_retired_archive(
+        &self,
+        pending: &mut PendingRetiredArchive,
+    ) -> Result<(), RedisViewError> {
+        if pending.frozen_write.is_none() {
+            let Some(retired) = pending.intent.retired_reference_asset.as_ref() else {
+                return Ok(());
+            };
+            pending.frozen_write = self
+                .materialize_retired_reference_evidence(&pending.intent, retired)
+                .await?;
+        }
+        let Some(write) = pending.frozen_write.as_ref() else {
+            return Ok(());
+        };
+        match timeout(
+            self.config.operation_timeout,
+            self.client.write_retired_reference_evidence(write),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(RedisViewError::new(format!(
+                "retired reference archive write timed out after {} ms",
+                self.config.operation_timeout.as_millis()
+            ))),
+        }
+    }
+
+    async fn materialize_retired_reference_evidence(
+        &self,
+        intent: &AssetIntent,
+        retired: &RetiredReferenceAsset,
+    ) -> Result<Option<RedisRetiredReferenceEvidenceWrite>, RedisViewError> {
+        let deadline = Instant::now() + self.config.operation_timeout;
+        loop {
+            let fence_started_at_ms = unix_timestamp_ms();
+            let evidence = retired.fenced_reference_evidence(fence_started_at_ms);
+            let Some(root_causal_seq) = evidence.lineage.root_causal_seq else {
+                return Ok(None);
+            };
+            let archived_at_ms = self.next_published_at_ms();
+            let materialized = materialize_asset(
+                &retired.book,
+                Some(evidence),
+                MaterializeAssetOptions {
+                    view_version: intent.revision,
+                    published_at_ms: archived_at_ms,
+                    producer_instance_id: &self.config.producer_instance_id,
+                    producer_epoch: self.producer_epoch,
+                    allow_producer_takeover: false,
+                    top_ttl: Duration::ZERO,
+                    snapshot_ttl: self.config.snapshot_ttl,
+                },
+            )?;
+            if materialized.evidence_checkpoint_pending {
+                if Instant::now() >= deadline {
+                    return Err(RedisViewError::new(
+                        "retired reference evidence did not become durable before timeout",
+                    ));
+                }
+                sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let Some(snapshot) = materialized.write.snapshot else {
+                return Ok(None);
+            };
+            let RedisReferenceEvidenceWrite::Set { json, .. } =
+                materialized.write.reference_evidence
+            else {
+                return Ok(None);
+            };
+            let document = RedisRetiredReferenceEvidenceDocument {
+                schema_version: REFERENCE_EVIDENCE_SCHEMA_VERSION,
+                source: self.config.source.clone(),
+                producer_instance_id: self.config.producer_instance_id.clone(),
+                archived_at_ms,
+                view_version: intent.revision,
+                root_causal_seq,
+                top_json: materialized.write.top_json,
+                snapshot_json: snapshot.json,
+                reference_evidence_json: json,
+            };
+            return Ok(Some(RedisRetiredReferenceEvidenceWrite {
+                key: retired_reference_evidence_key(
+                    &intent.asset_id,
+                    &self.config.producer_instance_id,
+                    root_causal_seq,
+                ),
+                json: serde_json::to_string(&document)
+                    .map_err(|error| RedisViewError::new(error.to_string()))?,
+                expires_at_ms: archived_at_ms
+                    .saturating_add(duration_ms(self.config.retired_reference_evidence_ttl)),
+            }));
         }
     }
 
@@ -1899,6 +2370,36 @@ struct FullRepublishCoverage {
     reference_health_stable: bool,
 }
 
+fn advance_asset_lifecycle_state(
+    state: &mut WorkerState,
+    intent: &AssetIntent,
+    producer_instance_id: &str,
+    settle_delay: Duration,
+    observed_at: Instant,
+) -> bool {
+    // Archive authority belongs to the frozen pre-retirement lineage, not to the mutable live
+    // lifecycle. A newer re-add may be observed before this intent is drained; that must fence the
+    // stale tombstone without discarding the old root's immutable audit bundle.
+    if intent.retired {
+        if let Some(root) = intent
+            .retired_reference_asset
+            .as_ref()
+            .and_then(RetiredReferenceAsset::root_causal_seq)
+        {
+            let archive_id = format!("{}:{producer_instance_id}:{root}", intent.asset_id);
+            state
+                .pending_retired_archives
+                .entry(archive_id)
+                .or_insert_with(|| PendingRetiredArchive {
+                    intent: intent.clone(),
+                    not_before: observed_at + settle_delay,
+                    frozen_write: None,
+                });
+        }
+    }
+    track_asset_lifecycle(state, intent)
+}
+
 fn track_asset_lifecycle(state: &mut WorkerState, intent: &AssetIntent) -> bool {
     let is_newest = state
         .asset_lifecycle_revisions
@@ -1916,7 +2417,7 @@ fn track_asset_lifecycle(state: &mut WorkerState, intent: &AssetIntent) -> bool 
             .remove(&intent.asset_id);
         state
             .retired_assets
-            .insert(intent.asset_id.clone(), intent.revision);
+            .insert(intent.asset_id.clone(), intent.clone());
     } else {
         state.retired_assets.remove(&intent.asset_id);
     }
@@ -2001,6 +2502,17 @@ struct MaterializedAsset {
     evidence_checkpoint_pending: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MaterializeAssetOptions<'a> {
+    view_version: u64,
+    published_at_ms: u64,
+    producer_instance_id: &'a str,
+    producer_epoch: u64,
+    allow_producer_takeover: bool,
+    top_ttl: Duration,
+    snapshot_ttl: Duration,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReferenceEvidenceReadiness {
     Ready,
@@ -2011,11 +2523,7 @@ enum ReferenceEvidenceReadiness {
 fn materialize_asset(
     book: &OrderBook,
     reference_evidence: Option<ReferenceAssetEvidence>,
-    view_version: u64,
-    published_at_ms: u64,
-    producer_instance_id: &str,
-    top_ttl: Duration,
-    snapshot_ttl: Duration,
+    options: MaterializeAssetOptions<'_>,
 ) -> Result<MaterializedAsset, RedisViewError> {
     let (sync_state, sync_reason, dirty_for_ms, last_verified_hash) = materialized_sync_state(book);
     let recovery_token = book.recovery_token();
@@ -2025,11 +2533,11 @@ fn materialize_asset(
     };
     let top = RedisTopDocument {
         schema_version: REDIS_VIEW_SCHEMA_VERSION,
-        view_version,
+        view_version: options.view_version,
         asset_id: book.asset_id().to_owned(),
         condition_id: book.market().to_owned(),
         timestamp: book.timestamp().map(str::to_owned),
-        published_at_ms,
+        published_at_ms: options.published_at_ms,
         sync_state,
         sync_reason,
         dirty_for_ms,
@@ -2044,11 +2552,11 @@ fn materialize_asset(
         .map(|last_verified_hash| {
             let snapshot = RedisSnapshotDocument {
                 schema_version: REDIS_VIEW_SCHEMA_VERSION,
-                view_version,
+                view_version: options.view_version,
                 asset_id: book.asset_id().to_owned(),
                 condition_id: book.market().to_owned(),
                 timestamp: book.timestamp().unwrap_or_default().to_owned(),
-                published_at_ms,
+                published_at_ms: options.published_at_ms,
                 sync_state: RedisSyncState::Synced,
                 last_verified_hash,
                 verified_ws_hash_chain: book.verified_ws_hash_chain().iter().cloned().collect(),
@@ -2059,7 +2567,7 @@ fn materialize_asset(
                 .map(|json| RedisSnapshotWrite {
                     key: asset_snapshot_key(book.asset_id()),
                     json,
-                    ttl_seconds: snapshot_ttl.as_secs(),
+                    ttl_seconds: options.snapshot_ttl.as_secs(),
                 })
                 .map_err(|error| RedisViewError::new(error.to_string()))
         })
@@ -2068,7 +2576,7 @@ fn materialize_asset(
     let evidence_readiness = reference_evidence
         .as_ref()
         .map_or(ReferenceEvidenceReadiness::Unavailable, |evidence| {
-            reference_evidence_readiness(book, producer_instance_id, evidence)
+            reference_evidence_readiness(book, options.producer_instance_id, evidence)
         });
     let reference_evidence = (evidence_readiness == ReferenceEvidenceReadiness::Ready)
         .then_some(reference_evidence)
@@ -2076,11 +2584,11 @@ fn materialize_asset(
         .map(|evidence| {
             let document = RedisReferenceEvidenceDocument {
                 schema_version: REFERENCE_EVIDENCE_SCHEMA_VERSION,
-                view_version,
-                producer_instance_id: producer_instance_id.to_owned(),
+                view_version: options.view_version,
+                producer_instance_id: options.producer_instance_id.to_owned(),
                 asset_id: book.asset_id().to_owned(),
                 condition_id: book.market().to_owned(),
-                published_at_ms,
+                published_at_ms: options.published_at_ms,
                 timestamp: book.timestamp().unwrap_or_default().to_owned(),
                 last_verified_hash: book
                     .verified_view()
@@ -2098,7 +2606,7 @@ fn materialize_asset(
                 .map(|json| RedisReferenceEvidenceWrite::Set {
                     key: evidence_key.clone(),
                     json,
-                    ttl_seconds: (!top_ttl.is_zero()).then_some(top_ttl.as_secs()),
+                    ttl_seconds: (!options.top_ttl.is_zero()).then_some(options.top_ttl.as_secs()),
                 })
                 .map_err(|error| RedisViewError::new(error.to_string()))
         })
@@ -2106,9 +2614,15 @@ fn materialize_asset(
         .unwrap_or(RedisReferenceEvidenceWrite::Delete { key: evidence_key });
     Ok(MaterializedAsset {
         write: RedisAssetWrite {
+            lifecycle_key: asset_lifecycle_key(book.asset_id()),
+            producer_instance_id: options.producer_instance_id.to_owned(),
+            producer_epoch: options.producer_epoch,
+            revision: options.view_version,
+            allow_producer_takeover: options.allow_producer_takeover,
             top_key: asset_top_key(book.asset_id()),
             top_json,
-            top_ttl_seconds: (!top_ttl.is_zero()).then_some(top_ttl.as_secs()),
+            top_ttl_seconds: (!options.top_ttl.is_zero()).then_some(options.top_ttl.as_secs()),
+            snapshot_key: asset_snapshot_key(book.asset_id()),
             snapshot,
             reference_evidence,
         },
@@ -2328,7 +2842,7 @@ mod tests {
     use pm_core::types::{BookLevel, Price, Size};
     use pm_orderbook::{generate_orderbook_summary_hash, OrderBook};
 
-    use crate::discovery::MarketSource;
+    use crate::discovery::{MarketSource, SubscriptionDiff};
     use crate::reference_evidence::{
         RawRecordingReceipt, RawRecordingStatus, ReferenceBookState, ReferenceDisposition,
         ReferenceJournalHandle, ReferenceMutationSource, ReferenceTransition, WsCausalContext,
@@ -2359,6 +2873,14 @@ mod tests {
     }
 
     impl RedisViewClient for RetryRedisClient {
+        fn claim_producer_epoch<'a>(
+            &'a self,
+            _source: &'a str,
+            _producer_instance_id: &'a str,
+        ) -> RedisEpochFuture<'a> {
+            Box::pin(async { Ok(1) })
+        }
+
         fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
             Box::pin(async move {
                 lock_recover(&self.state).asset_writes.push(write.clone());
@@ -2438,6 +2960,8 @@ mod tests {
             coalesce_window: Duration::ZERO,
             top_ttl: Duration::from_secs(3),
             snapshot_ttl: Duration::from_secs(60),
+            retired_reference_evidence_ttl: Duration::from_secs(86_400),
+            retired_reference_evidence_settle_delay: Duration::ZERO,
             health_ttl: Duration::from_secs(3),
             heartbeat_interval: Duration::from_secs(3_600),
             republish_interval: Duration::ZERO,
@@ -2471,6 +2995,107 @@ mod tests {
             base.with_extension("raw.index.jsonl"),
             base.with_extension("causal.jsonl"),
         )
+    }
+
+    #[tokio::test]
+    async fn older_retirement_keeps_archive_after_newer_live_revision_is_tracked() {
+        let (raw_path, raw_index_path, journal_path) = unique_test_paths();
+        let raw = RawRecordingStatus::new(RUN_ID.to_owned(), raw_path, raw_index_path);
+        raw.record_accepted(1);
+        raw.record_persisted(1);
+        let (journal, journal_writer) = ReferenceJournalHandle::create(&journal_path, 8, raw)
+            .await
+            .expect("journal must start");
+
+        let mut book_set = BookSet::from_markets([retry_market()]).expect("valid test market");
+        book_set.install_reference_journal(journal.clone());
+        let snapshot = signed_snapshot();
+        let before = ReferenceBookState::capture(book_set.get(ASSET_A).expect("asset A exists"));
+        *book_set.get_mut(ASSET_A).expect("asset A exists") =
+            OrderBook::from_book_snapshot(&snapshot);
+        let after = ReferenceBookState::capture(book_set.get(ASSET_A).expect("asset A exists"));
+        book_set.record_reference_ws_mutation(
+            ASSET_A,
+            ReferenceTransition {
+                source: ReferenceMutationSource::WsBook,
+                disposition: ReferenceDisposition::VerifiedRoot,
+                connection_generation: Some(1),
+                context: Some(
+                    WsCausalContext {
+                        raw: RawRecordingReceipt {
+                            run_id: RUN_ID.to_owned(),
+                            raw_record_id: 1,
+                            gap_epoch: 0,
+                        },
+                        connection_generation: 1,
+                        frame_ordinal: 1,
+                        event_ordinal: 0,
+                        asset_ordinal: 0,
+                    }
+                    .into(),
+                ),
+                before,
+                after,
+                barrier_reason: None,
+            },
+        );
+        yield_until(|| journal.checkpoint().persisted_causal_seq == 1).await;
+        let (_, mut retired) = book_set
+            .apply_subscription_diff_with_retired_evidence(&SubscriptionDiff {
+                removed: vec![retry_market()],
+                ..SubscriptionDiff::default()
+            })
+            .expect("retirement must freeze the prior lineage");
+        let retired_reference_asset = retired
+            .remove(ASSET_A)
+            .expect("asset A must retain retirement evidence");
+        let root = retired_reference_asset
+            .root_causal_seq()
+            .expect("retired lineage must have a root");
+
+        let mut state = WorkerState::new();
+        state
+            .asset_lifecycle_revisions
+            .insert(ASSET_A.to_owned(), (20, false));
+        let older_retirement = AssetIntent {
+            asset_id: ASSET_A.to_owned(),
+            change: RedisPublishChange::StateChanged,
+            retired: true,
+            revision: 10,
+            retired_reference_asset: Some(retired_reference_asset),
+        };
+        let observed_at = Instant::now();
+        assert!(
+            !advance_asset_lifecycle_state(
+                &mut state,
+                &older_retirement,
+                RUN_ID,
+                Duration::from_secs(30),
+                observed_at,
+            ),
+            "the newer live revision must fence the stale tombstone"
+        );
+        assert_eq!(
+            state.asset_lifecycle_revisions.get(ASSET_A),
+            Some(&(20, false))
+        );
+        assert!(!state.retired_assets.contains_key(ASSET_A));
+        let archive_id = format!("{ASSET_A}:{RUN_ID}:{root}");
+        let archive = state
+            .pending_retired_archives
+            .get(&archive_id)
+            .expect("the immutable old-root archive must survive lifecycle reordering");
+        assert_eq!(archive.intent.revision, 10);
+        assert_eq!(archive.not_before, observed_at + Duration::from_secs(30));
+
+        journal.shutdown().await.expect("journal must shut down");
+        journal_writer
+            .await
+            .expect("journal task must join")
+            .expect("journal flush must succeed");
+        tokio::fs::remove_file(journal_path)
+            .await
+            .expect("journal file cleanup must succeed");
     }
 
     #[tokio::test(start_paused = true)]

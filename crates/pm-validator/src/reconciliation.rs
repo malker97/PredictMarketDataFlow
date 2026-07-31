@@ -22,6 +22,7 @@ use crate::model::{
 pub use crate::model::ReferenceForkPrefixWitness as StablePrefixWitness;
 
 const EVIDENCE_SCHEMA_VERSION: u8 = 1;
+const PROOF_MANIFEST_SCHEMA_VERSION: u8 = 2;
 const VIEW_SCHEMA_VERSION: u8 = 2;
 const VERIFIED_WS_PREFIX_RETENTION: usize = 64;
 
@@ -176,9 +177,24 @@ pub struct ReferenceEvidenceDocument {
 /// One atomic per-asset Redis read.  Missing members remain explicit and fail closed.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReferenceAssetRead {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_archive: Option<ReferenceRetiredArchiveIdentity>,
     pub top: Option<ViewTopDocument>,
     pub snapshot: Option<ViewSnapshotDocument>,
     pub evidence: Option<ReferenceEvidenceDocument>,
+}
+
+/// Identity envelope for one immutable producer-scoped retired proof bundle.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceRetiredArchiveIdentity {
+    pub schema_version: u8,
+    pub source: String,
+    pub producer_instance_id: String,
+    pub archived_at_ms: u64,
+    pub view_version: u64,
+    pub root_causal_seq: u64,
+    /// SHA-256 of the exact outer archive JSON returned by Redis.
+    pub payload_sha256: String,
 }
 
 /// Sidecar mapping from a run-local raw id to one exact physical raw JSON line.
@@ -357,7 +373,11 @@ pub struct ReferenceForkConvergence {
 #[derive(Clone, Debug)]
 pub struct ReferenceForkVerificationInput {
     pub source: String,
-    pub now_ms: u64,
+    pub expected_producer_instance_id: String,
+    pub expected_root_causal_seq: u64,
+    pub gate_first_read_at_ms: u64,
+    pub gate_second_read_at_ms: u64,
+    pub verified_at_ms: u64,
     pub gate_freshness_ms: u64,
     pub gate_first: Option<ReferenceEvidenceGate>,
     pub asset_first: ReferenceAssetRead,
@@ -375,7 +395,9 @@ pub struct ReferenceForkVerificationInput {
 #[derive(Clone, Copy, Debug)]
 pub struct ReferenceForkPreflightInput<'a> {
     pub source: &'a str,
-    pub now_ms: u64,
+    pub expected_producer_instance_id: &'a str,
+    pub expected_root_causal_seq: u64,
+    pub gate_first_read_at_ms: u64,
     pub gate_freshness_ms: u64,
     pub gate_first: Option<&'a ReferenceEvidenceGate>,
     pub asset_first: &'a ReferenceAssetRead,
@@ -387,6 +409,8 @@ pub struct ReferenceForkPreflightInput<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReconciliationFailureReason {
     MissingEvidence,
+    AwaitingRetiredEvidence,
+    RetiredEvidenceInvalid,
     UnsupportedSchema,
     GateNotReady,
     GateChanged,
@@ -431,6 +455,8 @@ impl ReconciliationFailureReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::MissingEvidence => "missing_evidence",
+            Self::AwaitingRetiredEvidence => "awaiting_retired_evidence",
+            Self::RetiredEvidenceInvalid => "retired_evidence_invalid",
             Self::UnsupportedSchema => "unsupported_schema",
             Self::GateNotReady => "gate_not_ready",
             Self::GateChanged => "gate_changed",
@@ -535,15 +561,25 @@ pub fn preflight_reference_fork(
     let proof_end_ms = input.convergence.checked_at_ms;
     let gate_token = validate_gate(
         input.source,
-        input.now_ms,
+        input.gate_first_read_at_ms,
         input.gate_freshness_ms,
         gate_first,
         proof_end_ms,
+    )?;
+    validate_retired_archive(
+        input.asset_first,
+        input.source,
+        &input.observation.asset_id,
+        &input.observation.condition_id,
+        input.expected_producer_instance_id,
+        input.expected_root_causal_seq,
+        gate_token,
     )?;
     let (_, _, evidence, lineage) = validate_asset_read(
         input.asset_first,
         &input.observation.asset_id,
         &input.observation.condition_id,
+        input.expected_producer_instance_id,
         gate_token,
     )?;
     validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
@@ -585,10 +621,20 @@ fn verify_reference_fork_inner(
     if input.asset_first != input.asset_second {
         return Err(ReconciliationFailureReason::AssetReadChanged);
     }
+    validate_retired_archive(
+        &input.asset_first,
+        &input.source,
+        &input.observation.asset_id,
+        &input.observation.condition_id,
+        &input.expected_producer_instance_id,
+        input.expected_root_causal_seq,
+        gate_token,
+    )?;
     let (top, snapshot, evidence, lineage) = validate_asset_read(
         &input.asset_first,
         &input.observation.asset_id,
         &input.observation.condition_id,
+        &input.expected_producer_instance_id,
         gate_token,
     )?;
     validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
@@ -620,10 +666,12 @@ fn verify_reference_fork_inner(
         .convergence_causal_seq
         .ok_or(ReconciliationFailureReason::ConvergenceNotAtTail)?;
     let evidence_manifest = ReferenceForkEvidenceManifest {
-        schema_version: EVIDENCE_SCHEMA_VERSION,
+        schema_version: PROOF_MANIFEST_SCHEMA_VERSION,
         source: input.source.clone(),
-        verified_at_ms: input.now_ms,
+        verified_at_ms: input.verified_at_ms,
         gate_freshness_ms: input.gate_freshness_ms,
+        gate_first_read_at_ms: input.gate_first_read_at_ms,
+        gate_second_read_at_ms: input.gate_second_read_at_ms,
         gate_first: serde_json::to_value(gate_first)
             .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
         gate_second: serde_json::to_value(gate_second)
@@ -683,16 +731,21 @@ fn validate_gates<'a>(
     second: &'a ReferenceEvidenceGate,
     proof_end_ms: u64,
 ) -> Result<SemanticGate<'a>, ReconciliationFailureReason> {
+    if input.gate_second_read_at_ms < input.gate_first_read_at_ms
+        || input.verified_at_ms < input.gate_second_read_at_ms
+    {
+        return Err(ReconciliationFailureReason::GateTimeInvalid);
+    }
     let first_token = validate_gate(
         &input.source,
-        input.now_ms,
+        input.gate_first_read_at_ms,
         input.gate_freshness_ms,
         first,
         proof_end_ms,
     )?;
     let second_token = validate_gate(
         &input.source,
-        input.now_ms,
+        input.gate_second_read_at_ms,
         input.gate_freshness_ms,
         second,
         proof_end_ms,
@@ -711,7 +764,7 @@ fn validate_gates<'a>(
 
 fn validate_gate<'a>(
     source: &str,
-    now_ms: u64,
+    read_at_ms: u64,
     gate_freshness_ms: u64,
     gate: &'a ReferenceEvidenceGate,
     proof_end_ms: u64,
@@ -728,10 +781,10 @@ fn validate_gate<'a>(
     let raw_gap_epoch = gate
         .raw_gap_epoch
         .ok_or(ReconciliationFailureReason::GateNotReady)?;
-    if gate.published_at_ms > now_ms || gate.published_at_ms < proof_end_ms {
+    if gate.published_at_ms > read_at_ms || gate.published_at_ms < proof_end_ms {
         return Err(ReconciliationFailureReason::GateTimeInvalid);
     }
-    if now_ms.saturating_sub(gate.published_at_ms) > gate_freshness_ms {
+    if read_at_ms.saturating_sub(gate.published_at_ms) > gate_freshness_ms {
         return Err(ReconciliationFailureReason::GateStale);
     }
     Ok(SemanticGate {
@@ -741,12 +794,67 @@ fn validate_gate<'a>(
     })
 }
 
+fn validate_retired_archive(
+    read: &ReferenceAssetRead,
+    source: &str,
+    expected_asset_id: &str,
+    expected_condition_id: &str,
+    expected_producer_instance_id: &str,
+    expected_root_causal_seq: u64,
+    gate: SemanticGate<'_>,
+) -> Result<(), ReconciliationFailureReason> {
+    let archive = read
+        .retired_archive
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::AwaitingRetiredEvidence)?;
+    let (Some(top), Some(snapshot), Some(evidence)) = (&read.top, &read.snapshot, &read.evidence)
+    else {
+        return Err(ReconciliationFailureReason::RetiredEvidenceInvalid);
+    };
+    if archive.schema_version != EVIDENCE_SCHEMA_VERSION
+        || top.schema_version != VIEW_SCHEMA_VERSION
+        || snapshot.schema_version != VIEW_SCHEMA_VERSION
+        || evidence.schema_version != EVIDENCE_SCHEMA_VERSION
+        || archive.source != source
+        || expected_producer_instance_id.is_empty()
+        || archive.producer_instance_id != expected_producer_instance_id
+        || archive.producer_instance_id != evidence.producer_instance_id
+        || top.asset_id != expected_asset_id
+        || snapshot.asset_id != expected_asset_id
+        || evidence.asset_id != expected_asset_id
+        || top.condition_id != expected_condition_id
+        || snapshot.condition_id != expected_condition_id
+        || evidence.condition_id != expected_condition_id
+        || archive.archived_at_ms == 0
+        || archive.archived_at_ms != top.published_at_ms
+        || archive.archived_at_ms != snapshot.published_at_ms
+        || archive.archived_at_ms != evidence.published_at_ms
+        || archive.view_version == 0
+        || archive.view_version != top.view_version
+        || archive.view_version != snapshot.view_version
+        || archive.view_version != evidence.view_version
+        || expected_root_causal_seq == 0
+        || archive.root_causal_seq != expected_root_causal_seq
+        || evidence.lineage.root_causal_seq != Some(expected_root_causal_seq)
+        || !valid_sha256_hex(&archive.payload_sha256)
+    {
+        return Err(ReconciliationFailureReason::RetiredEvidenceInvalid);
+    }
+    if archive.producer_instance_id != gate.producer_instance_id
+        || evidence.producer_instance_id != gate.producer_instance_id
+    {
+        return Err(ReconciliationFailureReason::GateChanged);
+    }
+    Ok(())
+}
+
 fn validate_evidence_gate_time(
     evidence: &ReferenceEvidenceDocument,
     gate: &ReferenceEvidenceGate,
     proof_end_ms: u64,
 ) -> Result<(), ReconciliationFailureReason> {
     if evidence.ingress_fence.started_at_ms <= proof_end_ms
+        || evidence.published_at_ms < evidence.ingress_fence.started_at_ms
         || gate.published_at_ms < evidence.published_at_ms
     {
         return Err(ReconciliationFailureReason::GateTimeInvalid);
@@ -758,6 +866,7 @@ fn validate_asset_read<'a>(
     read: &'a ReferenceAssetRead,
     asset_id: &str,
     condition_id: &str,
+    expected_producer_instance_id: &str,
     gate: SemanticGate<'_>,
 ) -> Result<
     (
@@ -817,7 +926,8 @@ fn validate_asset_read<'a>(
     if !common_identity {
         return Err(ReconciliationFailureReason::AssetIdentityMismatch);
     }
-    if evidence.producer_instance_id != gate.producer_instance_id
+    if evidence.producer_instance_id != expected_producer_instance_id
+        || evidence.producer_instance_id != gate.producer_instance_id
         || evidence.global_invalidation_epoch != gate.global_invalidation_epoch
     {
         return Err(ReconciliationFailureReason::GateChanged);
@@ -869,7 +979,7 @@ fn validate_asset_read<'a>(
         || descriptor.run_id != evidence.producer_instance_id
         || evidence.journal.run_id != evidence.producer_instance_id
         || evidence.journal.raw.run_id != evidence.producer_instance_id
-        || evidence.journal.raw.gap_epoch != gate.raw_gap_epoch
+        || evidence.journal.raw.gap_epoch != lineage.raw_gap_epoch
         || !evidence.journal.writer_alive
         || !evidence.journal.raw.writer_alive
         || evidence.journal.accepted_causal_seq != evidence.journal.persisted_causal_seq
@@ -1627,6 +1737,14 @@ fn compare_decimal_timestamps(left: &str, right: &str) -> Option<std::cmp::Order
 
 fn valid_sha1_hex(value: &str) -> bool {
     value.len() == 40
+        && value
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
         && value
             .as_bytes()
             .iter()

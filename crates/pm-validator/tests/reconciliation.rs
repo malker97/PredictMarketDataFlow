@@ -17,9 +17,9 @@ use pm_validator::{
     ReferenceForkObservation, ReferenceForkPreflightInput, ReferenceForkVerification,
     ReferenceForkVerificationInput, ReferenceIngressFence, ReferenceJournalCheckpoint,
     ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
-    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceSyncState, RestCausalContext,
-    SequentialScanCoverage, StablePrefixWitness, VerifiedWsHashEntry, ViewSnapshotDocument,
-    ViewSyncState, ViewTopDocument, WsCausalContext,
+    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceRetiredArchiveIdentity,
+    ReferenceSyncState, RestCausalContext, SequentialScanCoverage, StablePrefixWitness,
+    VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument, WsCausalContext,
 };
 
 const ASSET: &str = "asset-a";
@@ -359,6 +359,15 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
         },
     };
     let asset = ReferenceAssetRead {
+        retired_archive: Some(ReferenceRetiredArchiveIdentity {
+            schema_version: 1,
+            source: "crypto-hourly".to_owned(),
+            producer_instance_id: RUN.to_owned(),
+            archived_at_ms: published_at_ms,
+            view_version,
+            root_causal_seq: 1,
+            payload_sha256: "1".repeat(64),
+        }),
         top: Some(top),
         snapshot: Some(snapshot),
         evidence: Some(evidence),
@@ -375,7 +384,11 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
     };
     ReferenceForkVerificationInput {
         source: "crypto-hourly".to_owned(),
-        now_ms: 2_800,
+        expected_producer_instance_id: RUN.to_owned(),
+        expected_root_causal_seq: 1,
+        gate_first_read_at_ms: 2_650,
+        gate_second_read_at_ms: 2_750,
+        verified_at_ms: 2_800,
         gate_freshness_ms: 1_000,
         gate_first: Some(gate(2_600)),
         asset_first: asset.clone(),
@@ -456,7 +469,9 @@ fn replace_synced_hash(state: &mut ReferenceBookState, hash: &str) {
 fn preflight(input: &ReferenceForkVerificationInput) -> Result<(), ReconciliationFailureReason> {
     preflight_reference_fork(ReferenceForkPreflightInput {
         source: &input.source,
-        now_ms: input.now_ms,
+        expected_producer_instance_id: &input.expected_producer_instance_id,
+        expected_root_causal_seq: input.expected_root_causal_seq,
+        gate_first_read_at_ms: input.gate_first_read_at_ms,
         gate_freshness_ms: input.gate_freshness_ms,
         gate_first: input.gate_first.as_ref(),
         asset_first: &input.asset_first,
@@ -531,7 +546,7 @@ fn independently_replays_upstream_fork_and_higher_exact_convergence() {
 #[test]
 fn preflight_rejects_stale_or_unready_gate_before_scan() {
     let mut stale = fixture(false);
-    stale.now_ms = stale
+    stale.gate_first_read_at_ms = stale
         .gate_first
         .as_ref()
         .expect("gate")
@@ -553,11 +568,18 @@ fn preflight_rejects_stale_or_unready_gate_before_scan() {
 
 #[test]
 fn preflight_rejects_missing_or_invalid_asset_evidence_before_scan() {
+    let mut awaiting = fixture(false);
+    awaiting.asset_first.retired_archive = None;
+    assert_eq!(
+        preflight(&awaiting),
+        Err(ReconciliationFailureReason::AwaitingRetiredEvidence)
+    );
+
     let mut missing = fixture(false);
     missing.asset_first.evidence = None;
     assert_eq!(
         preflight(&missing),
-        Err(ReconciliationFailureReason::MissingEvidence)
+        Err(ReconciliationFailureReason::RetiredEvidenceInvalid)
     );
 
     let mut pending = fixture(false);
@@ -571,6 +593,99 @@ fn preflight_rejects_missing_or_invalid_asset_evidence_before_scan() {
     assert_eq!(
         preflight(&pending),
         Err(ReconciliationFailureReason::CheckpointInvalid)
+    );
+}
+
+#[test]
+fn gate_freshness_is_bound_to_each_read_completion_not_scan_completion() {
+    let mut input = fixture(false);
+    input
+        .gate_second
+        .as_mut()
+        .expect("second gate")
+        .published_at_ms = 100_000;
+    input.gate_second_read_at_ms = 100_050;
+    input.verified_at_ms = 100_060;
+
+    assert!(matches!(
+        verify_reference_fork(&input),
+        ReferenceForkVerification::Reconciled(_)
+    ));
+
+    let mut stale_second = input;
+    stale_second.gate_second_read_at_ms = 101_001;
+    stale_second.verified_at_ms = 101_002;
+    assert_unresolved(&stale_second, ReconciliationFailureReason::GateStale);
+}
+
+#[test]
+fn gate_read_time_reversal_and_invalid_retired_identity_fail_closed() {
+    let mut reversed = fixture(false);
+    reversed.gate_first_read_at_ms = 2_800;
+    reversed.gate_second_read_at_ms = 2_750;
+    reversed.verified_at_ms = 2_900;
+    assert_unresolved(&reversed, ReconciliationFailureReason::GateTimeInvalid);
+
+    let mut bad_archive = fixture(false);
+    bad_archive
+        .asset_first
+        .retired_archive
+        .as_mut()
+        .expect("retired archive")
+        .producer_instance_id = "wrong-producer".to_owned();
+    assert_eq!(
+        preflight(&bad_archive),
+        Err(ReconciliationFailureReason::RetiredEvidenceInvalid)
+    );
+
+    let mut bad_nested_schema = fixture(false);
+    bad_nested_schema
+        .asset_first
+        .top
+        .as_mut()
+        .expect("retired top")
+        .schema_version += 1;
+    assert_eq!(
+        preflight(&bad_nested_schema),
+        Err(ReconciliationFailureReason::RetiredEvidenceInvalid),
+        "unknown schemas inside an immutable archive are terminal archive corruption"
+    );
+
+    let mut bad_root = fixture(false);
+    bad_root
+        .asset_first
+        .retired_archive
+        .as_mut()
+        .expect("retired archive")
+        .root_causal_seq += 1;
+    assert_eq!(
+        preflight(&bad_root),
+        Err(ReconciliationFailureReason::RetiredEvidenceInvalid)
+    );
+
+    let mut bad_digest = fixture(false);
+    bad_digest
+        .asset_first
+        .retired_archive
+        .as_mut()
+        .expect("retired archive")
+        .payload_sha256 = "not-a-sha256".to_owned();
+    assert_eq!(
+        preflight(&bad_digest),
+        Err(ReconciliationFailureReason::RetiredEvidenceInvalid)
+    );
+
+    let mut producer_rollover = fixture(false);
+    for gate in [
+        producer_rollover.gate_first.as_mut().expect("first gate"),
+        producer_rollover.gate_second.as_mut().expect("second gate"),
+    ] {
+        gate.producer_instance_id = "producer-b".to_owned();
+    }
+    assert_eq!(
+        preflight(&producer_rollover),
+        Err(ReconciliationFailureReason::GateChanged),
+        "a new producer gate cannot authorize the candidate producer's archive"
     );
 }
 
@@ -843,7 +958,10 @@ fn recorder_gap_bad_hash_and_missing_evidence_fail_closed() {
     let mut missing = fixture(false);
     missing.asset_first.evidence = None;
     missing.asset_second.evidence = None;
-    assert_unresolved(&missing, ReconciliationFailureReason::MissingEvidence);
+    assert_unresolved(
+        &missing,
+        ReconciliationFailureReason::RetiredEvidenceInvalid,
+    );
 }
 
 #[test]
@@ -870,6 +988,18 @@ fn changed_gate_or_asset_double_read_is_unresolved() {
         .expect("evidence")
         .view_version += 1;
     assert_unresolved(&asset, ReconciliationFailureReason::AssetReadChanged);
+
+    let mut archive_bytes = fixture(false);
+    archive_bytes
+        .asset_second
+        .retired_archive
+        .as_mut()
+        .expect("retired archive")
+        .payload_sha256 = "2".repeat(64);
+    assert_unresolved(
+        &archive_bytes,
+        ReconciliationFailureReason::AssetReadChanged,
+    );
 }
 
 #[test]
@@ -886,6 +1016,26 @@ fn ingress_fence_must_start_after_convergence_and_checkpoint_must_be_drained() {
     }
     assert_unresolved(&overlapping, ReconciliationFailureReason::GateTimeInvalid);
 
+    let mut published_before_fence = fixture(false);
+    for asset in [
+        &mut published_before_fence.asset_first,
+        &mut published_before_fence.asset_second,
+    ] {
+        let evidence = asset.evidence.as_mut().expect("evidence");
+        evidence.published_at_ms = evidence.ingress_fence.started_at_ms.saturating_sub(1);
+        asset.top.as_mut().expect("top").published_at_ms = evidence.published_at_ms;
+        asset.snapshot.as_mut().expect("snapshot").published_at_ms = evidence.published_at_ms;
+        asset
+            .retired_archive
+            .as_mut()
+            .expect("retired archive")
+            .archived_at_ms = evidence.published_at_ms;
+    }
+    assert_unresolved(
+        &published_before_fence,
+        ReconciliationFailureReason::GateTimeInvalid,
+    );
+
     let mut raw_pending = fixture(false);
     for asset in [&mut raw_pending.asset_first, &mut raw_pending.asset_second] {
         asset
@@ -897,6 +1047,24 @@ fn ingress_fence_must_start_after_convergence_and_checkpoint_must_be_drained() {
             .accepted_record_id += 1;
     }
     assert_unresolved(&raw_pending, ReconciliationFailureReason::CheckpointInvalid);
+
+    let mut ingress_pending = fixture(false);
+    for asset in [
+        &mut ingress_pending.asset_first,
+        &mut ingress_pending.asset_second,
+    ] {
+        asset
+            .evidence
+            .as_mut()
+            .expect("evidence")
+            .journal
+            .raw
+            .ingress_started_seq += 1;
+    }
+    assert_unresolved(
+        &ingress_pending,
+        ReconciliationFailureReason::CheckpointInvalid,
+    );
 
     let mut journal_pending = fixture(false);
     for asset in [
