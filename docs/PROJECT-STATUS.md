@@ -107,8 +107,18 @@ catalog round 的全部 assets 都有 raw 对账的 content-resolved（`EXACT` �
 | T2.3m | 038371f | lineage-root range scanning 容量设计卡（实现待排期）|
 | T3.1j | 5a4fe01 | expired authorized prefix 的 schema-v4 独立事后分类 |
 | T3.5j | 本提交 | 上述 proof-liveness 修复双环境发布、证据归档与新 VM strict soak |
+| T4.1 | 本提交 | BTC/ETH binary best-ask 历史效率分析；VM/AWS frozen/closed 录制双环境复核 |
 
 ### 进行中 / 下一步
+- **T4.1 已完成，当前 retained 样本未发现 binary ask-sum `< 1`**：新增 fixed-point、同一
+  `price_change` event 原子双边 analyzer；local smoke 21,943、VM 38,480,754、AWS 23,069,802
+  个 atomic pair observations 的 `<1` 与 episode 均为 0，两地全局最小 sum 都是 1.001。因此
+  持续时间是 N/A（没有 episode），不是 0 微秒。VM/AWS 分别纳入 112/68 个 frozen 或 managed
+  closed raw files，active/deleted epoch 排除，纳入 raw 文件 identity/SHA 与服务 continuity 全通过；managed
+  子集 raw candidate 为 0，故 strict-causal candidate 子集也为 0。范围仅为已保留 BTC/ETH hourly
+  原子 event，存在 retained gap，不能外推为全站/全时段或成交可行性。完整结果见
+  `docs/binary-ask-efficiency-analysis.md` 与
+  `docs/tasks/T4.1-binary-ask-efficiency-analysis.md`。
 - **T3.5j 已完成双环境同步，新的 T3.2c strict 窗口正在运行**：VM/AWS 均已部署精确
   source `5a4fe0179b0bb895b0202da812e7f6f7241a5e66`，包含 T3.1i、T2.3k、T3.2e、T3.4d、
   64 GiB effective scan cap 与 T3.1j schema v4。两地当前均为 28/28 Synced，WS/discovery
