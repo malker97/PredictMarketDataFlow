@@ -1495,10 +1495,27 @@ impl MarketWsProtocol {
                 let root_replay_equivalent = isolated_root
                     .as_ref()
                     .is_some_and(|isolated| isolated.reference_replay_equivalent(book));
-                let resync_request = result.1.clone().map(|reason| ResyncRequest {
+                // Preserve a newly observed typed fault. The disconnected fallback is only needed
+                // when the book was already Dirty, so `newly_dirty_reason` intentionally returned
+                // no producer even though the one-shot fresh-session dump failed to recover it.
+                let resync_trigger =
+                    result
+                        .1
+                        .clone()
+                        .map(ResyncTrigger::IntegrityFault)
+                        .or_else(|| {
+                            (fresh_session_snapshot
+                                && matches!(
+                                    before,
+                                    SyncStateKind::Dirty | SyncStateKind::Resyncing
+                                )
+                                && book.sync_state().kind() != SyncStateKind::Synced)
+                                .then_some(ResyncTrigger::Disconnected)
+                        });
+                let resync_request = resync_trigger.map(|trigger| ResyncRequest {
                     asset_id: asset_id.clone(),
                     market: book.market().to_owned(),
-                    trigger: ResyncTrigger::IntegrityFault(reason),
+                    trigger,
                     connection_generation,
                     recovery_token: book.recovery_token(),
                 });
