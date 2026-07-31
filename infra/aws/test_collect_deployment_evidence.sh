@@ -41,8 +41,87 @@ for invalid in \
     fi
 done
 
+profile_scratch=$(mktemp -d)
+trap 'rm -rf "$profile_scratch"' EXIT
+cat >"$profile_scratch/aws.expected" <<'EOF'
+profile=aws
+validator_unit=pm-validator@crypto-hourly.service
+validation_file=/var/lib/pm-validator-crypto-hourly/validation.jsonl
+dashboard_origin=http://127.0.0.1:8765
+EOF
+cat >"$profile_scratch/vm.expected" <<'EOF'
+profile=vm
+validator_unit=pm-soak-validator.service
+validation_file=/home/zhengmao/soak/validation.jsonl
+dashboard_origin=http://192.168.50.110:8080
+EOF
+cmp "$profile_scratch/aws.expected" <("$script" --show-profile aws)
+cmp "$profile_scratch/vm.expected" <("$script" --show-profile vm)
+if "$script" --show-profile arbitrary >/dev/null 2>&1; then
+    echo "evidence collector accepted an arbitrary profile" >&2
+    exit 1
+fi
+
+vm_start=2026-07-28T22:24:39Z
+vm_run=1785277479785-284698
+vm_hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+vm_invocation=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+vm_process_start='Tue 2026-07-28 22:24:30 UTC'
+vm_proof=$(jq -n \
+    --arg start "$vm_start" \
+    --arg run "$vm_run" \
+    --arg hash "$vm_hash" '{
+        schema_version: 1,
+        unit: "pm-marketdata@crypto-hourly.service",
+        soak_start: $start,
+        validator_run_id: $run,
+        release: "/home/zhengmao/releases/polymarket-test",
+        release_manifest_path: "/home/zhengmao/releases/polymarket-test/MANIFEST.txt",
+        release_binary_path: "/home/zhengmao/releases/polymarket-test/bin/pm-marketdata",
+        release_manifest_sha256: $hash,
+        release_binary_sha256: $hash,
+        binary_sha256: $hash,
+        main_pid: 42,
+        invocation_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        n_restarts: 0,
+        active_enter_timestamp: "Tue 2026-07-28 22:24:30 UTC",
+        active_enter_monotonic: 123456
+    }')
+printf '%s\n' "$vm_proof" | "$script" --validate-vm-proof "$vm_run" "$vm_start"
+printf '%s\n' "$vm_proof" | "$script" --validate-vm-runtime \
+    42 "$vm_invocation" 0 "$vm_process_start" 123456 "$vm_hash" "$vm_hash"
+for invalid_vm_proof in \
+    "$(jq '.validator_run_id = "1785277479785-1"' <<<"$vm_proof")" \
+    "$(jq '.release = "/opt/polymarket/current"' <<<"$vm_proof")" \
+    "$(jq '.release = "/home/zhengmao/releases/polymarket-test/../../escape"' <<<"$vm_proof")" \
+    "$(jq '.release_manifest_path = "/tmp/MANIFEST.txt"' <<<"$vm_proof")" \
+    "$(jq '.binary_sha256 = "not-a-hash"' <<<"$vm_proof")"; do
+    if printf '%s\n' "$invalid_vm_proof" \
+        | "$script" --validate-vm-proof "$vm_run" "$vm_start"; then
+        echo "VM continuity proof gate accepted invalid metadata" >&2
+        exit 1
+    fi
+done
+if printf '%s\n' "$vm_proof" | "$script" --validate-vm-runtime \
+    43 "$vm_invocation" 0 "$vm_process_start" 123456 "$vm_hash" "$vm_hash"; then
+    echo "VM runtime proof gate accepted the wrong marketdata PID" >&2
+    exit 1
+fi
+if printf '%s\n' "$vm_proof" | "$script" --validate-vm-runtime \
+    42 "$vm_invocation" 0 "$vm_process_start" 123456 \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "$vm_hash"; then
+    echo "VM runtime proof gate accepted the wrong live binary hash" >&2
+    exit 1
+fi
+
 grep -F 'validator_pid_before=$(systemctl show "$validator_unit" -p MainPID --value)' \
     "$script" >/dev/null
 grep -F '"$output/validation.jsonl" --run-id "$validator_run_id"' "$script" >/dev/null
 grep -F 'InvocationID --value) == "$validator_invocation_before"' "$script" >/dev/null
 grep -F 'ActiveState --value) == active' "$script" >/dev/null
+grep -F 'cp "$validation_file" "$output/validation.jsonl"' "$script" >/dev/null
+grep -F 'vm_proof_matches "$validator_run_id" "${vm_start_lines[0]}"' "$script" >/dev/null
+grep -F '[[ ${#vm_run_lines[@]} -eq 1 && ${vm_run_lines[0]} == "$validator_run_id" ]]' \
+    "$script" >/dev/null
+grep -F '[[ ! -e $vm_breach_file ]]' "$script" >/dev/null
+grep -F '"$dashboard_origin/api/v1/health"' "$script" >/dev/null

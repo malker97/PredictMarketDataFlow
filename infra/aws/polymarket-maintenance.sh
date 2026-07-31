@@ -4,6 +4,7 @@ set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+PROFILE=aws
 VALIDATOR_SERVICE=pm-validator@crypto-hourly.service
 DASHBOARD_SERVICE=pm-dashboard.service
 MARKETDATA_SERVICE=pm-marketdata@crypto-hourly.service
@@ -23,7 +24,7 @@ findmnt_cmd() {
 }
 
 collector_cmd() {
-    "$COLLECTOR" "$@"
+    "$COLLECTOR" --profile "$PROFILE" "$@"
 }
 
 status_cmd() {
@@ -36,6 +37,30 @@ curl_cmd() {
 
 sleep_cmd() {
     sleep "$@"
+}
+
+usage() {
+    echo "usage: polymarket-maintenance [--profile aws|vm] [--dry-run|--execute]" >&2
+}
+
+apply_profile() {
+    case $1 in
+        aws)
+            PROFILE=aws
+            VALIDATOR_SERVICE=pm-validator@crypto-hourly.service
+            HEALTH_URL=http://127.0.0.1:8765/api/v1/health
+            ;;
+        vm)
+            PROFILE=vm
+            VALIDATOR_SERVICE=pm-soak-validator.service
+            HEALTH_URL=http://192.168.50.110:8080/api/v1/health
+            ;;
+        *)
+            echo "unsupported maintenance profile: $1" >&2
+            echo "allowed maintenance profiles: aws, vm" >&2
+            return 2
+            ;;
+    esac
 }
 
 require_root() {
@@ -78,11 +103,16 @@ show_runtime() {
 }
 
 print_plan() {
+    local execute_args=--execute
+    if [[ $PROFILE == vm ]]; then
+        execute_args="--profile vm --execute"
+    fi
+
     cat <<EOF
 dry_run=true
 No service, package, or reboot action was executed.
 
-Execution requires: sudo /usr/local/sbin/polymarket-maintenance --execute
+Execution requires: sudo /usr/local/sbin/polymarket-maintenance $execute_args
 Precondition: all four protected services active, both data mounts present, and the deployment
 evidence collector passes. Evidence is sealed before the first stop.
 
@@ -186,6 +216,7 @@ start_protected_services() {
 execute_maintenance() {
     local evidence_name
 
+    apply_profile "$PROFILE"
     require_root
     acquire_lock
     assert_active
@@ -212,25 +243,46 @@ execute_maintenance() {
 }
 
 main() {
-    case ${1:---dry-run} in
-        --dry-run)
-            [[ $# -le 1 ]] || {
-                echo "usage: polymarket-maintenance [--dry-run|--execute]" >&2
+    local mode=--dry-run
+    local mode_seen=false
+    local profile_seen=false
+
+    local requested_profile=aws
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --profile)
+                [[ $# -ge 2 && $profile_seen == false ]] || {
+                    usage
+                    return 2
+                }
+                requested_profile=$2
+                profile_seen=true
+                shift 2
+                ;;
+            --dry-run | --execute)
+                [[ $mode_seen == false ]] || {
+                    usage
+                    return 2
+                }
+                mode=$1
+                mode_seen=true
+                shift
+                ;;
+            *)
+                usage
                 return 2
-            }
+                ;;
+        esac
+    done
+    apply_profile "$requested_profile" || return
+
+    case $mode in
+        --dry-run)
             show_runtime
             print_plan
             ;;
         --execute)
-            [[ $# -eq 1 ]] || {
-                echo "usage: polymarket-maintenance [--dry-run|--execute]" >&2
-                return 2
-            }
             execute_maintenance
-            ;;
-        *)
-            echo "usage: polymarket-maintenance [--dry-run|--execute]" >&2
-            return 2
             ;;
     esac
 }

@@ -31,6 +31,8 @@ for protected_service in \
     redis.service \
     pm-marketdata@crypto-hourly.service \
     pm-validator@crypto-hourly.service \
+    pm-soak-validator \
+    pm-soak-validator.service \
     pm-dashboard.service; do
     for protected_action in start stop force-stop restart try-restart reload force-reload; do
         assert_policy_denies "$protected_action" "$protected_service"
@@ -73,6 +75,7 @@ for my $unit (
     'redis.service',
     'pm-marketdata@crypto-hourly.service',
     'pm-validator@crypto-hourly.service',
+    'pm-soak-validator.service',
     'pm-dashboard.service',
 ) {
     die "needrestart does not deny $unit\n" unless denied($unit);
@@ -112,43 +115,52 @@ grep -F 'reboot_required=false' "$status_root/status" >/dev/null
 
 touch "$scratch/collector" "$scratch/status-reporter"
 chmod +x "$scratch/collector" "$scratch/status-reporter"
-(
-    # shellcheck source=polymarket-maintenance.sh
-    source "$maintenance_script"
-    COLLECTOR=$scratch/collector
-    STATUS_REPORTER=$scratch/status-reporter
 
-    systemctl_cmd() {
-        case $1 in
-            is-active)
-                return 0
-                ;;
-            start|stop)
-                printf '%s %s\n' "$1" "$2" >>"$scratch/orchestration.log"
-                ;;
-            show)
-                return 0
-                ;;
-            *)
-                fail "unexpected systemctl action: $*"
-                ;;
-        esac
-    }
-    findmnt_cmd() { return 0; }
-    collector_cmd() { printf 'collect %s\n' "$1" >>"$scratch/orchestration.log"; }
-    status_cmd() { printf 'status\n' >>"$scratch/orchestration.log"; }
-    health_is_ready() { printf 'health\n' >>"$scratch/orchestration.log"; return 0; }
-    require_root() { return 0; }
-    acquire_lock() { return 0; }
-    show_reboot_status() { printf 'reboot-status\n' >>"$scratch/orchestration.log"; }
+run_execution() {
+    local profile=$1 orchestration_log=$2
 
-    execute_maintenance
-) >/dev/null
+    (
+        # shellcheck source=polymarket-maintenance.sh
+        source "$maintenance_script"
+        apply_profile "$profile"
+        COLLECTOR=$scratch/collector
+        STATUS_REPORTER=$scratch/status-reporter
 
-sed -E 's/^collect maintenance-pre-[0-9]{8}T[0-9]{6}Z$/collect maintenance-pre-TIMESTAMP/' \
-    "$scratch/orchestration.log" >"$scratch/orchestration.normalized"
-cat >"$scratch/orchestration.expected" <<'EOF'
-collect maintenance-pre-TIMESTAMP
+        systemctl_cmd() {
+            case $1 in
+                is-active)
+                    return 0
+                    ;;
+                start | stop)
+                    printf '%s %s\n' "$1" "$2" >>"$orchestration_log"
+                    ;;
+                show)
+                    return 0
+                    ;;
+                *)
+                    fail "unexpected systemctl action: $*"
+                    ;;
+            esac
+        }
+        findmnt_cmd() { return 0; }
+        collector_cmd() { printf 'collect %s %s\n' "$PROFILE" "$1" >>"$orchestration_log"; }
+        status_cmd() { printf 'status\n' >>"$orchestration_log"; }
+        health_is_ready() { printf 'health\n' >>"$orchestration_log"; return 0; }
+        require_root() { return 0; }
+        acquire_lock() { return 0; }
+        show_reboot_status() { printf 'reboot-status\n' >>"$orchestration_log"; }
+
+        execute_maintenance
+    ) >/dev/null
+}
+
+run_execution aws "$scratch/aws-orchestration.log"
+run_execution vm "$scratch/vm-orchestration.log"
+
+sed -E 's/^collect aws maintenance-pre-[0-9]{8}T[0-9]{6}Z$/collect aws maintenance-pre-TIMESTAMP/' \
+    "$scratch/aws-orchestration.log" >"$scratch/aws-orchestration.normalized"
+cat >"$scratch/aws-orchestration.expected" <<'EOF'
+collect aws maintenance-pre-TIMESTAMP
 stop pm-validator@crypto-hourly.service
 stop pm-dashboard.service
 stop pm-marketdata@crypto-hourly.service
@@ -161,8 +173,16 @@ start pm-validator@crypto-hourly.service
 status
 reboot-status
 EOF
-cmp "$scratch/orchestration.expected" "$scratch/orchestration.normalized" \
-    || fail "maintenance stop/start order changed"
+cmp "$scratch/aws-orchestration.expected" "$scratch/aws-orchestration.normalized" \
+    || fail "AWS maintenance stop/start order changed"
+
+sed -E 's/^collect vm maintenance-pre-[0-9]{8}T[0-9]{6}Z$/collect vm maintenance-pre-TIMESTAMP/' \
+    "$scratch/vm-orchestration.log" >"$scratch/vm-orchestration.normalized"
+sed -e 's/collect aws /collect vm /' \
+    -e 's/pm-validator@crypto-hourly\.service/pm-soak-validator.service/g' \
+    "$scratch/aws-orchestration.expected" >"$scratch/vm-orchestration.expected"
+cmp "$scratch/vm-orchestration.expected" "$scratch/vm-orchestration.normalized" \
+    || fail "VM maintenance stop/start order changed"
 
 (
     # shellcheck source=polymarket-maintenance.sh
@@ -173,13 +193,84 @@ cmp "$scratch/orchestration.expected" "$scratch/orchestration.normalized" \
     }
     findmnt_cmd() { return 0; }
     main
-) >/dev/null
+) >"$scratch/aws-dry-run-plan"
 if grep -Eq '(^| )(start|stop|restart|reboot|poweroff)( |$)' "$scratch/dry-run-systemctl.log"; then
     fail "dry-run attempted a mutating systemctl action"
 fi
+grep -F 'sudo /usr/local/sbin/polymarket-maintenance --execute' \
+    "$scratch/aws-dry-run-plan" >/dev/null
+if grep -F -- '--profile aws' "$scratch/aws-dry-run-plan" >/dev/null; then
+    fail "AWS default dry-run output lost its existing CLI compatibility"
+fi
+
+(
+    # shellcheck source=polymarket-maintenance.sh
+    source "$maintenance_script"
+    systemctl_cmd() { return 0; }
+    findmnt_cmd() { return 0; }
+    main --profile vm --dry-run
+) >"$scratch/vm-dry-run-plan"
+grep -F 'sudo /usr/local/sbin/polymarket-maintenance --profile vm --execute' \
+    "$scratch/vm-dry-run-plan" >/dev/null
+grep -F '1. pm-soak-validator.service' "$scratch/vm-dry-run-plan" >/dev/null
+
+set +e
+"$maintenance_script" --profile arbitrary --dry-run \
+    >"$scratch/invalid-profile.out" 2>&1
+invalid_profile_rc=$?
+set -e
+[[ $invalid_profile_rc -eq 2 ]] || fail "invalid maintenance profile was not rejected"
+grep -F 'unsupported maintenance profile: arbitrary' "$scratch/invalid-profile.out" >/dev/null
+
+set +e
+"$maintenance_script" --profile aws --profile vm --dry-run \
+    >"$scratch/duplicate-profile.out" 2>&1
+duplicate_profile_rc=$?
+set -e
+[[ $duplicate_profile_rc -eq 2 ]] || fail "duplicate maintenance profile was not rejected"
+
+(
+    # shellcheck source=polymarket-maintenance.sh
+    source "$maintenance_script"
+    apply_profile vm
+    printf '%s\n%s\n%s\n' "$PROFILE" "$VALIDATOR_SERVICE" "$HEALTH_URL"
+) >"$scratch/vm-profile"
+cat >"$scratch/vm-profile.expected" <<'EOF'
+vm
+pm-soak-validator.service
+http://192.168.50.110:8080/api/v1/health
+EOF
+cmp "$scratch/vm-profile.expected" "$scratch/vm-profile" \
+    || fail "VM maintenance profile does not bind exact unit and health endpoint"
+
+cat >"$scratch/capture-collector" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$scratch/collector-args"
+EOF
+chmod +x "$scratch/capture-collector"
+(
+    # shellcheck source=polymarket-maintenance.sh
+    source "$maintenance_script"
+    apply_profile aws
+    COLLECTOR=$scratch/capture-collector
+    collector_cmd aws-fixture
+)
+(
+    # shellcheck source=polymarket-maintenance.sh
+    source "$maintenance_script"
+    apply_profile vm
+    COLLECTOR=$scratch/capture-collector
+    collector_cmd vm-fixture
+)
+cat >"$scratch/collector-args.expected" <<'EOF'
+--profile aws aws-fixture
+--profile vm vm-fixture
+EOF
+cmp "$scratch/collector-args.expected" "$scratch/collector-args" \
+    || fail "maintenance did not bind the exact AWS/VM evidence collector profile"
 
 if grep -Eq '(^|[[:space:]])(apt|apt-get|unattended-upgrade|shutdown|reboot)([[:space:]]|$)' \
-    "$scratch/orchestration.log"; then
+    "$scratch/aws-orchestration.log" "$scratch/vm-orchestration.log"; then
     fail "maintenance execution invoked package or reboot automation"
 fi
 

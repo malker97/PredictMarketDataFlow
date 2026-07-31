@@ -51,8 +51,8 @@ these controls through `cloud-init.sh`:
   `/etc/apt/apt.conf.d/99-polymarket-unattended-upgrades` (`0644 root:root`): explicitly disables
   automatic reboot without changing allowed origins, cadence, or package selection.
 - `host/polymarket-needrestart.conf` -> `/etc/needrestart/conf.d/polymarket.conf`
-  (`0644 root:root`): excludes `pm-marketdata@*`, `pm-validator@*`, `pm-dashboard`, and Redis from
-  Ubuntu 24.04's automatic `needrestart` action.
+  (`0644 root:root`): excludes `pm-marketdata@*`, `pm-validator@*`, `pm-soak-validator`,
+  `pm-dashboard`, and Redis from Ubuntu 24.04's automatic `needrestart` action.
 - `host/polymarket-policy-rc.d` -> `/usr/local/libexec/polymarket-policy-rc.d`, linked from
   `/usr/sbin/policy-rc.d`: returns Debian policy code 101 for package-script start/stop/restart of
   the protected units. Unrelated services and non-mutating status checks remain allowed. Cloud-init
@@ -88,12 +88,34 @@ Only the explicit flag executes maintenance:
 sudo /usr/local/sbin/polymarket-maintenance --execute
 ```
 
+The AWS profile remains the default, including its validator unit, loopback dashboard endpoint, and
+evidence paths. The Proxmox soak must select its closed VM profile explicitly on both the read-only
+review and execute commands:
+
+```sh
+sudo /usr/local/sbin/polymarket-maintenance --profile vm --dry-run
+sudo /usr/local/sbin/polymarket-maintenance --profile vm --execute
+```
+
+Only the exact `aws` and `vm` profiles are accepted; there is no arbitrary unit, URL, or path
+override. The VM profile binds `pm-soak-validator.service`, the LAN health endpoint on port 8080,
+`~/soak/validation.jsonl`, and the current immutable START/RUN/continuity-proof release paths. It
+fails before the first stop if the run does not match the live validator PID, a continuity breach is
+latched, the proof does not match the live marketdata identity and release hashes, or the current
+release is outside `/home/zhengmao/releases/polymarket-*`. The package lifecycle and needrestart
+guards protect both validator unit spellings regardless of which host runs the controlled
+maintenance script.
+
 Execution requires all protected services and both evidence mounts to be healthy. It first seals a
 normal deployment-evidence bundle, then stops validator -> dashboard -> marketdata -> Redis and
 starts Redis -> marketdata -> dashboard -> health gate -> validator. Any failure triggers a
 best-effort restore in the same dependency order. The script does not run APT and never invokes
 shutdown or reboot. If `reboot_required=true` remains afterward, schedule a separate approved reboot
 window; do not clear the marker by hand. It has no wallet, key, credential, or order-execution path.
+On the VM, the collector seals the current window before the first stop, and the deliberate
+marketdata/validator restart then ends that strict soak continuity window. After maintenance, use
+the approved soak archive/reset procedure to create a fresh START/RUN/proof/baseline; never carry the
+previous 24-hour verdict window across `--profile vm --execute`.
 
 This policy trades immediate activation of protected-daemon library fixes for process continuity:
 packages still install automatically, while the old mapped code remains live until the explicit
@@ -102,16 +124,19 @@ approved window. Ubuntu documents the Noble `needrestart` behavior in the
 [24.04 release notes](https://documentation.ubuntu.com/release-notes/24.04/) and unattended reboot
 controls in [Automatic updates](https://documentation.ubuntu.com/server/how-to/software/automatic-updates/).
 
-The evidence collector accepts a single directory name, not a path, and always writes below
-`/data/polymarket/deployments/`. Validator JSONL is append-only across process restarts, so the
-collector binds the snapshot to the unique run whose suffix matches the current validator PID and
-whose timestamp matches the current systemd process start, then checks the process identity again
-before sealing. The auditor requires an explicit `--run-id`, requires that run to be the terminal
-append segment, and checks every complete round in it (at least ten); it never searches older runs
-for one that passes. Unknown verdict/content values fail closed. Short `VIEW_DIRTY` episodes must
-resolve after at most two consecutive rounds and before the audit boundary, while any
-DRIFT/MISMATCH/source/non-resync fault still fails immediately. The live health and per-asset
-comparison gates remain strictly all-Synced and Dirty-free.
+The evidence collector accepts an optional closed profile plus a single directory name, not a path,
+and always writes below `/data/polymarket/deployments/`. Omitting `--profile` preserves the AWS
+default. Validator JSONL is append-only across process restarts, so the collector binds the snapshot
+to the unique run whose suffix matches the profile's current validator PID and whose timestamp
+matches the current systemd process start, then checks the process identity again before sealing.
+For VM evidence it additionally binds the immutable soak START/RUN/proof, absence of the continuity
+breach latch, current marketdata PID/InvocationID/restart count, and live/proc/release hashes. The
+auditor requires an explicit `--run-id`, requires that run to be the terminal append segment, and
+checks every complete round in it (at least ten); it never searches older runs for one that passes.
+Unknown verdict/content values fail closed. Short `VIEW_DIRTY` episodes must resolve after at most
+two consecutive rounds and before the audit boundary, while any DRIFT/MISMATCH/source/non-resync
+fault still fails immediately. The live health and per-asset comparison gates remain strictly
+all-Synced and Dirty-free.
 
 Run the local fail-closed gate regression with:
 
