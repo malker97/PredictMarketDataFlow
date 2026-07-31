@@ -15,8 +15,9 @@ use pm_orderbook::{generate_orderbook_summary_hash, OrderBook, SyncState};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ReferenceForkEvidenceManifest, ReferenceForkProof, ViewSnapshotDocument, ViewSyncState,
-    ViewTopDocument,
+    ExpiredAuthorizedPrefixWitness, ReferenceForkChainWitness, ReferenceForkClassification,
+    ReferenceForkEvidenceManifest, ReferenceForkProof, ReferenceForkReplayCandidateState,
+    VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
 };
 
 pub use crate::model::ReferenceForkPrefixWitness as StablePrefixWitness;
@@ -355,6 +356,9 @@ pub struct ReferenceForkObservation {
     pub ws_timestamp: String,
     pub ws_hash: String,
     pub view_version: u64,
+    /// Exact immutable candidate snapshot publication and chain, never a later Redis read.
+    pub candidate_snapshot_published_at_ms: u64,
+    pub candidate_verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
     pub rest_book: OrderBookResponse,
 }
 
@@ -439,10 +443,15 @@ pub enum ReconciliationFailureReason {
     ReplayResponseMetadataMismatch,
     ReplayResponseHashMismatch,
     CandidateNotFound,
+    CandidateStateAmbiguous,
     CandidateNotSelfVerified,
     RestNotSelfVerified,
     NotSameTimestampMismatch,
     IntraBatchPrefix,
+    PrefixClassificationMismatch,
+    PrefixMetadataInvalid,
+    PrefixStillAuthorized,
+    PrefixEvidenceMissing,
     PrefixEvidenceTruncated,
     ConvergenceNotHigher,
     ConvergenceNotExact,
@@ -485,10 +494,15 @@ impl ReconciliationFailureReason {
             Self::ReplayResponseMetadataMismatch => "replay_response_metadata_mismatch",
             Self::ReplayResponseHashMismatch => "replay_response_hash_mismatch",
             Self::CandidateNotFound => "candidate_not_found",
+            Self::CandidateStateAmbiguous => "candidate_state_ambiguous",
             Self::CandidateNotSelfVerified => "candidate_not_self_verified",
             Self::RestNotSelfVerified => "rest_not_self_verified",
             Self::NotSameTimestampMismatch => "not_same_timestamp_mismatch",
             Self::IntraBatchPrefix => "intra_batch_prefix",
+            Self::PrefixClassificationMismatch => "prefix_classification_mismatch",
+            Self::PrefixMetadataInvalid => "prefix_metadata_invalid",
+            Self::PrefixStillAuthorized => "prefix_still_authorized",
+            Self::PrefixEvidenceMissing => "prefix_evidence_missing",
             Self::PrefixEvidenceTruncated => "prefix_evidence_truncated",
             Self::ConvergenceNotHigher => "convergence_not_higher",
             Self::ConvergenceNotExact => "convergence_not_exact",
@@ -534,17 +548,25 @@ struct CompleteLineage<'a> {
     tail_state: &'a ReferenceBookState,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CandidateReplayMatch {
     causal_seq: u64,
-    rest_was_prefix: bool,
-    prefix_evidence_truncated: bool,
+    verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
 }
 
 struct ReplayResult {
-    candidate: Option<CandidateReplayMatch>,
+    candidates: Vec<CandidateReplayMatch>,
     convergence_causal_seq: Option<u64>,
     tail_book: OrderBook,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputedClassification {
+    UpstreamReferenceFork,
+    ExpiredAuthorizedPrefix {
+        candidate_match_index: usize,
+        replay_match_index: usize,
+    },
 }
 
 /// Rejects unusable Redis evidence and impossible candidate windows before filesystem I/O.
@@ -584,6 +606,7 @@ pub fn preflight_reference_fork(
     )?;
     validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
     validate_candidate_input(input.observation)?;
+    validate_candidate_classification_input(input.observation)?;
     validate_convergence_input(input.observation, input.convergence, evidence.view_version)?;
 
     if lineage.root_state.timestamp.as_deref().is_some_and(|root| {
@@ -644,6 +667,7 @@ fn verify_reference_fork_inner(
     let journal = validate_journal(&input.scan, evidence, lineage)?;
     validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage)?;
     validate_candidate_input(&input.observation)?;
+    validate_candidate_classification_input(&input.observation)?;
     validate_convergence_input(
         &input.observation,
         &input.convergence,
@@ -653,15 +677,13 @@ fn verify_reference_fork_inner(
     let replay = replay_lineage(raw, &journal, evidence, lineage, input)?;
     validate_materialized_tail(top, snapshot, evidence, lineage, &replay.tail_book)?;
     let evidence_tail_book = replay_orderbook_response(&replay.tail_book, evidence)?;
-    let candidate = replay
-        .candidate
-        .ok_or(ReconciliationFailureReason::CandidateNotFound)?;
-    if candidate.rest_was_prefix {
-        return Err(ReconciliationFailureReason::IntraBatchPrefix);
-    }
-    if candidate.prefix_evidence_truncated {
-        return Err(ReconciliationFailureReason::PrefixEvidenceTruncated);
-    }
+    let candidate = match replay.candidates.as_slice() {
+        [] => return Err(ReconciliationFailureReason::CandidateNotFound),
+        [candidate] => candidate,
+        _ => return Err(ReconciliationFailureReason::CandidateStateAmbiguous),
+    };
+    let classification =
+        build_reference_fork_classification(&input.observation, &replay.candidates)?;
     let convergence_causal_seq = replay
         .convergence_causal_seq
         .ok_or(ReconciliationFailureReason::ConvergenceNotAtTail)?;
@@ -693,6 +715,7 @@ fn verify_reference_fork_inner(
     };
 
     Ok(ReferenceForkProof {
+        classification,
         producer_instance_id: evidence.producer_instance_id.clone(),
         global_invalidation_epoch: evidence.global_invalidation_epoch,
         raw_gap_epoch: lineage.raw_gap_epoch,
@@ -723,6 +746,295 @@ fn verify_reference_fork_inner(
         convergence_rest_book: input.convergence.rest_book.clone(),
         evidence_manifest,
     })
+}
+
+fn build_reference_fork_classification(
+    observation: &ReferenceForkObservation,
+    candidates: &[CandidateReplayMatch],
+) -> Result<ReferenceForkClassification, ReconciliationFailureReason> {
+    let replay_candidate_states = candidates
+        .iter()
+        .map(|candidate| ReferenceForkReplayCandidateState {
+            causal_seq: candidate.causal_seq,
+            verified_ws_hash_chain: candidate.verified_ws_hash_chain.clone(),
+        })
+        .collect::<Vec<_>>();
+    let chains = ReferenceForkChainWitness {
+        candidate_snapshot_published_at_ms: observation.candidate_snapshot_published_at_ms,
+        candidate_verified_ws_hash_chain: observation.candidate_verified_ws_hash_chain.clone(),
+        replay_candidate_states,
+    };
+    let computed = compute_reference_fork_classification(
+        &chains,
+        observation.checked_at_ms,
+        &observation.ws_timestamp,
+        &observation.ws_hash,
+        &observation.rest_book.hash,
+    )?;
+    match computed {
+        ComputedClassification::UpstreamReferenceFork => {
+            Ok(ReferenceForkClassification::UpstreamReferenceFork(chains))
+        }
+        ComputedClassification::ExpiredAuthorizedPrefix {
+            candidate_match_index,
+            replay_match_index,
+        } => {
+            let replay_chain = &chains.replay_candidate_states[0].verified_ws_hash_chain;
+            let candidate_match =
+                chains.candidate_verified_ws_hash_chain[candidate_match_index].clone();
+            let replay_match = replay_chain[replay_match_index].clone();
+            Ok(ReferenceForkClassification::ExpiredAuthorizedPrefix(
+                ExpiredAuthorizedPrefixWitness {
+                    chains,
+                    candidate_match_index: u64::try_from(candidate_match_index)
+                        .map_err(|_| ReconciliationFailureReason::PrefixMetadataInvalid)?,
+                    replay_match_index: u64::try_from(replay_match_index)
+                        .map_err(|_| ReconciliationFailureReason::PrefixMetadataInvalid)?,
+                    candidate_match,
+                    replay_match,
+                },
+            ))
+        }
+    }
+}
+
+/// Recomputes the exact retrospective classification from immutable candidate data and both
+/// complete bounded replay witnesses. Selected indices/entries and the serialized enum are never
+/// treated as authority.
+pub(crate) struct ReferenceForkClassificationValidation<'a> {
+    pub classification: &'a ReferenceForkClassification,
+    pub candidate_snapshot_published_at_ms: u64,
+    pub candidate_verified_ws_hash_chain: &'a [VerifiedWsHashEntry],
+    pub candidate_checked_at_ms: u64,
+    pub candidate_timestamp: &'a str,
+    pub ws_hash: &'a str,
+    pub rest_hash: &'a str,
+    pub candidate_causal_seq: u64,
+}
+
+pub(crate) fn validate_reference_fork_classification(
+    input: &ReferenceForkClassificationValidation<'_>,
+) -> Result<(), ReconciliationFailureReason> {
+    let chains = match input.classification {
+        ReferenceForkClassification::UpstreamReferenceFork(chains) => chains,
+        ReferenceForkClassification::ExpiredAuthorizedPrefix(witness) => &witness.chains,
+    };
+    if chains.candidate_snapshot_published_at_ms != input.candidate_snapshot_published_at_ms
+        || chains.candidate_verified_ws_hash_chain != input.candidate_verified_ws_hash_chain
+        || chains.replay_candidate_states.len() != 1
+        || chains.replay_candidate_states[0].causal_seq != input.candidate_causal_seq
+    {
+        return Err(ReconciliationFailureReason::PrefixClassificationMismatch);
+    }
+    let computed = compute_reference_fork_classification(
+        chains,
+        input.candidate_checked_at_ms,
+        input.candidate_timestamp,
+        input.ws_hash,
+        input.rest_hash,
+    )?;
+    match (input.classification, computed) {
+        (
+            ReferenceForkClassification::UpstreamReferenceFork(_),
+            ComputedClassification::UpstreamReferenceFork,
+        ) => Ok(()),
+        (
+            ReferenceForkClassification::ExpiredAuthorizedPrefix(witness),
+            ComputedClassification::ExpiredAuthorizedPrefix {
+                candidate_match_index,
+                replay_match_index,
+            },
+        ) => {
+            let serialized_candidate_index = usize::try_from(witness.candidate_match_index)
+                .map_err(|_| ReconciliationFailureReason::PrefixClassificationMismatch)?;
+            let serialized_replay_index = usize::try_from(witness.replay_match_index)
+                .map_err(|_| ReconciliationFailureReason::PrefixClassificationMismatch)?;
+            let replay_chain = &witness.chains.replay_candidate_states[0].verified_ws_hash_chain;
+            if serialized_candidate_index != candidate_match_index
+                || serialized_replay_index != replay_match_index
+                || witness.candidate_match
+                    != witness.chains.candidate_verified_ws_hash_chain[candidate_match_index]
+                || witness.replay_match != replay_chain[replay_match_index]
+            {
+                return Err(ReconciliationFailureReason::PrefixClassificationMismatch);
+            }
+            Ok(())
+        }
+        _ => Err(ReconciliationFailureReason::PrefixClassificationMismatch),
+    }
+}
+
+fn compute_reference_fork_classification(
+    chains: &ReferenceForkChainWitness,
+    candidate_checked_at_ms: u64,
+    candidate_timestamp: &str,
+    ws_hash: &str,
+    rest_hash: &str,
+) -> Result<ComputedClassification, ReconciliationFailureReason> {
+    if chains.replay_candidate_states.len() != 1 {
+        return Err(if chains.replay_candidate_states.is_empty() {
+            ReconciliationFailureReason::CandidateNotFound
+        } else {
+            ReconciliationFailureReason::CandidateStateAmbiguous
+        });
+    }
+    let candidate_chain = &chains.candidate_verified_ws_hash_chain;
+    let replay_chain = &chains.replay_candidate_states[0].verified_ws_hash_chain;
+    validate_classification_chain(
+        candidate_chain,
+        candidate_timestamp,
+        ws_hash,
+        Some(chains.candidate_snapshot_published_at_ms),
+    )?;
+    if let Err(reason) =
+        validate_classification_chain(replay_chain, candidate_timestamp, ws_hash, None)
+    {
+        return Err(match reason {
+            ReconciliationFailureReason::PrefixEvidenceTruncated => reason,
+            _ => ReconciliationFailureReason::PrefixClassificationMismatch,
+        });
+    }
+
+    let matching_indices = |chain: &[VerifiedWsHashEntry]| {
+        chain
+            .iter()
+            .enumerate()
+            .take(chain.len().saturating_sub(1))
+            .filter_map(|(index, entry)| {
+                (entry.timestamp == candidate_timestamp && entry.hash == rest_hash).then_some(index)
+            })
+            .collect::<Vec<_>>()
+    };
+    let candidate_matches = matching_indices(candidate_chain);
+    let replay_matches = matching_indices(replay_chain);
+    match (candidate_matches.as_slice(), replay_matches.as_slice()) {
+        ([], []) => Ok(ComputedClassification::UpstreamReferenceFork),
+        ([candidate_index], [replay_index]) => {
+            let candidate_entry = &candidate_chain[*candidate_index];
+            let replay_entry = &replay_chain[*replay_index];
+            validate_matched_derived_entry(candidate_entry)?;
+            validate_matched_derived_entry(replay_entry)
+                .map_err(|_| ReconciliationFailureReason::PrefixClassificationMismatch)?;
+            let created_at_ms = candidate_entry
+                .proof_created_at_ms
+                .ok_or(ReconciliationFailureReason::PrefixMetadataInvalid)?;
+            let valid_until_ms = candidate_entry
+                .valid_until_ms
+                .ok_or(ReconciliationFailureReason::PrefixMetadataInvalid)?;
+            if created_at_ms > chains.candidate_snapshot_published_at_ms
+                || created_at_ms > candidate_checked_at_ms
+            {
+                return Err(ReconciliationFailureReason::PrefixMetadataInvalid);
+            }
+            if candidate_checked_at_ms < valid_until_ms {
+                return Err(ReconciliationFailureReason::PrefixStillAuthorized);
+            }
+            Ok(ComputedClassification::ExpiredAuthorizedPrefix {
+                candidate_match_index: *candidate_index,
+                replay_match_index: *replay_index,
+            })
+        }
+        _ => Err(ReconciliationFailureReason::PrefixClassificationMismatch),
+    }
+}
+
+fn validate_candidate_classification_input(
+    observation: &ReferenceForkObservation,
+) -> Result<(), ReconciliationFailureReason> {
+    let chain = &observation.candidate_verified_ws_hash_chain;
+    validate_classification_chain(
+        chain,
+        &observation.ws_timestamp,
+        &observation.ws_hash,
+        Some(observation.candidate_snapshot_published_at_ms),
+    )?;
+    let matches = chain
+        .iter()
+        .take(chain.len().saturating_sub(1))
+        .filter(|entry| {
+            entry.timestamp == observation.ws_timestamp && entry.hash == observation.rest_book.hash
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Ok(()),
+        [entry] => {
+            validate_matched_derived_entry(entry)?;
+            let created_at_ms = entry
+                .proof_created_at_ms
+                .ok_or(ReconciliationFailureReason::PrefixMetadataInvalid)?;
+            let valid_until_ms = entry
+                .valid_until_ms
+                .ok_or(ReconciliationFailureReason::PrefixMetadataInvalid)?;
+            if created_at_ms > observation.candidate_snapshot_published_at_ms
+                || created_at_ms > observation.checked_at_ms
+            {
+                return Err(ReconciliationFailureReason::PrefixMetadataInvalid);
+            }
+            if observation.checked_at_ms < valid_until_ms {
+                return Err(ReconciliationFailureReason::PrefixStillAuthorized);
+            }
+            Ok(())
+        }
+        _ => Err(ReconciliationFailureReason::PrefixClassificationMismatch),
+    }
+}
+
+fn validate_classification_chain(
+    chain: &[VerifiedWsHashEntry],
+    candidate_timestamp: &str,
+    ws_hash: &str,
+    published_at_ms: Option<u64>,
+) -> Result<(), ReconciliationFailureReason> {
+    if chain.len() >= VERIFIED_WS_PREFIX_RETENTION {
+        return Err(ReconciliationFailureReason::PrefixEvidenceTruncated);
+    }
+    let tail = chain
+        .last()
+        .ok_or(ReconciliationFailureReason::PrefixEvidenceMissing)?;
+    for (index, entry) in chain.iter().enumerate() {
+        if entry.timestamp != candidate_timestamp
+            || !valid_sha1_hex(&entry.hash)
+            || (index > 0 && chain[index - 1].hash == entry.hash)
+        {
+            return Err(ReconciliationFailureReason::PrefixMetadataInvalid);
+        }
+        match (entry.proof_created_at_ms, entry.valid_until_ms) {
+            (None, None) => {}
+            (Some(created_at_ms), Some(_)) => {
+                validate_derived_entry(entry)?;
+                if published_at_ms.is_some_and(|published| created_at_ms > published) {
+                    return Err(ReconciliationFailureReason::PrefixMetadataInvalid);
+                }
+            }
+            _ => return Err(ReconciliationFailureReason::PrefixMetadataInvalid),
+        }
+    }
+    if tail.hash != ws_hash || tail.proof_created_at_ms.is_some() || tail.valid_until_ms.is_some() {
+        return Err(ReconciliationFailureReason::PrefixMetadataInvalid);
+    }
+    Ok(())
+}
+
+fn validate_derived_entry(entry: &VerifiedWsHashEntry) -> Result<(), ReconciliationFailureReason> {
+    let created_at_ms = entry
+        .proof_created_at_ms
+        .ok_or(ReconciliationFailureReason::PrefixMetadataInvalid)?;
+    let valid_until_ms = entry
+        .valid_until_ms
+        .ok_or(ReconciliationFailureReason::PrefixMetadataInvalid)?;
+    if valid_until_ms.checked_sub(created_at_ms) != Some(5_000) {
+        return Err(ReconciliationFailureReason::PrefixMetadataInvalid);
+    }
+    Ok(())
+}
+
+fn validate_matched_derived_entry(
+    entry: &VerifiedWsHashEntry,
+) -> Result<(), ReconciliationFailureReason> {
+    if entry.proof_created_at_ms.is_none() && entry.valid_until_ms.is_none() {
+        return Err(ReconciliationFailureReason::IntraBatchPrefix);
+    }
+    validate_derived_entry(entry)
 }
 
 fn validate_gates<'a>(
@@ -1341,14 +1653,14 @@ fn replay_lineage(
     }
     let mut max_raw_recv_ts_us =
         raw_recv_ts(root, &raw).ok_or(ReconciliationFailureReason::RawMappingMissing)?;
-    let mut candidate = None;
+    let mut candidates = Vec::new();
     let mut convergence_causal_seq = None;
     observe_replay_state(
         &book,
         root.causal_seq,
         max_raw_recv_ts_us,
         input,
-        &mut candidate,
+        &mut candidates,
         &mut convergence_causal_seq,
     )?;
     let mut tail_causal_seq = root.causal_seq;
@@ -1368,7 +1680,7 @@ fn replay_lineage(
             record.causal_seq,
             max_raw_recv_ts_us,
             input,
-            &mut candidate,
+            &mut candidates,
             &mut convergence_causal_seq,
         )?;
         tail_causal_seq = record.causal_seq;
@@ -1377,7 +1689,7 @@ fn replay_lineage(
         return Err(ReconciliationFailureReason::ReplayFailed);
     }
     Ok(ReplayResult {
-        candidate,
+        candidates,
         convergence_causal_seq,
         tail_book: book,
     })
@@ -1388,7 +1700,7 @@ fn observe_replay_state(
     causal_seq: u64,
     max_raw_recv_ts_us: u64,
     input: &ReferenceForkVerificationInput,
-    candidate: &mut Option<CandidateReplayMatch>,
+    candidates: &mut Vec<CandidateReplayMatch>,
     convergence_causal_seq: &mut Option<u64>,
 ) -> Result<(), ReconciliationFailureReason> {
     let observation = &input.observation;
@@ -1404,24 +1716,29 @@ fn observe_replay_state(
         if book.calculate_hash().ok().as_deref() != Some(verified.last_verified_hash()) {
             return Err(ReconciliationFailureReason::CandidateNotSelfVerified);
         }
-        let chain = book.verified_ws_hash_chain();
-        let rest_was_prefix = chain
-            .iter()
-            .take(chain.len().saturating_sub(1))
-            .any(|entry| {
-                entry.timestamp == observation.ws_timestamp
-                    && entry.hash == observation.rest_book.hash
+        if candidates.len() < 2 {
+            let verified_ws_hash_chain = book
+                .verified_ws_hash_chain()
+                .iter()
+                .map(|entry| VerifiedWsHashEntry {
+                    timestamp: entry.timestamp.clone(),
+                    hash: entry.hash.clone(),
+                    proof_created_at_ms: entry.proof_created_at_ms,
+                    valid_until_ms: entry.valid_until_ms,
+                })
+                .collect();
+            candidates.push(CandidateReplayMatch {
+                causal_seq,
+                verified_ws_hash_chain,
             });
-        *candidate = Some(CandidateReplayMatch {
-            causal_seq,
-            rest_was_prefix,
-            prefix_evidence_truncated: chain.len() >= VERIFIED_WS_PREFIX_RETENTION,
-        });
-        // Preserve rfind semantics if a later replay state repeats the candidate hash.
+        }
+        // Any repeated replay state makes the candidate ambiguous. Keep the multiplicity in the
+        // witness so independent consumers can recompute this instead of trusting a selected hit.
         *convergence_causal_seq = None;
     }
 
-    if candidate.is_some_and(|candidate| candidate.causal_seq < causal_seq)
+    if candidates.len() == 1
+        && candidates[0].causal_seq < causal_seq
         && max_raw_recv_ts_us <= checked_at_cutoff_us(input.convergence.checked_at_ms)
         && book_exactly_matches_rest(book, &input.convergence.rest_book)
     {

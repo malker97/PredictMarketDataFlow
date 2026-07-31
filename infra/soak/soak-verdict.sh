@@ -445,6 +445,7 @@ reference_candidates = {}
 reference_original_event_ids = set()
 reference_reconciliation_ids = set()
 reference_terminal_statuses = {}
+reference_terminal_classifications = {}
 latest_reference_summary = None
 latest_reference_summary_index = None
 last_reference_data_index = None
@@ -521,6 +522,187 @@ def valid_sha256_hex(value):
         and len(value) == 64
         and all(character in "0123456789abcdef" for character in value)
     )
+
+
+def reference_chain_valid(chain, candidate_timestamp, ws_hash, published_at_ms=None):
+    """Validate one complete, non-truncated candidate-state authorization chain."""
+    if (
+        not isinstance(chain, list)
+        or not 0 < len(chain) < 64
+        or not isinstance(candidate_timestamp, str)
+        or not valid_sha1_hex(ws_hash)
+        or (published_at_ms is not None and not is_uint(published_at_ms))
+    ):
+        return False
+    previous_hash = None
+    for entry in chain:
+        if not isinstance(entry, dict):
+            return False
+        keys = set(entry)
+        if not {"timestamp", "hash"}.issubset(keys) or not keys.issubset(
+            {"timestamp", "hash", "proof_created_at_ms", "valid_until_ms"}
+        ):
+            return False
+        if (
+            entry.get("timestamp") != candidate_timestamp
+            or not valid_sha1_hex(entry.get("hash"))
+            or entry.get("hash") == previous_hash
+        ):
+            return False
+        previous_hash = entry["hash"]
+        has_created = "proof_created_at_ms" in entry
+        has_valid_until = "valid_until_ms" in entry
+        if has_created != has_valid_until:
+            return False
+        if has_created:
+            created_at_ms = entry.get("proof_created_at_ms")
+            valid_until_ms = entry.get("valid_until_ms")
+            if (
+                not is_uint(created_at_ms)
+                or not is_uint(valid_until_ms)
+                or valid_until_ms - created_at_ms != 5_000
+                or (
+                    published_at_ms is not None
+                    and created_at_ms > published_at_ms
+                )
+            ):
+                return False
+    tail = chain[-1]
+    return (
+        tail.get("hash") == ws_hash
+        and "proof_created_at_ms" not in tail
+        and "valid_until_ms" not in tail
+    )
+
+
+def reference_classification_kind(candidate, proof):
+    """Recompute the exact v4 classification; return its kind or None."""
+    if not isinstance(candidate, dict) or not isinstance(proof, dict):
+        return None
+    classification = proof.get("classification")
+    if (
+        not isinstance(classification, dict)
+        or set(classification) != {"classification", "witness"}
+    ):
+        return None
+    kind = classification.get("classification")
+    witness = classification.get("witness")
+    if kind == "UPSTREAM_REFERENCE_FORK":
+        chains = witness
+        if not isinstance(chains, dict) or set(chains) != {
+            "candidate_snapshot_published_at_ms",
+            "candidate_verified_ws_hash_chain",
+            "replay_candidate_states",
+        }:
+            return None
+    elif kind == "EXPIRED_AUTHORIZED_PREFIX":
+        if not isinstance(witness, dict) or set(witness) != {
+            "chains",
+            "candidate_match_index",
+            "replay_match_index",
+            "candidate_match",
+            "replay_match",
+        }:
+            return None
+        chains = witness.get("chains")
+        if not isinstance(chains, dict) or set(chains) != {
+            "candidate_snapshot_published_at_ms",
+            "candidate_verified_ws_hash_chain",
+            "replay_candidate_states",
+        }:
+            return None
+    else:
+        return None
+
+    inspection = candidate.get("inspection")
+    snapshot = (
+        inspection.get("view_snapshot") if isinstance(inspection, dict) else None
+    )
+    outcome = inspection.get("outcome") if isinstance(inspection, dict) else None
+    if not isinstance(snapshot, dict) or not isinstance(outcome, dict):
+        return None
+    snapshot_published_at_ms = snapshot.get("published_at_ms")
+    candidate_chain = snapshot.get("verified_ws_hash_chain")
+    candidate_timestamp = candidate.get("exchange_timestamp")
+    candidate_checked_at_ms = outcome.get("checked_at_ms")
+    ws_hash = proof.get("ws_hash")
+    rest_hash = proof.get("rest_hash")
+    if (
+        not is_uint(snapshot_published_at_ms)
+        or outcome.get("view_snapshot_published_at_ms")
+        != snapshot_published_at_ms
+        or not is_uint(candidate_checked_at_ms)
+        or not valid_sha1_hex(rest_hash)
+        or not is_uint(chains.get("candidate_snapshot_published_at_ms"))
+        or chains.get("candidate_snapshot_published_at_ms")
+        != snapshot_published_at_ms
+        or chains.get("candidate_verified_ws_hash_chain") != candidate_chain
+        or not reference_chain_valid(
+            candidate_chain,
+            candidate_timestamp,
+            ws_hash,
+            snapshot_published_at_ms,
+        )
+    ):
+        return None
+
+    replay_states = chains.get("replay_candidate_states")
+    if not isinstance(replay_states, list) or len(replay_states) != 1:
+        return None
+    replay_state = replay_states[0]
+    if (
+        not isinstance(replay_state, dict)
+        or set(replay_state) != {"causal_seq", "verified_ws_hash_chain"}
+        or not is_uint(replay_state.get("causal_seq"))
+        or replay_state.get("causal_seq") != proof.get("candidate_causal_seq")
+    ):
+        return None
+    replay_chain = replay_state.get("verified_ws_hash_chain")
+    if not reference_chain_valid(
+        replay_chain, candidate_timestamp, ws_hash
+    ):
+        return None
+
+    def matching_indices(chain):
+        return [
+            index
+            for index, entry in enumerate(chain[:-1])
+            if entry.get("timestamp") == candidate_timestamp
+            and entry.get("hash") == rest_hash
+        ]
+
+    candidate_matches = matching_indices(candidate_chain)
+    replay_matches = matching_indices(replay_chain)
+    if kind == "UPSTREAM_REFERENCE_FORK":
+        return kind if not candidate_matches and not replay_matches else None
+    if len(candidate_matches) != 1 or len(replay_matches) != 1:
+        return None
+    candidate_index = candidate_matches[0]
+    replay_index = replay_matches[0]
+    candidate_entry = candidate_chain[candidate_index]
+    replay_entry = replay_chain[replay_index]
+    if (
+        not is_uint(witness.get("candidate_match_index"))
+        or not is_uint(witness.get("replay_match_index"))
+        or witness.get("candidate_match_index") != candidate_index
+        or witness.get("replay_match_index") != replay_index
+        or witness.get("candidate_match") != candidate_entry
+        or witness.get("replay_match") != replay_entry
+    ):
+        return None
+    created_at_ms = candidate_entry.get("proof_created_at_ms")
+    valid_until_ms = candidate_entry.get("valid_until_ms")
+    if (
+        not is_uint(created_at_ms)
+        or not is_uint(valid_until_ms)
+        or created_at_ms > snapshot_published_at_ms
+        or created_at_ms > candidate_checked_at_ms
+        or candidate_checked_at_ms < valid_until_ms
+        or "proof_created_at_ms" not in replay_entry
+        or "valid_until_ms" not in replay_entry
+    ):
+        return None
+    return kind
 
 
 def prefix_witness_valid(witness):
@@ -1060,7 +1242,8 @@ try:
             continue
         run_id = record.get("run_id")
         schema_valid = (
-            record.get("schema_version") == 3
+            type(record.get("schema_version")) is int
+            and record.get("schema_version") == 4
             and isinstance(run_id, str)
             and bool(run_id)
         )
@@ -1161,6 +1344,10 @@ try:
                 and view_top.get("timestamp") == exchange_timestamp
                 and view_snapshot.get("timestamp") == exchange_timestamp
                 and rest_book.get("timestamp") == exchange_timestamp
+                and is_uint(view_snapshot.get("published_at_ms"))
+                and outcome.get("view_snapshot_published_at_ms")
+                == view_snapshot.get("published_at_ms")
+                and isinstance(view_snapshot.get("verified_ws_hash_chain"), list)
                 and orderbook_summary_hash(rest_book) == rest_book.get("hash")
                 and view_top.get("view_version") == outcome.get("view_version")
                 and view_snapshot.get("view_version") == outcome.get("view_version")
@@ -1198,6 +1385,7 @@ try:
             decided_at_ms = record.get("decided_at_ms")
             proof = record.get("proof")
             reason_codes = record.get("reason_codes")
+            classification_kind = None
             association_valid = (
                 isinstance(candidate, dict)
                 and record.get("original_event_id") == candidate.get("original_event_id")
@@ -1249,6 +1437,17 @@ try:
                 computed_evidence_tail_hash = orderbook_summary_hash(
                     evidence_tail_book
                 )
+                classification_kind = reference_classification_kind(
+                    candidate, proof
+                )
+                expected_reconciled_reason = {
+                    "UPSTREAM_REFERENCE_FORK": [
+                        "independent_upstream_reference_fork_proof"
+                    ],
+                    "EXPIRED_AUTHORIZED_PREFIX": [
+                        "independent_expired_authorized_prefix_proof"
+                    ],
+                }.get(classification_kind)
                 proof_valid = (
                     isinstance(proof.get("producer_instance_id"), str)
                     and bool(proof.get("producer_instance_id"))
@@ -1355,7 +1554,8 @@ try:
                     == proof.get("evidence_tail_hash")
                     and computed_evidence_tail_hash
                     == proof.get("evidence_tail_hash")
-                    and reason_codes == ["independent_reference_fork_proof"]
+                    and expected_reconciled_reason is not None
+                    and reason_codes == expected_reconciled_reason
                     and proof.get("root_causal_seq")
                     <= proof.get("candidate_causal_seq")
                     < proof.get("convergence_causal_seq")
@@ -1378,6 +1578,10 @@ try:
             reference_reconciliation_ids.add(reconciliation_id)
             if status != "PENDING":
                 reference_terminal_statuses[candidate_id] = status
+                if status == "RECONCILED":
+                    reference_terminal_classifications[candidate_id] = (
+                        classification_kind
+                    )
             last_reference_data_index = index
         elif record_type == "reference_fork_summary":
             generated_at_ms = record.get("generated_at_ms")
@@ -1868,6 +2072,14 @@ else:
             status == "RECONCILED"
             for status in reference_terminal_statuses.values()
         ),
+        "reconciled_upstream_reference_fork": sum(
+            classification == "UPSTREAM_REFERENCE_FORK"
+            for classification in reference_terminal_classifications.values()
+        ),
+        "reconciled_expired_authorized_prefix": sum(
+            classification == "EXPIRED_AUTHORIZED_PREFIX"
+            for classification in reference_terminal_classifications.values()
+        ),
         "invalid": sum(
             status == "INVALID"
             for status in reference_terminal_statuses.values()
@@ -1939,12 +2151,36 @@ else:
         )
         acceptance_v2_valid = (
             isinstance(acceptance_v2, dict)
+            and all(
+                type(acceptance_v2.get(field)) is int
+                for field in (
+                    "raw_non_resync_true_drift_count",
+                    "reconciled_reference_fork_count",
+                    "reconciled_upstream_reference_fork_count",
+                    "reconciled_expired_authorized_prefix_count",
+                    "effective_non_resync_true_drift_count",
+                    "pending_reference_fork_count",
+                    "invalid_reference_fork_count",
+                    "unresolved_reference_fork_count",
+                )
+            )
             and acceptance_v2.get("criterion")
-            == "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved"
+            == "effective_non_resync_true_drift_count == 0 after independently proven upstream-reference-fork or expired-authorized-prefix reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved"
             and acceptance_v2.get("raw_non_resync_true_drift_count")
             == raw_drift_count
             and acceptance_v2.get("reconciled_reference_fork_count")
             == reference_counts["reconciled"]
+            and acceptance_v2.get(
+                "reconciled_upstream_reference_fork_count"
+            )
+            == reference_counts["reconciled_upstream_reference_fork"]
+            and acceptance_v2.get(
+                "reconciled_expired_authorized_prefix_count"
+            )
+            == reference_counts["reconciled_expired_authorized_prefix"]
+            and reference_counts["reconciled"]
+            == reference_counts["reconciled_upstream_reference_fork"]
+            + reference_counts["reconciled_expired_authorized_prefix"]
             and acceptance_v2.get("effective_non_resync_true_drift_count")
             == expected_effective_drift
             and acceptance_v2.get("pending_reference_fork_count")
@@ -2015,7 +2251,8 @@ else:
     )
     print(
         "reference-fork v2: age_ms={age}  raw_drift={raw}  candidates={candidates}  "
-        "reconciled={reconciled}  pending={pending}  invalid={invalid}  "
+        "reconciled={reconciled}  upstream={upstream}  expired_prefix={expired}  "
+        "pending={pending}  invalid={invalid}  "
         "unresolved={unresolved}  effective_drift={effective}  "
         "acceptance.pass={acceptance_pass}".format(
             age=(
@@ -2026,6 +2263,10 @@ else:
             raw=raw_drift_count if type(raw_drift_count) is int else "NA",
             candidates=reference_counts["candidates"],
             reconciled=reference_counts["reconciled"],
+            upstream=reference_counts["reconciled_upstream_reference_fork"],
+            expired=reference_counts[
+                "reconciled_expired_authorized_prefix"
+            ],
             pending=reference_counts["pending"],
             invalid=reference_counts["invalid"],
             unresolved=reference_counts["unresolved"],

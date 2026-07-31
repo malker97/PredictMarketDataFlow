@@ -60,17 +60,21 @@ jq -cn \
 jq -cn \
     --arg run_id "1784901161061-33098" \
     --argjson generated_at_ms "$NOW_MS" \
-    '{record_type: "reference_fork_summary", schema_version: 3,
+    '{record_type: "reference_fork_summary", schema_version: 4,
       report_kind: "PERIODIC", run_id: $run_id,
       started_at_ms: 1784901161061,
       generated_at_ms: $generated_at_ms,
       raw_summary_generated_at_ms: $generated_at_ms,
-      counts: {candidates: 0, reconciled: 0, pending: 0,
+      counts: {candidates: 0, reconciled: 0,
+               reconciled_upstream_reference_fork: 0,
+               reconciled_expired_authorized_prefix: 0, pending: 0,
                invalid: 0, unresolved: 0},
       acceptance_v2: {
-        criterion: "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved",
+        criterion: "effective_non_resync_true_drift_count == 0 after independently proven upstream-reference-fork or expired-authorized-prefix reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved",
         raw_non_resync_true_drift_count: 0,
         reconciled_reference_fork_count: 0,
+        reconciled_upstream_reference_fork_count: 0,
+        reconciled_expired_authorized_prefix_count: 0,
         effective_non_resync_true_drift_count: 0,
         pending_reference_fork_count: 0,
         invalid_reference_fork_count: 0,
@@ -284,6 +288,7 @@ PY
 
 write_reconciled_reference_fork_fixture() {
     drift_checked_at_ms=$((NOW_MS - 4000))
+    candidate_snapshot_published_at_ms=$((drift_checked_at_ms - 100))
     exact_checked_at_ms=$((NOW_MS - 2000))
     fence_started_at_ms=$((NOW_MS - 1900))
     evidence_published_at_ms=$((NOW_MS - 1800))
@@ -297,13 +302,15 @@ write_reconciled_reference_fork_fixture() {
     jq -cn \
         --arg run_id "1784901161061-33098" \
         --argjson checked_at_ms "$drift_checked_at_ms" \
+        --argjson candidate_snapshot_published_at_ms "$candidate_snapshot_published_at_ms" \
         '{record_type: "validation", checked_at_ms: $checked_at_ms,
           run_id: $run_id, asset_id: "asset-a", round: 1, sequence: 1,
           event_id: ($run_id + ":1"), verdict: "DRIFT",
           content_comparison: "MISMATCH", view_timestamp: "100",
           rest_timestamp: "100", view_version: 7,
-          hashes: {view_top_hash: "ws-hash",
-                   view_snapshot_hash: "ws-hash",
+          view_snapshot_published_at_ms: $candidate_snapshot_published_at_ms,
+          hashes: {view_top_hash: "2222222222222222222222222222222222222222",
+                   view_snapshot_hash: "2222222222222222222222222222222222222222",
                    rest_reported_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
                    rest_calculated_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
                    view_top_snapshot_match: true,
@@ -353,8 +360,9 @@ write_reconciled_reference_fork_fixture() {
     jq -cn \
         --arg run_id "1784901161061-33098" \
         --argjson checked_at_ms "$drift_checked_at_ms" \
+        --argjson candidate_snapshot_published_at_ms "$candidate_snapshot_published_at_ms" \
         --argjson created_at_ms "$((NOW_MS - 3500))" \
-        '{record_type: "reference_fork_candidate", schema_version: 3,
+        '{record_type: "reference_fork_candidate", schema_version: 4,
           run_id: $run_id, candidate_id: ($run_id + ":reference-fork-candidate:1"),
           created_at_ms: $created_at_ms, original_event_id: ($run_id + ":1"),
           original_sequence: 1, original_round: 1, asset_id: "asset-a",
@@ -366,8 +374,9 @@ write_reconciled_reference_fork_fixture() {
                       verdict: "DRIFT", content_comparison: "MISMATCH",
                       view_timestamp: "100", rest_timestamp: "100",
                       view_version: 7,
-                      hashes: {view_top_hash: "ws-hash",
-                               view_snapshot_hash: "ws-hash",
+                      view_snapshot_published_at_ms: $candidate_snapshot_published_at_ms,
+                      hashes: {view_top_hash: "2222222222222222222222222222222222222222",
+                               view_snapshot_hash: "2222222222222222222222222222222222222222",
                                rest_reported_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
                                rest_calculated_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
                                view_top_snapshot_match: true,
@@ -378,10 +387,14 @@ write_reconciled_reference_fork_fixture() {
             view_reference_root_causal_seq: 1,
             view_top: {asset_id: "asset-a", condition_id: "condition-a",
                        timestamp: "100", view_version: 7,
-                       last_verified_hash: "ws-hash"},
+                       last_verified_hash: "2222222222222222222222222222222222222222"},
             view_snapshot: {asset_id: "asset-a", condition_id: "condition-a",
                             timestamp: "100", view_version: 7,
-                            last_verified_hash: "ws-hash"},
+                            published_at_ms: $candidate_snapshot_published_at_ms,
+                            last_verified_hash: "2222222222222222222222222222222222222222",
+                            verified_ws_hash_chain: [
+                              {timestamp: "100", hash: "2222222222222222222222222222222222222222"}
+                            ]},
             rest_book: {asset_id: "asset-a", market: "condition-a",
                         timestamp: "100",
                         hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
@@ -405,14 +418,32 @@ write_reconciled_reference_fork_fixture() {
         --argjson raw_prefix "$raw_prefix" \
         --argjson index_prefix "$index_prefix" \
         --argjson journal_prefix "$journal_prefix" \
-        '{record_type: "reference_fork_reconciliation", schema_version: 3,
+        --argjson candidate_snapshot_published_at_ms "$candidate_snapshot_published_at_ms" \
+        '{record_type: "reference_fork_reconciliation", schema_version: 4,
           run_id: $run_id,
           reconciliation_id: ($run_id + ":reference-fork-reconciliation:2"),
           candidate_id: ($run_id + ":reference-fork-candidate:1"),
           original_event_id: ($run_id + ":1"), original_sequence: 1,
           asset_id: "asset-a", decided_at_ms: $decided_at_ms,
-          status: "RECONCILED", reason_codes: ["independent_reference_fork_proof"],
-          proof: {producer_instance_id: "producer-a",
+          status: "RECONCILED",
+          reason_codes: ["independent_upstream_reference_fork_proof"],
+          proof: {
+                  classification: {
+                    classification: "UPSTREAM_REFERENCE_FORK",
+                    witness: {
+                      candidate_snapshot_published_at_ms: $candidate_snapshot_published_at_ms,
+                      candidate_verified_ws_hash_chain: [
+                        {timestamp: "100", hash: "2222222222222222222222222222222222222222"}
+                      ],
+                      replay_candidate_states: [{
+                        causal_seq: 2,
+                        verified_ws_hash_chain: [
+                          {timestamp: "100", hash: "2222222222222222222222222222222222222222"}
+                        ]
+                      }]
+                    }
+                  },
+                  producer_instance_id: "producer-a",
                   global_invalidation_epoch: 0, raw_gap_epoch: 0,
                   candidate_view_version: 7, convergence_view_version: 8,
                   evidence_view_version: 9,
@@ -432,7 +463,8 @@ write_reconciled_reference_fork_fixture() {
                     min_order_size: "1", tick_size: "0.01", neg_risk: false,
                     last_trade_price: "0.5"
                   },
-                  candidate_timestamp: "100", ws_hash: "ws-hash",
+                  candidate_timestamp: "100",
+                  ws_hash: "2222222222222222222222222222222222222222",
                   rest_hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
                   convergence_event_id: ($run_id + ":2"),
                   convergence_sequence: 2, convergence_round: 2,
@@ -559,16 +591,20 @@ write_reconciled_reference_fork_fixture() {
     jq -cn \
         --arg run_id "1784901161061-33098" \
         --argjson generated_at_ms "$NOW_MS" \
-        '{record_type: "reference_fork_summary", schema_version: 3,
+        '{record_type: "reference_fork_summary", schema_version: 4,
           report_kind: "PERIODIC", run_id: $run_id,
           started_at_ms: 1784901161061, generated_at_ms: $generated_at_ms,
           raw_summary_generated_at_ms: $generated_at_ms,
-          counts: {candidates: 1, reconciled: 1, pending: 0,
+          counts: {candidates: 1, reconciled: 1,
+                   reconciled_upstream_reference_fork: 1,
+                   reconciled_expired_authorized_prefix: 0, pending: 0,
                    invalid: 0, unresolved: 0},
           acceptance_v2: {
-            criterion: "effective_non_resync_true_drift_count == 0 after independently proven reference-fork reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved",
+            criterion: "effective_non_resync_true_drift_count == 0 after independently proven upstream-reference-fork or expired-authorized-prefix reconciliation, no pending/invalid/unresolved candidate, and latest catalog round is content-resolved",
             raw_non_resync_true_drift_count: 1,
             reconciled_reference_fork_count: 1,
+            reconciled_upstream_reference_fork_count: 1,
+            reconciled_expired_authorized_prefix_count: 0,
             effective_non_resync_true_drift_count: 0,
             pending_reference_fork_count: 0,
             invalid_reference_fork_count: 0,
@@ -583,6 +619,312 @@ grep -q '^DRIFT=1$' "$VERDICT_FILE"
 grep -q 'CONTENT_MISMATCH=1' "$VERDICT_FILE"
 grep -q 'effective_drift=0' "$VERDICT_FILE"
 grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+
+write_expired_reference_fixture() {
+    source_file=$1
+    output_file=$2
+    candidate_checked_at_ms=$(jq -r \
+        'select(.record_type == "reference_fork_candidate")
+         | .inspection.outcome.checked_at_ms' "$source_file")
+    candidate_published_at_ms=$(jq -r \
+        'select(.record_type == "reference_fork_candidate")
+         | .inspection.view_snapshot.published_at_ms' "$source_file")
+    prefix_created_at_ms=$((candidate_checked_at_ms - 5000))
+    jq -c \
+        --argjson candidate_published_at_ms "$candidate_published_at_ms" \
+        --argjson prefix_created_at_ms "$prefix_created_at_ms" \
+        --argjson prefix_valid_until_ms "$candidate_checked_at_ms" \
+        '
+        def derived:
+          {timestamp: "100",
+           hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+           proof_created_at_ms: $prefix_created_at_ms,
+           valid_until_ms: $prefix_valid_until_ms};
+        def replay_derived:
+          {timestamp: "100",
+           hash: "52c574b0ac1d1c9f2d7ddd89cc4dd43480aab163",
+           proof_created_at_ms: 1000,
+           valid_until_ms: 6000};
+        def tail:
+          {timestamp: "100",
+           hash: "2222222222222222222222222222222222222222"};
+        if .record_type == "reference_fork_candidate" then
+          .inspection.view_snapshot.verified_ws_hash_chain = [derived, tail]
+        elif .record_type == "reference_fork_reconciliation" then
+          .reason_codes = ["independent_expired_authorized_prefix_proof"]
+          | .proof.classification = {
+              classification: "EXPIRED_AUTHORIZED_PREFIX",
+              witness: {
+                chains: {
+                  candidate_snapshot_published_at_ms: $candidate_published_at_ms,
+                  candidate_verified_ws_hash_chain: [derived, tail],
+                  replay_candidate_states: [{
+                    causal_seq: .proof.candidate_causal_seq,
+                    verified_ws_hash_chain: [replay_derived, tail]
+                  }]
+                },
+                candidate_match_index: 0,
+                replay_match_index: 0,
+                candidate_match: derived,
+                replay_match: replay_derived
+              }
+            }
+        elif .record_type == "reference_fork_summary" then
+          .counts.reconciled_upstream_reference_fork = 0
+          | .counts.reconciled_expired_authorized_prefix = 1
+          | .acceptance_v2.reconciled_upstream_reference_fork_count = 0
+          | .acceptance_v2.reconciled_expired_authorized_prefix_count = 1
+        else . end' "$source_file" > "$output_file"
+}
+
+EXPIRED_REFERENCE_FILE="$TEST_TMP/expired-reference-fork.jsonl"
+write_expired_reference_fixture "$REFERENCE_FILE" "$EXPIRED_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$EXPIRED_REFERENCE_FILE"
+grep -q 'reconciled=1  upstream=0  expired_prefix=1' "$VERDICT_FILE"
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+
+# The exclusive deadline is accepted at equality but rejected one millisecond early.
+UNEXPIRED_REFERENCE_FILE="$TEST_TMP/unexpired-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain[0].proof_created_at_ms += 1
+      | .inspection.view_snapshot.verified_ws_hash_chain[0].valid_until_ms += 1
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].proof_created_at_ms += 1
+      | .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].valid_until_ms += 1
+      | .proof.classification.witness.candidate_match =
+          .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$UNEXPIRED_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$UNEXPIRED_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+BAD_TTL_REFERENCE_FILE="$TEST_TMP/bad-ttl-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain[0].valid_until_ms += 1
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].valid_until_ms += 1
+      | .proof.classification.witness.candidate_match =
+          .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$BAD_TTL_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$BAD_TTL_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+CREATED_AFTER_CHECK_REFERENCE_FILE="$TEST_TMP/created-after-check-reference-fork.jsonl"
+candidate_checked_at_ms=$(jq -r \
+    'select(.record_type == "reference_fork_candidate")
+     | .inspection.outcome.checked_at_ms' "$EXPIRED_REFERENCE_FILE")
+jq -c --argjson checked "$candidate_checked_at_ms" '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain[0].proof_created_at_ms = ($checked + 1)
+      | .inspection.view_snapshot.verified_ws_hash_chain[0].valid_until_ms = ($checked + 5001)
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].proof_created_at_ms = ($checked + 1)
+      | .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].valid_until_ms = ($checked + 5001)
+      | .proof.classification.witness.candidate_match =
+          .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$CREATED_AFTER_CHECK_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$CREATED_AFTER_CHECK_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+REPEATED_REPLAY_CANDIDATE_FILE="$TEST_TMP/repeated-replay-candidate.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.replay_candidate_states +=
+        [.proof.classification.witness.chains.replay_candidate_states[0]]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$REPEATED_REPLAY_CANDIDATE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$REPEATED_REPLAY_CANDIDATE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+CANDIDATE_ONLY_PREFIX_FILE="$TEST_TMP/candidate-only-prefix.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.replay_candidate_states[0].verified_ws_hash_chain |= .[1:]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$CANDIDATE_ONLY_PREFIX_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$CANDIDATE_ONLY_PREFIX_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+REPLAY_ONLY_PREFIX_FILE="$TEST_TMP/replay-only-prefix.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain |= .[1:]
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.candidate_verified_ws_hash_chain |= .[1:]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$REPLAY_ONLY_PREFIX_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$REPLAY_ONLY_PREFIX_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+STRONG_PREFIX_SUBSTITUTION_FILE="$TEST_TMP/strong-prefix-substitution.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      del(.inspection.view_snapshot.verified_ws_hash_chain[0].proof_created_at_ms,
+          .inspection.view_snapshot.verified_ws_hash_chain[0].valid_until_ms)
+    elif .record_type == "reference_fork_reconciliation" then
+      del(.proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].proof_created_at_ms,
+          .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0].valid_until_ms)
+      | .proof.classification.witness.candidate_match =
+          .proof.classification.witness.chains.candidate_verified_ws_hash_chain[0]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$STRONG_PREFIX_SUBSTITUTION_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$STRONG_PREFIX_SUBSTITUTION_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+AMBIGUOUS_PREFIX_FILE="$TEST_TMP/ambiguous-prefix.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain as $chain
+      | .inspection.view_snapshot.verified_ws_hash_chain =
+          [$chain[0], {timestamp: "100", hash: "3333333333333333333333333333333333333333"},
+           $chain[0], $chain[1]]
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.candidate_verified_ws_hash_chain as $chain
+      | .proof.classification.witness.chains.candidate_verified_ws_hash_chain =
+          [$chain[0], {timestamp: "100", hash: "3333333333333333333333333333333333333333"},
+           $chain[0], $chain[1]]
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$AMBIGUOUS_PREFIX_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$AMBIGUOUS_PREFIX_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+CANDIDATE_CAPACITY_FILE="$TEST_TMP/candidate-capacity-reference-fork.jsonl"
+jq -c '
+    def chain64:
+      ([range(0; 63) |
+        {timestamp: "100", hash: (("a" * 39) + ((. % 10) | tostring))}]
+       + [{timestamp: "100", hash: "2222222222222222222222222222222222222222"}]);
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain = chain64
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.candidate_verified_ws_hash_chain = chain64
+    else . end' "$REFERENCE_FILE" > "$CANDIDATE_CAPACITY_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$CANDIDATE_CAPACITY_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+REPLAY_CAPACITY_FILE="$TEST_TMP/replay-capacity-reference-fork.jsonl"
+jq -c '
+    def chain64:
+      ([range(0; 63) |
+        {timestamp: "100", hash: (("a" * 39) + ((. % 10) | tostring))}]
+       + [{timestamp: "100", hash: "2222222222222222222222222222222222222222"}]);
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.replay_candidate_states[0].verified_ws_hash_chain = chain64
+    else . end' "$REFERENCE_FILE" > "$REPLAY_CAPACITY_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$REPLAY_CAPACITY_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+EMPTY_CANDIDATE_CHAIN_FILE="$TEST_TMP/empty-candidate-chain-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.view_snapshot.verified_ws_hash_chain = []
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.candidate_verified_ws_hash_chain = []
+    else . end' "$REFERENCE_FILE" > "$EMPTY_CANDIDATE_CHAIN_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$EMPTY_CANDIDATE_CHAIN_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+EMPTY_REPLAY_CHAIN_FILE="$TEST_TMP/empty-replay-chain-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.replay_candidate_states[0].verified_ws_hash_chain = []
+    else . end' "$REFERENCE_FILE" > "$EMPTY_REPLAY_CHAIN_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$EMPTY_REPLAY_CHAIN_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+BOOL_INDEX_FILE="$TEST_TMP/bool-index-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.candidate_match_index = false
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$BOOL_INDEX_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$BOOL_INDEX_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+BOOL_CAUSAL_FILE="$TEST_TMP/bool-causal-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.replay_candidate_states[0].causal_seq = true
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$BOOL_CAUSAL_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$BOOL_CAUSAL_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+BOOL_PUBLISHED_AT_FILE="$TEST_TMP/bool-published-at-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_candidate" then
+      .inspection.outcome.view_snapshot_published_at_ms = true
+      | .inspection.view_snapshot.published_at_ms = true
+    elif .record_type == "reference_fork_reconciliation" then
+      .proof.classification.witness.chains.candidate_snapshot_published_at_ms = true
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$BOOL_PUBLISHED_AT_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$BOOL_PUBLISHED_AT_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+NEW_ROOT_SUBSTITUTION_FILE="$TEST_TMP/new-root-substitution.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.root_causal_seq += 1
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$NEW_ROOT_SUBSTITUTION_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$NEW_ROOT_SUBSTITUTION_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+RECOVERY_SUBSTITUTION_FILE="$TEST_TMP/recovery-substitution.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.recovery_revision += 1
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$RECOVERY_SUBSTITUTION_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$RECOVERY_SUBSTITUTION_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+GENERATION_TYPE_TAMPER_FILE="$TEST_TMP/generation-type-tamper.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.evidence_manifest.asset_first.evidence.lineage.connection_generation = true
+      | .proof.evidence_manifest.asset_second =
+          .proof.evidence_manifest.asset_first
+    else . end' "$EXPIRED_REFERENCE_FILE" > "$GENERATION_TYPE_TAMPER_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$GENERATION_TYPE_TAMPER_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+WRONG_CLASSIFICATION_KIND_FILE="$TEST_TMP/wrong-classification-kind.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .proof.classification.classification = "EXPIRED_AUTHORIZED_PREFIX"
+    else . end' "$REFERENCE_FILE" > "$WRONG_CLASSIFICATION_KIND_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$WRONG_CLASSIFICATION_KIND_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+WRONG_CLASSIFICATION_REASON_FILE="$TEST_TMP/wrong-classification-reason.jsonl"
+jq -c '
+    if .record_type == "reference_fork_reconciliation" then
+      .reason_codes = ["independent_expired_authorized_prefix_proof"]
+    else . end' "$REFERENCE_FILE" > "$WRONG_CLASSIFICATION_REASON_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$WRONG_CLASSIFICATION_REASON_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+SCHEMA_V3_REFERENCE_FILE="$TEST_TMP/schema-v3-reference-fork.jsonl"
+jq -c '.schema_version = 3' "$REFERENCE_FILE" > "$SCHEMA_V3_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$SCHEMA_V3_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+FLOAT_SCHEMA_REFERENCE_FILE="$TEST_TMP/float-schema-reference-fork.jsonl"
+sed 's/"schema_version":4/"schema_version":4.0/g' \
+  "$REFERENCE_FILE" > "$FLOAT_SCHEMA_REFERENCE_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$FLOAT_SCHEMA_REFERENCE_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+
+TAMPERED_SUBTYPE_COUNT_FILE="$TEST_TMP/tampered-subtype-count.jsonl"
+jq -c '
+    if .record_type == "reference_fork_summary" then
+      .counts.reconciled_upstream_reference_fork = 0
+      | .acceptance_v2.reconciled_upstream_reference_fork_count = 0
+    else . end' "$REFERENCE_FILE" > "$TAMPERED_SUBTYPE_COUNT_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_SUBTYPE_COUNT_FILE"
+assert_has_reason reference_fork_acceptance_v2_invalid_or_unbound
+
+BOOL_COUNT_FILE="$TEST_TMP/bool-count-reference-fork.jsonl"
+jq -c '
+    if .record_type == "reference_fork_summary" then
+      .counts.reconciled = true
+      | .acceptance_v2.reconciled_reference_fork_count = true
+    else . end' "$REFERENCE_FILE" > "$BOOL_COUNT_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$BOOL_COUNT_FILE"
+assert_has_reason reference_fork_acceptance_v2_invalid_or_unbound
 
 printf '{"raw":4}\n' >> "$REFERENCE_RAW_FILE"
 run_verdict
@@ -764,8 +1106,10 @@ PENDING_REFERENCE_FILE="$TEST_TMP/pending-reference-fork.jsonl"
 head -1 "$REFERENCE_FILE" > "$PENDING_REFERENCE_FILE"
 tail -1 "$REFERENCE_FILE" | jq -c \
     '.counts.reconciled = 0
+     | .counts.reconciled_upstream_reference_fork = 0
      | .counts.pending = 1
      | .acceptance_v2.reconciled_reference_fork_count = 0
+     | .acceptance_v2.reconciled_upstream_reference_fork_count = 0
      | .acceptance_v2.effective_non_resync_true_drift_count = 1
      | .acceptance_v2.pending_reference_fork_count = 1
      | .acceptance_v2.pass = false' >> "$PENDING_REFERENCE_FILE"

@@ -2257,6 +2257,13 @@ mod tests {
                     ws_timestamp: "100".to_owned(),
                     ws_hash: "1111111111111111111111111111111111111111".to_owned(),
                     view_version: 1,
+                    candidate_snapshot_published_at_ms: now_ms.saturating_sub(40),
+                    candidate_verified_ws_hash_chain: vec![crate::VerifiedWsHashEntry {
+                        timestamp: "100".to_owned(),
+                        hash: "1111111111111111111111111111111111111111".to_owned(),
+                        proof_created_at_ms: None,
+                        valid_until_ms: None,
+                    }],
                     rest_book: rest_book.clone(),
                 },
                 convergence: ReferenceForkConvergence {
@@ -2394,35 +2401,53 @@ mod tests {
             gate: Some(gate),
             asset,
         };
-        let attempt = prove_reference_fork(
-            &redis,
-            ReferenceForkProofRequest {
-                source: SOURCE.to_owned(),
-                expected_producer_instance_id: RUN_ID.to_owned(),
-                expected_root_causal_seq: 1,
-                evidence_root: fixture._directory.path.clone(),
-                max_scan_bytes: 1,
-                gate_freshness_ms: 1_000,
-                observation: ReferenceForkObservation {
-                    asset_id: ASSET.to_owned(),
-                    condition_id: CONDITION.to_owned(),
-                    checked_at_ms: now_ms.saturating_sub(30),
-                    ws_timestamp: "110".to_owned(),
-                    ws_hash: "1111111111111111111111111111111111111111".to_owned(),
-                    view_version: 1,
-                    rest_book: candidate_rest,
-                },
-                convergence: ReferenceForkConvergence {
-                    validation_event_id: "event-2".to_owned(),
-                    validation_sequence: 2,
-                    validation_round: 2,
-                    checked_at_ms: now_ms.saturating_sub(20),
-                    view_version: 2,
-                    rest_book: convergence_rest,
-                },
+        let request = ReferenceForkProofRequest {
+            source: SOURCE.to_owned(),
+            expected_producer_instance_id: RUN_ID.to_owned(),
+            expected_root_causal_seq: 1,
+            evidence_root: fixture._directory.path.clone(),
+            max_scan_bytes: 1,
+            gate_freshness_ms: 1_000,
+            observation: ReferenceForkObservation {
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                checked_at_ms: now_ms.saturating_sub(30),
+                ws_timestamp: "110".to_owned(),
+                ws_hash: "1111111111111111111111111111111111111111".to_owned(),
+                view_version: 1,
+                candidate_snapshot_published_at_ms: now_ms.saturating_sub(40),
+                candidate_verified_ws_hash_chain: vec![crate::VerifiedWsHashEntry {
+                    timestamp: "110".to_owned(),
+                    hash: "1111111111111111111111111111111111111111".to_owned(),
+                    proof_created_at_ms: None,
+                    valid_until_ms: None,
+                }],
+                rest_book: candidate_rest,
             },
-        )
-        .await;
+            convergence: ReferenceForkConvergence {
+                validation_event_id: "event-2".to_owned(),
+                validation_sequence: 2,
+                validation_round: 2,
+                checked_at_ms: now_ms.saturating_sub(20),
+                view_version: 2,
+                rest_book: convergence_rest,
+            },
+        };
+        let mut empty_candidate_chain = request.clone();
+        empty_candidate_chain
+            .observation
+            .candidate_verified_ws_hash_chain
+            .clear();
+        let preflight_attempt = prove_reference_fork(&redis, empty_candidate_chain).await;
+        assert!(!preflight_attempt.file_scan_started);
+        assert!(matches!(
+            preflight_attempt.result,
+            ReferenceForkProofResult::Verification(
+                ReferenceForkVerification::Unresolved { ref reasons }
+            ) if reasons.contains(&crate::ReconciliationFailureReason::PrefixEvidenceMissing)
+        ));
+
+        let attempt = prove_reference_fork(&redis, request).await;
         assert!(attempt.file_scan_started);
         assert!(matches!(
             attempt.result,

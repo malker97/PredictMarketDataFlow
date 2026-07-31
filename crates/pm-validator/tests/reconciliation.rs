@@ -13,13 +13,14 @@ use pm_validator::{
     RawPhysicalRecord, RawRecordingCheckpoint, RawRecordingReceipt, RawTargetEvent,
     ReconciliationFailureReason, ReferenceAssetRead, ReferenceBookState, ReferenceCausalContext,
     ReferenceDisposition, ReferenceEvidenceDocument, ReferenceEvidenceGate,
-    ReferenceEvidenceGateState, ReferenceEvidenceScan, ReferenceForkConvergence,
-    ReferenceForkObservation, ReferenceForkPreflightInput, ReferenceForkVerification,
-    ReferenceForkVerificationInput, ReferenceIngressFence, ReferenceJournalCheckpoint,
-    ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
-    ReferenceMutationSource, ReferenceRecoveryToken, ReferenceRetiredArchiveIdentity,
-    ReferenceSyncState, RestCausalContext, SequentialScanCoverage, StablePrefixWitness,
-    VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument, WsCausalContext,
+    ReferenceEvidenceGateState, ReferenceEvidenceScan, ReferenceForkClassification,
+    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkPreflightInput,
+    ReferenceForkVerification, ReferenceForkVerificationInput, ReferenceIngressFence,
+    ReferenceJournalCheckpoint, ReferenceJournalRecord, ReferenceLineageDescriptor,
+    ReferenceLineageStatus, ReferenceMutationSource, ReferenceRecoveryToken,
+    ReferenceRetiredArchiveIdentity, ReferenceSyncState, RestCausalContext, SequentialScanCoverage,
+    StablePrefixWitness, VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
+    WsCausalContext,
 };
 
 const ASSET: &str = "asset-a";
@@ -169,6 +170,10 @@ fn fixture(with_prefix: bool) -> ReferenceForkVerificationInput {
 }
 
 fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationInput {
+    fixture_shape(prefix_count, false)
+}
+
+fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVerificationInput {
     let root_rest = book("100", "5");
     let rest_fork = book("110", "7");
     let ws_candidate = book("110", "6");
@@ -185,7 +190,12 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
     let mut previous = root_state.clone();
     for ordinal in 0..prefix_count {
         let prefix_book = book("110", &(7 + ordinal).to_string());
-        let prefix_event = change("110", &(7 + ordinal).to_string(), &prefix_book.hash);
+        let prefix_hash = if derived_prefix && ordinal == 0 {
+            &ws_candidate.hash
+        } else {
+            &prefix_book.hash
+        };
+        let prefix_event = change("110", &(7 + ordinal).to_string(), prefix_hash);
         let _ = live.apply_price_change_checked(&prefix_event);
         let after = state(&live);
         raw_payloads.push((
@@ -198,14 +208,30 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
     }
     let candidate_event = change("110", "6", &ws_candidate.hash);
     let _ = live.apply_price_change_checked(&candidate_event);
-    let candidate_state = state(&live);
+    let candidate_pending_state = state(&live);
     raw_payloads.push((
         900_000,
         RecordingKind::WsEvent,
         serde_json::to_value(MarketEvent::PriceChange(candidate_event)).expect("candidate json"),
     ));
-    transitions.push((previous, candidate_state.clone()));
-
+    transitions.push((previous, candidate_pending_state.clone()));
+    let quiet_finalize_transition = derived_prefix.then(|| {
+        let _ = live.finalize_pending_batch();
+        (candidate_pending_state.clone(), state(&live))
+    });
+    let candidate_state = quiet_finalize_transition
+        .as_ref()
+        .map_or(candidate_pending_state, |(_, after)| after.clone());
+    let candidate_verified_ws_hash_chain = live
+        .verified_ws_hash_chain()
+        .iter()
+        .map(|entry| VerifiedWsHashEntry {
+            timestamp: entry.timestamp.clone(),
+            hash: entry.hash.clone(),
+            proof_created_at_ms: entry.proof_created_at_ms,
+            valid_until_ms: entry.valid_until_ms,
+        })
+        .collect::<Vec<_>>();
     let convergence_event = change("120", "8", &converged_rest.hash);
     let _ = live.apply_price_change_checked(&convergence_event);
     let convergence_state = state(&live);
@@ -217,7 +243,7 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
     ));
     transitions.push((candidate_state, convergence_state.clone()));
 
-    let count = u64::try_from(raw_payloads.len()).expect("small fixture");
+    let raw_count = u64::try_from(raw_payloads.len()).expect("small fixture");
     let mut raw_index = Vec::new();
     let mut raw_records = Vec::new();
     for (ordinal, (recv_ts_us, kind, payload)) in raw_payloads.into_iter().enumerate() {
@@ -266,6 +292,30 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
             barrier_reason: None,
         });
     }
+    if let Some((before, after)) = quiet_finalize_transition {
+        let insert_at = prefix_count.saturating_add(2);
+        for record in journal.iter_mut().skip(insert_at) {
+            record.causal_seq = record.causal_seq.saturating_add(1);
+        }
+        journal.insert(
+            insert_at,
+            ReferenceJournalRecord {
+                schema_version: 1,
+                run_id: RUN.to_owned(),
+                causal_seq: u64::try_from(insert_at).expect("small fixture") + 1,
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                source: ReferenceMutationSource::WsQuietFinalize,
+                disposition: ReferenceDisposition::VerifiedMutation,
+                connection_generation: Some(GENERATION),
+                context: None,
+                before,
+                after,
+                barrier_reason: None,
+            },
+        );
+    }
+    let journal_count = u64::try_from(journal.len()).expect("small fixture");
 
     let published_at_ms = 2_500;
     let view_version = 43;
@@ -323,7 +373,7 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
         global_invalidation_epoch: 3,
         ingress_fence: ReferenceIngressFence {
             started_at_ms: 2_500,
-            ingress_seq: count,
+            ingress_seq: raw_count,
         },
         lineage: ReferenceLineageDescriptor {
             status: ReferenceLineageStatus::Complete,
@@ -331,10 +381,10 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
             run_id: RUN.to_owned(),
             connection_generation: Some(GENERATION),
             root_causal_seq: Some(1),
-            tail_causal_seq: Some(count),
+            tail_causal_seq: Some(journal_count),
             root_raw_record_id: Some(1),
-            tail_raw_record_id: Some(count),
-            max_raw_record_id: Some(count),
+            tail_raw_record_id: Some(raw_count),
+            max_raw_record_id: Some(raw_count),
             raw_gap_epoch: Some(0),
             root_state: Some(root_state),
             tail_state: Some(convergence_state),
@@ -342,17 +392,17 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
         journal: ReferenceJournalCheckpoint {
             run_id: RUN.to_owned(),
             path: PathBuf::from("/evidence/source.reference-journal-v1.jsonl"),
-            accepted_causal_seq: count,
-            persisted_causal_seq: count,
+            accepted_causal_seq: journal_count,
+            persisted_causal_seq: journal_count,
             writer_alive: true,
             raw: RawRecordingCheckpoint {
                 run_id: RUN.to_owned(),
                 base_path: PathBuf::from("/evidence/source.jsonl"),
                 index_path: PathBuf::from("/evidence/source.jsonl.index.jsonl"),
-                accepted_record_id: count,
-                persisted_record_id: count,
-                ingress_started_seq: count,
-                ingress_completed_seq: count,
+                accepted_record_id: raw_count,
+                persisted_record_id: raw_count,
+                ingress_started_seq: raw_count,
+                ingress_completed_seq: raw_count,
                 gap_epoch: 0,
                 writer_alive: true,
             },
@@ -393,28 +443,28 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
         gate_first: Some(gate(2_600)),
         asset_first: asset.clone(),
         scan: ReferenceEvidenceScan {
-            raw_index_prefix: stable_prefix(count),
-            journal_prefix: stable_prefix(count),
-            raw_segment_prefixes: BTreeMap::from([(0, stable_prefix(count))]),
+            raw_index_prefix: stable_prefix(raw_count),
+            journal_prefix: stable_prefix(journal_count),
+            raw_segment_prefixes: BTreeMap::from([(0, stable_prefix(raw_count))]),
             raw_index_coverage: SequentialScanCoverage {
                 schema_version: 1,
                 run_id: RUN.to_owned(),
-                scanned_through: count,
+                scanned_through: raw_count,
                 sequence_complete: true,
-                retained_mapping_records: count,
-                retained_target_records: count - 1,
+                retained_mapping_records: raw_count,
+                retained_target_records: raw_count - 1,
             },
             journal_coverage: SequentialScanCoverage {
                 schema_version: 1,
                 run_id: RUN.to_owned(),
-                scanned_through: count,
+                scanned_through: journal_count,
                 sequence_complete: true,
                 retained_mapping_records: 0,
-                retained_target_records: count,
+                retained_target_records: journal_count,
             },
             raw_index,
             raw_records,
-            target_raw_events: (2..=count)
+            target_raw_events: (2..=raw_count)
                 .map(|raw_record_id| RawTargetEvent {
                     raw_record_id,
                     event_ordinal: 0,
@@ -431,6 +481,8 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
             ws_timestamp: ws_candidate.timestamp,
             ws_hash: ws_candidate.hash,
             view_version: view_version - 2,
+            candidate_snapshot_published_at_ms: 950,
+            candidate_verified_ws_hash_chain,
             rest_book: rest_fork,
         },
         convergence: ReferenceForkConvergence {
@@ -442,6 +494,51 @@ fn fixture_with_prefix_count(prefix_count: usize) -> ReferenceForkVerificationIn
             rest_book: converged_rest,
         },
     }
+}
+
+fn expired_prefix_fixture() -> ReferenceForkVerificationInput {
+    let mut input = fixture_shape(1, true);
+    input.observation.checked_at_ms = 5_100;
+    input.observation.candidate_snapshot_published_at_ms = 200;
+    let candidate_match = input
+        .observation
+        .candidate_verified_ws_hash_chain
+        .iter_mut()
+        .find(|entry| entry.hash == input.observation.rest_book.hash)
+        .expect("derived candidate prefix exists");
+    candidate_match.proof_created_at_ms = Some(100);
+    candidate_match.valid_until_ms = Some(5_100);
+    retime_fixture_after_expired_candidate(&mut input);
+    input
+}
+
+fn retime_fixture_after_expired_candidate(input: &mut ReferenceForkVerificationInput) {
+    input.convergence.checked_at_ms = 6_000;
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        asset.top.as_mut().expect("top").published_at_ms = 6_500;
+        asset.snapshot.as_mut().expect("snapshot").published_at_ms = 6_500;
+        asset
+            .retired_archive
+            .as_mut()
+            .expect("archive")
+            .archived_at_ms = 6_500;
+        let evidence = asset.evidence.as_mut().expect("evidence");
+        evidence.published_at_ms = 6_500;
+        evidence.ingress_fence.started_at_ms = 6_500;
+    }
+    input
+        .gate_first
+        .as_mut()
+        .expect("first gate")
+        .published_at_ms = 6_600;
+    input
+        .gate_second
+        .as_mut()
+        .expect("second gate")
+        .published_at_ms = 6_700;
+    input.gate_first_read_at_ms = 6_650;
+    input.gate_second_read_at_ms = 6_750;
+    input.verified_at_ms = 6_800;
 }
 
 fn assert_unresolved(
@@ -515,6 +612,42 @@ fn append_persisted_unjournaled_event(
         let raw = &mut asset.evidence.as_mut().expect("evidence").journal.raw;
         raw.accepted_record_id = next_id;
         raw.persisted_record_id = next_id;
+    }
+}
+
+fn repeat_candidate_state_with_quiet_finalize(input: &mut ReferenceForkVerificationInput) {
+    let candidate_state = input.scan.journal[1].after.clone();
+    for record in input.scan.journal.iter_mut().skip(2) {
+        record.causal_seq = record.causal_seq.saturating_add(1);
+    }
+    input.scan.journal.insert(
+        2,
+        ReferenceJournalRecord {
+            schema_version: 1,
+            run_id: RUN.to_owned(),
+            causal_seq: 3,
+            asset_id: ASSET.to_owned(),
+            condition_id: CONDITION.to_owned(),
+            source: ReferenceMutationSource::WsQuietFinalize,
+            disposition: ReferenceDisposition::VerifiedMutation,
+            connection_generation: Some(GENERATION),
+            context: None,
+            before: candidate_state.clone(),
+            after: candidate_state,
+            barrier_reason: None,
+        },
+    );
+    input.scan.journal_coverage.scanned_through += 1;
+    input.scan.journal_coverage.retained_target_records += 1;
+    input.scan.journal_prefix.captured_prefix_records += 1;
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        let evidence = asset.evidence.as_mut().expect("evidence");
+        evidence.lineage.tail_causal_seq = evidence
+            .lineage
+            .tail_causal_seq
+            .map(|value| value.saturating_add(1));
+        evidence.journal.accepted_causal_seq += 1;
+        evidence.journal.persisted_causal_seq += 1;
     }
 }
 
@@ -916,7 +1049,150 @@ fn prior_verified_ws_prefix_is_not_an_upstream_fork() {
 #[test]
 fn evicted_verified_prefix_history_fails_closed() {
     let input = fixture_with_prefix_count(65);
+    assert_eq!(
+        preflight(&input),
+        Err(ReconciliationFailureReason::PrefixEvidenceTruncated)
+    );
     assert_unresolved(&input, ReconciliationFailureReason::PrefixEvidenceTruncated);
+}
+
+#[test]
+fn expired_derived_prefix_is_separate_from_upstream_and_deadline_is_exclusive() {
+    let input = expired_prefix_fixture();
+    preflight(&input).expect("deadline equality is expired and scan eligible");
+    let ReferenceForkVerification::Reconciled(proof) = verify_reference_fork(&input) else {
+        panic!("expired authorized prefix must reconcile");
+    };
+    let ReferenceForkClassification::ExpiredAuthorizedPrefix(witness) = &proof.classification
+    else {
+        panic!("expired prefix must not be labelled upstream");
+    };
+    assert_eq!(witness.chains.replay_candidate_states.len(), 1);
+    assert_eq!(witness.candidate_match.valid_until_ms, Some(5_100));
+    assert_eq!(witness.candidate_match_index, 0);
+    assert_eq!(witness.replay_match_index, 0);
+
+    let mut before_deadline = input;
+    before_deadline.observation.checked_at_ms = 5_099;
+    assert_eq!(
+        preflight(&before_deadline),
+        Err(ReconciliationFailureReason::PrefixStillAuthorized)
+    );
+
+    for checked_at_ms in [5_291, 5_529] {
+        let mut observed_late = expired_prefix_fixture();
+        observed_late.observation.checked_at_ms = checked_at_ms;
+        assert!(matches!(
+            verify_reference_fork(&observed_late),
+            ReferenceForkVerification::Reconciled(proof)
+                if matches!(proof.classification, ReferenceForkClassification::ExpiredAuthorizedPrefix(_))
+        ));
+    }
+}
+
+#[test]
+fn expired_prefix_candidate_metadata_fails_closed_before_replay() {
+    let mut wrong_ttl = expired_prefix_fixture();
+    wrong_ttl.observation.candidate_verified_ws_hash_chain[0].valid_until_ms = Some(5_099);
+    assert_eq!(
+        preflight(&wrong_ttl),
+        Err(ReconciliationFailureReason::PrefixMetadataInvalid)
+    );
+
+    let mut created_after_check = expired_prefix_fixture();
+    created_after_check
+        .observation
+        .candidate_snapshot_published_at_ms = 6_000;
+    created_after_check
+        .observation
+        .candidate_verified_ws_hash_chain[0]
+        .proof_created_at_ms = Some(5_200);
+    created_after_check
+        .observation
+        .candidate_verified_ws_hash_chain[0]
+        .valid_until_ms = Some(10_200);
+    assert_eq!(
+        preflight(&created_after_check),
+        Err(ReconciliationFailureReason::PrefixMetadataInvalid)
+    );
+
+    let mut malformed_pair = expired_prefix_fixture();
+    malformed_pair.observation.candidate_verified_ws_hash_chain[0].valid_until_ms = None;
+    assert_eq!(
+        preflight(&malformed_pair),
+        Err(ReconciliationFailureReason::PrefixMetadataInvalid)
+    );
+}
+
+#[test]
+fn candidate_and_replay_prefix_matches_must_agree_exactly_once() {
+    let mut candidate_only = fixture(false);
+    candidate_only
+        .observation
+        .candidate_verified_ws_hash_chain
+        .insert(
+            0,
+            VerifiedWsHashEntry {
+                timestamp: candidate_only.observation.ws_timestamp.clone(),
+                hash: candidate_only.observation.rest_book.hash.clone(),
+                proof_created_at_ms: Some(100),
+                valid_until_ms: Some(5_100),
+            },
+        );
+    candidate_only
+        .observation
+        .candidate_snapshot_published_at_ms = 200;
+    candidate_only.observation.checked_at_ms = 5_100;
+    retime_fixture_after_expired_candidate(&mut candidate_only);
+    assert_unresolved(
+        &candidate_only,
+        ReconciliationFailureReason::PrefixClassificationMismatch,
+    );
+
+    let mut replay_only = fixture(true);
+    replay_only
+        .observation
+        .candidate_verified_ws_hash_chain
+        .remove(0);
+    preflight(&replay_only).expect("candidate side alone remains upstream eligible");
+    assert_unresolved(
+        &replay_only,
+        ReconciliationFailureReason::PrefixClassificationMismatch,
+    );
+}
+
+#[test]
+fn replay_chain_at_retention_capacity_fails_even_with_short_candidate_chain() {
+    let mut input = fixture_with_prefix_count(65);
+    let tail = input
+        .observation
+        .candidate_verified_ws_hash_chain
+        .last()
+        .expect("tail")
+        .clone();
+    input.observation.candidate_verified_ws_hash_chain = vec![tail];
+    preflight(&input).expect("short candidate chain can proceed to replay");
+    assert_unresolved(&input, ReconciliationFailureReason::PrefixEvidenceTruncated);
+}
+
+#[test]
+fn repeated_replay_candidate_state_is_ambiguous_not_last_match_wins() {
+    let mut input = fixture(false);
+    repeat_candidate_state_with_quiet_finalize(&mut input);
+    assert_unresolved(&input, ReconciliationFailureReason::CandidateStateAmbiguous);
+}
+
+#[test]
+fn empty_candidate_chain_is_missing_evidence_not_a_benefit() {
+    let mut empty_candidate = fixture(false);
+    empty_candidate
+        .observation
+        .candidate_verified_ws_hash_chain
+        .clear();
+    assert_eq!(
+        preflight(&empty_candidate),
+        Err(ReconciliationFailureReason::PrefixEvidenceMissing)
+    );
 }
 
 #[test]
