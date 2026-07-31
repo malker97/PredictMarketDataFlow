@@ -1143,6 +1143,106 @@ async fn persistent_stale_snapshot_requeues_then_recovers_when_rest_catches_up()
     assert_eq!(snapshot.resync.outcome_synced, 1);
 }
 
+#[tokio::test]
+async fn rejected_fresh_session_request_recovers_through_current_generation_rest() {
+    let discovered = market(0);
+    let target_asset = discovered.yes_asset_id.clone();
+    let sibling_asset = discovered.no_asset_id.clone();
+    let condition_id = discovered.condition_id.clone();
+    let books = SharedBookSet::new(BookSet::from_markets([discovered]).unwrap());
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+
+    for asset_id in [&target_asset, &sibling_asset] {
+        let snapshot = signed_snapshot(&condition_id, asset_id, "100", "0.4");
+        let report = protocol
+            .handle_json_value(serde_json::to_value(websocket_snapshot(&snapshot)).unwrap());
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::Book {
+                outcome: ApplyOutcome::Applied { verified: true, .. },
+                ..
+            }]
+        ));
+    }
+    assert!(protocol.drain_resync_requests().is_empty());
+
+    protocol.on_disconnected(Duration::from_secs(1));
+    assert_eq!(protocol.drain_resync_requests().len(), 2);
+    protocol.on_connected(Duration::from_secs(2));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+
+    let rollback = signed_snapshot(&condition_id, &target_asset, "99", "0.3");
+    let report =
+        protocol.handle_json_value(serde_json::to_value(websocket_snapshot(&rollback)).unwrap());
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            },
+            ..
+        }]
+    ));
+    let sibling = signed_snapshot(&condition_id, &sibling_asset, "100", "0.4");
+    let report =
+        protocol.handle_json_value(serde_json::to_value(websocket_snapshot(&sibling)).unwrap());
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    let requests = protocol.drain_resync_requests();
+    assert_eq!(requests.len(), 1);
+    let request = requests.into_iter().next().unwrap();
+    assert_eq!(request.trigger, ResyncTrigger::Disconnected);
+    assert_eq!(
+        request.connection_generation,
+        protocol.shared_connection_state().snapshot().generation
+    );
+
+    let recovered = signed_snapshot(&condition_id, &target_asset, "101", "0.5");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        target_asset.clone(),
+        response_queue([RestBookPayload::from_snapshot(recovered.clone())]),
+    );
+    let client = MockRestClient::new(responses);
+    let observer = client.clone();
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        protocol.shared_connection_state(),
+        MemoryRecorder::default(),
+        worker_config(1, 1),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(request).unwrap();
+    drop(sender);
+
+    let report = worker.run(receiver).await;
+
+    assert_eq!(observer.call_count(), 1);
+    assert_eq!(report.requests_stale, 0);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 1, .. }]
+    ));
+    let books = books.read();
+    let target = books.get(&target_asset).unwrap();
+    assert!(target.sync_state().is_synced());
+    assert_eq!(target.calculate_hash().unwrap(), recovered.hash);
+    assert!(books.get(&sibling_asset).unwrap().sync_state().is_synced());
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
     let (books, mappings) = shared_books(1);

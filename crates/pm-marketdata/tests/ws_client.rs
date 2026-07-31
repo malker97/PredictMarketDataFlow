@@ -372,6 +372,115 @@ fn first_full_dump_of_new_generation_recovers_dirty_books_and_only_that_dump_arb
 }
 
 #[test]
+fn rejected_fresh_session_dump_requeues_only_that_asset_in_current_generation() {
+    let mut protocol = protocol_with_market();
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+    install_initial_books(&mut protocol);
+    assert!(protocol.drain_resync_requests().is_empty());
+
+    protocol.on_disconnected(Duration::from_secs(1));
+    let stale_generation_requests = protocol.drain_resync_requests();
+    assert_eq!(stale_generation_requests.len(), 2);
+    assert!(stale_generation_requests
+        .iter()
+        .all(|request| request.connection_generation == 2));
+
+    protocol.on_connected(Duration::from_secs(2));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let current_generation = protocol.shared_connection_state().snapshot().generation;
+    assert_eq!(current_generation, 3);
+
+    let rollback = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "999",
+        vec![level("0.45", "80")],
+        vec![level("0.55", "90")],
+    );
+    let report = protocol.handle_json_value(book_event_value(&rollback));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            asset_id,
+            outcome: ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            },
+        }] if asset_id == ASSET_A_YES
+    ));
+
+    let sibling = signed_snapshot(
+        MARKET_A,
+        ASSET_A_NO,
+        "1000",
+        vec![level("0.4", "100"), level("0.3", "100")],
+        vec![level("0.6", "100"), level("0.7", "100")],
+    );
+    let report = protocol.handle_json_value(book_event_value(&sibling));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            asset_id,
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+        }] if asset_id == ASSET_A_NO
+    ));
+
+    let request = protocol.drain_resync_requests();
+    assert_eq!(request.len(), 1);
+    let request = &request[0];
+    assert_eq!(request.asset_id, ASSET_A_YES);
+    assert_eq!(request.market, MARKET_A);
+    assert_eq!(request.trigger, ResyncTrigger::Disconnected);
+    assert_eq!(request.connection_generation, current_generation);
+
+    let books = protocol.books();
+    let failed = books.get(ASSET_A_YES).unwrap();
+    assert_eq!(request.recovery_token, failed.recovery_token());
+    assert!(matches!(
+        failed.sync_state(),
+        SyncState::Dirty {
+            reason: DirtyReason::Disconnected,
+            ..
+        }
+    ));
+    assert!(books.get(ASSET_A_NO).unwrap().sync_state().is_synced());
+}
+
+#[test]
+fn fresh_session_failure_preserves_a_new_specific_integrity_fault() {
+    let mut protocol = protocol_with_market();
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+
+    let mut invalid = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    invalid.hash = "invalid-summary-hash".to_owned();
+    let report = protocol.handle_json_value(book_event_value(&invalid));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Applied {
+                verified: false,
+                ..
+            },
+            ..
+        }]
+    ));
+
+    let requests = protocol.drain_resync_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(
+        requests[0].trigger,
+        ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch { .. })
+    ));
+}
+
+#[test]
 fn every_documented_event_type_has_an_explicit_disposition() {
     let mut protocol = protocol_with_market();
     install_initial_books(&mut protocol);
