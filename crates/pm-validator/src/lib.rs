@@ -22,14 +22,15 @@ pub use evidence_io::{
     ReferenceRedisReadFuture,
 };
 pub use model::{
-    BookDiff, ContentComparison, HashComparison, LevelDifference, ReferenceForkAcceptanceV2,
-    ReferenceForkCandidate, ReferenceForkCounts, ReferenceForkEvidenceManifest,
+    BookDiff, ContentComparison, ExpiredAuthorizedPrefixWitness, HashComparison, LevelDifference,
+    ReferenceForkAcceptanceV2, ReferenceForkCandidate, ReferenceForkChainWitness,
+    ReferenceForkClassification, ReferenceForkCounts, ReferenceForkEvidenceManifest,
     ReferenceForkPrefixWitness, ReferenceForkProof, ReferenceForkReconciliation,
-    ReferenceForkStatus, ReferenceForkSummary, ReportKind, RoundCoverage, Severity, Side,
-    SoakAssessment, SourceError, SourceKind, StateContinuity, StateTransition, SummaryReport,
-    ValidationEvent, ValidationInspection, ValidationOutcome, Verdict, VerdictCounts,
-    VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
-    REFERENCE_FORK_SCHEMA_VERSION, VIEW_SCHEMA_VERSION,
+    ReferenceForkReplayCandidateState, ReferenceForkStatus, ReferenceForkSummary, ReportKind,
+    RoundCoverage, Severity, Side, SoakAssessment, SourceError, SourceKind, StateContinuity,
+    StateTransition, SummaryReport, ValidationEvent, ValidationInspection, ValidationOutcome,
+    Verdict, VerdictCounts, VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState,
+    ViewTopDocument, REFERENCE_FORK_SCHEMA_VERSION, VIEW_SCHEMA_VERSION,
 };
 pub use reconciliation::{
     preflight_reference_fork, reference_raw_sha1, verify_reference_fork, RawIndexRecord,

@@ -10,11 +10,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pm_validator::{
     prove_reference_fork, ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter,
     MirrorValidator, ReconciliationFailureReason, RedisViewReaderClient, ReferenceForkCandidate,
-    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkProofAttempt,
-    ReferenceForkProofRequest, ReferenceForkProofResult, ReferenceForkRuntimeErrorCode,
-    ReferenceForkStatus, ReferenceForkTracker, ReferenceForkVerification, ReportKind,
-    SummaryReport, ValidationEvent, ValidationInspection, ValidatorConfig,
-    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS, VIEW_SCHEMA_VERSION,
+    ReferenceForkClassification, ReferenceForkConvergence, ReferenceForkObservation,
+    ReferenceForkProofAttempt, ReferenceForkProofRequest, ReferenceForkProofResult,
+    ReferenceForkRuntimeErrorCode, ReferenceForkStatus, ReferenceForkTracker,
+    ReferenceForkVerification, ReportKind, SummaryReport, ValidationEvent, ValidationInspection,
+    ValidatorConfig, DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
+    VIEW_SCHEMA_VERSION,
 };
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -572,12 +573,22 @@ impl ReferenceForkRuntime {
                 Ok(attempt) => match attempt.result {
                     ReferenceForkProofResult::Verification(
                         ReferenceForkVerification::Reconciled(proof),
-                    ) => self.record_terminal(
-                        &completion.candidate_id,
-                        ReferenceForkStatus::Reconciled,
-                        vec!["independent_reference_fork_proof".to_owned()],
-                        Some(*proof),
-                    )?,
+                    ) => {
+                        let reason = match &proof.classification {
+                            ReferenceForkClassification::UpstreamReferenceFork(_) => {
+                                "independent_upstream_reference_fork_proof"
+                            }
+                            ReferenceForkClassification::ExpiredAuthorizedPrefix(_) => {
+                                "independent_expired_authorized_prefix_proof"
+                            }
+                        };
+                        self.record_terminal(
+                            &completion.candidate_id,
+                            ReferenceForkStatus::Reconciled,
+                            vec![reason.to_owned()],
+                            Some(*proof),
+                        )?;
+                    }
                     ReferenceForkProofResult::Verification(
                         ReferenceForkVerification::Unresolved { reasons },
                     ) => {
@@ -749,6 +760,8 @@ fn reference_fork_observation(
             .outcome
             .view_version
             .ok_or_else(|| "candidate view version is absent".to_owned())?,
+        candidate_snapshot_published_at_ms: snapshot.published_at_ms,
+        candidate_verified_ws_hash_chain: snapshot.verified_ws_hash_chain.clone(),
         rest_book: rest_book.clone(),
     })
 }
@@ -822,6 +835,8 @@ fn proof_reason_is_invalid(reason: ReconciliationFailureReason) -> bool {
             | ReconciliationFailureReason::RestNotSelfVerified
             | ReconciliationFailureReason::NotSameTimestampMismatch
             | ReconciliationFailureReason::IntraBatchPrefix
+            | ReconciliationFailureReason::PrefixMetadataInvalid
+            | ReconciliationFailureReason::PrefixStillAuthorized
             | ReconciliationFailureReason::RetiredEvidenceInvalid
     )
 }
@@ -837,6 +852,9 @@ fn proof_reason_is_irrecoverable(reason: ReconciliationFailureReason) -> bool {
             | ReconciliationFailureReason::JournalGap
             | ReconciliationFailureReason::JournalBarrier
             | ReconciliationFailureReason::JournalContinuityMismatch
+            | ReconciliationFailureReason::CandidateStateAmbiguous
+            | ReconciliationFailureReason::PrefixClassificationMismatch
+            | ReconciliationFailureReason::PrefixEvidenceMissing
             | ReconciliationFailureReason::PrefixEvidenceTruncated
     )
 }
@@ -1609,6 +1627,34 @@ mod tests {
             None,
             "a candidate-matching immutable archive may retry after the dynamic gate converges"
         );
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_prefix_evidence_is_terminal_unresolved() {
+        for reason in [
+            ReconciliationFailureReason::CandidateStateAmbiguous,
+            ReconciliationFailureReason::PrefixClassificationMismatch,
+            ReconciliationFailureReason::PrefixEvidenceMissing,
+            ReconciliationFailureReason::PrefixEvidenceTruncated,
+        ] {
+            assert_eq!(
+                proof_failure_terminal_status(&[reason]),
+                Some(ReferenceForkStatus::Unresolved),
+                "reason={}",
+                reason.code()
+            );
+        }
+        for reason in [
+            ReconciliationFailureReason::PrefixMetadataInvalid,
+            ReconciliationFailureReason::PrefixStillAuthorized,
+        ] {
+            assert_eq!(
+                proof_failure_terminal_status(&[reason]),
+                Some(ReferenceForkStatus::Invalid),
+                "reason={}",
+                reason.code()
+            );
+        }
     }
 
     fn take_resp_command(buffer: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> {

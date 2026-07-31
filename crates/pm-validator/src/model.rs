@@ -9,7 +9,7 @@ use serde_json::Value;
 pub const VIEW_SCHEMA_VERSION: u8 = 2;
 
 /// Append-only reference-fork report schema emitted beside strict validation records.
-pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 3;
+pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 4;
 
 /// Synchronization state carried by the Redis top document.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -346,9 +346,63 @@ pub struct ReferenceForkEvidenceManifest {
     pub journal_retained_target_records: u64,
 }
 
+/// One replay state that matched the immutable candidate's timestamp and WS hash.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceForkReplayCandidateState {
+    pub causal_seq: u64,
+    pub verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
+}
+
+/// Both independently checkable hash-chain sources used to classify one candidate.
+///
+/// The candidate chain is copied from the immutable validator inspection. Replay states are
+/// rebuilt from raw/journal evidence. Their wall-clock proof timestamps intentionally remain
+/// independent: only the candidate chain can establish historical expiry.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceForkChainWitness {
+    pub candidate_snapshot_published_at_ms: u64,
+    pub candidate_verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
+    /// All replay states that matched the candidate identity. A valid proof requires exactly one;
+    /// retaining the list prevents old `rfind`/last-match behavior from being hidden downstream.
+    pub replay_candidate_states: Vec<ReferenceForkReplayCandidateState>,
+}
+
+/// Exact coordinates of the one derived REST hash in each bounded chain.
+///
+/// The selected entries are redundant with the full chains by design. Report and soak consumers
+/// must recompute the unique indices and compare the entries instead of trusting these fields.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpiredAuthorizedPrefixWitness {
+    pub chains: ReferenceForkChainWitness,
+    pub candidate_match_index: u64,
+    pub replay_match_index: u64,
+    pub candidate_match: VerifiedWsHashEntry,
+    pub replay_match: VerifiedWsHashEntry,
+}
+
+/// Mutually exclusive retrospective explanation for one otherwise unchanged raw DRIFT.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "classification",
+    content = "witness",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub enum ReferenceForkClassification {
+    /// REST published an independently self-consistent same-timestamp state absent from both
+    /// bounded, hash-authorized WS chains.
+    UpstreamReferenceFork(ReferenceForkChainWitness),
+    /// REST returned a uniquely hash-authorized derived WS prefix after its exclusive 5s window.
+    ExpiredAuthorizedPrefix(ExpiredAuthorizedPrefixWitness),
+}
+
 /// Independently replayable proof coordinates for one reconciled reference fork.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReferenceForkProof {
+    pub classification: ReferenceForkClassification,
     pub producer_instance_id: String,
     pub global_invalidation_epoch: u64,
     pub raw_gap_epoch: u64,
@@ -405,6 +459,8 @@ pub struct ReferenceForkReconciliation {
 pub struct ReferenceForkCounts {
     pub candidates: u64,
     pub reconciled: u64,
+    pub reconciled_upstream_reference_fork: u64,
+    pub reconciled_expired_authorized_prefix: u64,
     pub pending: u64,
     pub invalid: u64,
     pub unresolved: u64,
@@ -416,6 +472,8 @@ pub struct ReferenceForkAcceptanceV2 {
     pub criterion: String,
     pub raw_non_resync_true_drift_count: u64,
     pub reconciled_reference_fork_count: u64,
+    pub reconciled_upstream_reference_fork_count: u64,
+    pub reconciled_expired_authorized_prefix_count: u64,
     pub effective_non_resync_true_drift_count: u64,
     pub pending_reference_fork_count: u64,
     pub invalid_reference_fork_count: u64,
