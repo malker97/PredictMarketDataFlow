@@ -23,7 +23,7 @@ use crate::ws::{MarketWsConfig, SubscriptionOptions, DEFAULT_RECORDING_ROTATION_
 /// Optional TOML configuration path. A CLI `--config` path takes precedence over this variable.
 pub const CONFIG_PATH_ENV: &str = "PM_MD_CONFIG";
 
-const FIELD_ENV: [(&str, &str); 57] = [
+const FIELD_ENV: [(&str, &str); 60] = [
     ("source", "PM_MD_SOURCE"),
     ("crypto_symbols", "PM_MD_CRYPTO_SYMBOLS"),
     ("gamma_endpoint", "PM_MD_GAMMA_ENDPOINT"),
@@ -33,6 +33,9 @@ const FIELD_ENV: [(&str, &str); 57] = [
     ("ws_endpoint", "PM_MD_WS_ENDPOINT"),
     ("ws_stable_period_secs", "PM_MD_WS_STABLE_PERIOD_SECS"),
     ("ws_ping_interval_secs", "PM_MD_WS_PING_INTERVAL_SECS"),
+    ("ws_inbound_timeout_ms", "PM_MD_WS_INBOUND_TIMEOUT_MS"),
+    ("ws_operation_timeout_ms", "PM_MD_WS_OPERATION_TIMEOUT_MS"),
+    ("ws_close_timeout_ms", "PM_MD_WS_CLOSE_TIMEOUT_MS"),
     ("batch_finalize_after_ms", "PM_MD_BATCH_FINALIZE_AFTER_MS"),
     ("ws_initial_dump", "PM_MD_WS_INITIAL_DUMP"),
     ("ws_level", "PM_MD_WS_LEVEL"),
@@ -160,6 +163,12 @@ pub struct DaemonConfig {
     pub ws_stable_period: Duration,
     /// Market-channel text heartbeat interval.
     pub ws_ping_interval: Duration,
+    /// Maximum subscribed interval without a valid inbound payload or heartbeat.
+    pub ws_inbound_timeout: Duration,
+    /// Maximum duration of one WebSocket connection attempt or non-close send.
+    pub ws_operation_timeout: Duration,
+    /// Maximum duration of a best-effort WebSocket close.
+    pub ws_close_timeout: Duration,
     /// Price-change batch quiet period before timeout finalization.
     pub batch_finalize_after: Duration,
     /// Request an initial order-book dump.
@@ -277,6 +286,9 @@ impl Default for DaemonConfig {
             ws_endpoint: ws.endpoint,
             ws_stable_period: ws.stable_connection_period,
             ws_ping_interval: ws.ping_interval,
+            ws_inbound_timeout: ws.inbound_timeout,
+            ws_operation_timeout: ws.operation_timeout,
+            ws_close_timeout: ws.close_timeout,
             batch_finalize_after: ws.batch_finalize_after,
             ws_initial_dump: ws.subscription.initial_dump,
             ws_level: ws.subscription.level,
@@ -401,6 +413,9 @@ impl DaemonConfig {
             backoff: BackoffPolicy::new(self.ws_backoff_initial, self.ws_backoff_max),
             stable_connection_period: self.ws_stable_period,
             ping_interval: self.ws_ping_interval,
+            inbound_timeout: self.ws_inbound_timeout,
+            operation_timeout: self.ws_operation_timeout,
+            close_timeout: self.ws_close_timeout,
             batch_finalize_after: self.batch_finalize_after,
             subscription: SubscriptionOptions {
                 initial_dump: self.ws_initial_dump,
@@ -520,6 +535,15 @@ impl DaemonConfig {
         insert!("ws_endpoint", redact_endpoint(&self.ws_endpoint));
         insert!("ws_stable_period_secs", self.ws_stable_period.as_secs());
         insert!("ws_ping_interval_secs", self.ws_ping_interval.as_secs());
+        insert!(
+            "ws_inbound_timeout_ms",
+            duration_ms(self.ws_inbound_timeout)
+        );
+        insert!(
+            "ws_operation_timeout_ms",
+            duration_ms(self.ws_operation_timeout)
+        );
+        insert!("ws_close_timeout_ms", duration_ms(self.ws_close_timeout));
         insert!(
             "batch_finalize_after_ms",
             duration_ms(self.batch_finalize_after)
@@ -653,6 +677,9 @@ impl DaemonConfig {
             "ws_endpoint" => self.ws_endpoint = parse_string(field, value)?,
             "ws_stable_period_secs" => self.ws_stable_period = parse_seconds(field, value)?,
             "ws_ping_interval_secs" => self.ws_ping_interval = parse_seconds(field, value)?,
+            "ws_inbound_timeout_ms" => self.ws_inbound_timeout = parse_millis(field, value)?,
+            "ws_operation_timeout_ms" => self.ws_operation_timeout = parse_millis(field, value)?,
+            "ws_close_timeout_ms" => self.ws_close_timeout = parse_millis(field, value)?,
             "batch_finalize_after_ms" => {
                 self.batch_finalize_after = parse_millis(field, value)?;
             }
@@ -803,6 +830,9 @@ impl DaemonConfig {
         )?;
         require_duration("ws_stable_period_secs", self.ws_stable_period)?;
         require_duration("ws_ping_interval_secs", self.ws_ping_interval)?;
+        require_duration("ws_inbound_timeout_ms", self.ws_inbound_timeout)?;
+        require_duration("ws_operation_timeout_ms", self.ws_operation_timeout)?;
+        require_duration("ws_close_timeout_ms", self.ws_close_timeout)?;
         require_duration("batch_finalize_after_ms", self.batch_finalize_after)?;
         if !matches!(self.ws_level, 1..=3) {
             return Err(DaemonConfigError::new("ws_level must be one of 1, 2, or 3"));
@@ -1316,6 +1346,43 @@ mod tests {
         assert!(error
             .to_string()
             .contains("snapshot rollback retry floor must be at least 500ms"));
+    }
+
+    #[test]
+    fn ws_deadlines_default_override_and_reject_zero() {
+        let defaults = DaemonConfig::from_layers(None, &[]).unwrap();
+        let ws = defaults.market_ws_config();
+        assert_eq!(ws.inbound_timeout, Duration::from_secs(30));
+        assert_eq!(ws.operation_timeout, Duration::from_secs(15));
+        assert_eq!(ws.close_timeout, Duration::from_secs(1));
+
+        let config = DaemonConfig::from_layers(
+            Some("ws_inbound_timeout_ms = 45000\nws_operation_timeout_ms = 9000\nws_close_timeout_ms = 800"),
+            &[("ws_operation_timeout_ms", "12000")],
+        )
+        .unwrap();
+        let ws = config.market_ws_config();
+        assert_eq!(ws.inbound_timeout, Duration::from_secs(45));
+        assert_eq!(ws.operation_timeout, Duration::from_secs(12));
+        assert_eq!(ws.close_timeout, Duration::from_millis(800));
+        let json = config.redacted_json();
+        for (field, variable, expected) in [
+            (
+                "ws_inbound_timeout_ms",
+                "PM_MD_WS_INBOUND_TIMEOUT_MS",
+                45000,
+            ),
+            (
+                "ws_operation_timeout_ms",
+                "PM_MD_WS_OPERATION_TIMEOUT_MS",
+                12000,
+            ),
+            ("ws_close_timeout_ms", "PM_MD_WS_CLOSE_TIMEOUT_MS", 800),
+        ] {
+            assert!(FIELD_ENV.contains(&(field, variable)));
+            assert_eq!(json[field], expected);
+            assert!(DaemonConfig::from_layers(None, &[(field, "0")]).is_err());
+        }
     }
 
     #[test]

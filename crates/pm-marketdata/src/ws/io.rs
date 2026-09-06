@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, sleep, MissedTickBehavior};
+use tokio::time::{interval, sleep, sleep_until, timeout, timeout_at, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
@@ -565,6 +565,12 @@ pub struct MarketWsConfig {
     pub stable_connection_period: Duration,
     /// Text `PING` interval required by the market channel.
     pub ping_interval: Duration,
+    /// Maximum subscribed lifetime without a valid inbound payload or heartbeat.
+    pub inbound_timeout: Duration,
+    /// Maximum duration of a connection attempt or non-close send.
+    pub operation_timeout: Duration,
+    /// Maximum duration of a best-effort graceful close.
+    pub close_timeout: Duration,
     /// Quiet period after which a pending price-change batch is finalized.
     pub batch_finalize_after: Duration,
     /// Initial and dynamic subscription options.
@@ -578,6 +584,9 @@ impl Default for MarketWsConfig {
             backoff: BackoffPolicy::default(),
             stable_connection_period: Duration::from_secs(60),
             ping_interval: Duration::from_secs(10),
+            inbound_timeout: Duration::from_secs(30),
+            operation_timeout: Duration::from_secs(15),
+            close_timeout: Duration::from_secs(1),
             batch_finalize_after: Duration::from_millis(50),
             subscription: SubscriptionOptions::default(),
         }
@@ -597,6 +606,14 @@ impl MarketWsConfig {
         if self.ping_interval.is_zero() {
             return Err(WsRunError::InvalidConfig(
                 "ping interval must be greater than zero",
+            ));
+        }
+        if self.inbound_timeout.is_zero()
+            || self.operation_timeout.is_zero()
+            || self.close_timeout.is_zero()
+        {
+            return Err(WsRunError::InvalidConfig(
+                "inbound, operation, and close timeouts must be greater than zero",
             ));
         }
         if self.batch_finalize_after.is_zero() {
@@ -707,6 +724,7 @@ where
     resync_sender: Option<mpsc::UnboundedSender<ResyncRequest>>,
     health_sender: Option<watch::Sender<super::protocol::ConnectionHealth>>,
     clock: ReceiveClock,
+    last_valid_inbound: Option<tokio::time::Instant>,
 }
 
 impl<T, R, L> fmt::Debug for MarketWsClient<T, R, L>
@@ -757,6 +775,7 @@ where
             resync_sender: None,
             health_sender: None,
             clock: ReceiveClock::new(),
+            last_valid_inbound: None,
         })
     }
 
@@ -823,7 +842,18 @@ where
             }
 
             let endpoint = self.config.endpoint.clone();
-            if let Err(error) = self.transport.connect(&endpoint).await {
+            let connection = timeout(
+                self.config.operation_timeout,
+                self.transport.connect(&endpoint),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(TransportError::new(format!(
+                    "WebSocket connect timed out after {} ms",
+                    self.config.operation_timeout.as_millis()
+                )))
+            });
+            if let Err(error) = connection {
                 let delay = {
                     let _ingress = self.recording.begin_ingress();
                     let delay = self
@@ -855,11 +885,7 @@ where
                 self.protocol.books().asset_ids(),
                 self.config.subscription,
             )?;
-            if let Err(error) = self
-                .transport
-                .send(OutboundMessage::Text(subscription))
-                .await
-            {
+            if let Err(error) = self.send(OutboundMessage::Text(subscription)).await {
                 let delay = {
                     let _ingress = self.recording.begin_ingress();
                     let delay = self
@@ -888,7 +914,9 @@ where
             drop(_ingress);
             self.publish_connection_health();
 
-            match self.run_connected(commands).await? {
+            let connected_exit = self.run_connected(commands).await;
+            self.last_valid_inbound = None;
+            match connected_exit? {
                 ConnectedExit::Disconnected => {
                     let delay = {
                         let _ingress = self.recording.begin_ingress();
@@ -924,6 +952,7 @@ where
         &mut self,
         commands: &mut mpsc::Receiver<WsCommand>,
     ) -> Result<ConnectedExit, WsRunError> {
+        self.last_valid_inbound = Some(tokio::time::Instant::now());
         let mut heartbeat = interval(self.config.ping_interval);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         heartbeat.tick().await;
@@ -935,7 +964,21 @@ where
         let mut stability_observed = false;
 
         loop {
+            let inbound_deadline = self
+                .last_valid_inbound
+                .expect("subscribed connections have an inbound deadline")
+                + self.config.inbound_timeout;
             tokio::select! {
+                _ = sleep_until(inbound_deadline) => {
+                    tracing::warn!(
+                        component = "market_ws",
+                        source = "clob_market",
+                        event_type = "inbound_timeout",
+                        timeout_ms = self.config.inbound_timeout.as_millis(),
+                        "market WebSocket received no valid inbound activity before its deadline"
+                    );
+                    return Ok(ConnectedExit::Disconnected);
+                }
                 _ = &mut stable_timer, if !stability_observed => {
                     stability_observed = true;
                     let _ingress = self.recording.begin_ingress();
@@ -955,12 +998,12 @@ where
                                 return Ok(ConnectedExit::Disconnected);
                             }
                             if self.protocol.books().is_empty() {
-                                let _ = self.transport.send(OutboundMessage::Close).await;
+                                let _ = self.send(OutboundMessage::Close).await;
                                 return Ok(ConnectedExit::NoSubscriptions);
                             }
                         }
                         Some(WsCommand::Shutdown) | None => {
-                            let _ = self.transport.send(OutboundMessage::Close).await;
+                            let _ = self.send(OutboundMessage::Close).await;
                             return Ok(ConnectedExit::Shutdown);
                         }
                     }
@@ -986,11 +1029,7 @@ where
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if let Err(error) = self
-                        .transport
-                        .send(OutboundMessage::Text("PING".to_owned()))
-                        .await
-                    {
+                    if let Err(error) = self.send(OutboundMessage::Text("PING".to_owned())).await {
                         tracing::warn!(
                             component = "market_ws",
                             source = "clob_market",
@@ -1012,6 +1051,43 @@ where
         }
     }
 
+    async fn send(&mut self, message: OutboundMessage) -> Result<(), TransportError> {
+        let closing = matches!(message, OutboundMessage::Close);
+        let duration = if closing {
+            self.config.close_timeout
+        } else {
+            self.config.operation_timeout
+        };
+        let operation_deadline = tokio::time::Instant::now() + duration;
+        let inbound_deadline = self
+            .last_valid_inbound
+            .filter(|_| !closing)
+            .map(|last| last + self.config.inbound_timeout);
+        let deadline = inbound_deadline.map_or(operation_deadline, |inbound| {
+            inbound.min(operation_deadline)
+        });
+        match timeout_at(deadline, self.transport.send(message)).await {
+            Ok(result) => result,
+            Err(_) => {
+                let event_type =
+                    if inbound_deadline.is_some_and(|inbound| inbound <= operation_deadline) {
+                        "inbound_timeout"
+                    } else if closing {
+                        "close_timeout"
+                    } else {
+                        "send_timeout"
+                    };
+                tracing::warn!(
+                    component = "market_ws",
+                    source = "clob_market",
+                    event_type,
+                    "market WebSocket send exceeded its deadline"
+                );
+                Err(TransportError::new(event_type))
+            }
+        }
+    }
+
     async fn send_subscription_update(
         &mut self,
         update: BookSetUpdate,
@@ -1023,7 +1099,7 @@ where
                 self.config.subscription,
             )
             .map_err(|error| TransportError::new(error.to_string()))?;
-            self.transport.send(OutboundMessage::Text(message)).await?;
+            self.send(OutboundMessage::Text(message)).await?;
             let _ingress = self.recording.begin_ingress();
             self.protocol.on_subscription_update_success();
         }
@@ -1034,7 +1110,7 @@ where
                 self.config.subscription,
             )
             .map_err(|error| TransportError::new(error.to_string()))?;
-            self.transport.send(OutboundMessage::Text(message)).await?;
+            self.send(OutboundMessage::Text(message)).await?;
             let _ingress = self.recording.begin_ingress();
             self.protocol.on_subscription_update_success();
         }
@@ -1047,12 +1123,13 @@ where
             InboundMessage::Text(text) => {
                 match text.trim() {
                     "PONG" => {
+                        self.last_valid_inbound = Some(tokio::time::Instant::now());
                         let _ = self.protocol.handle_control(ControlMessage::Pong);
                     }
                     "PING" => {
+                        self.last_valid_inbound = Some(tokio::time::Instant::now());
                         let _ = self.protocol.handle_control(ControlMessage::Ping);
                         if self
-                            .transport
                             .send(OutboundMessage::Text("PONG".to_owned()))
                             .await
                             .is_err()
@@ -1081,14 +1158,12 @@ where
                 Ok(false)
             }
             InboundMessage::Ping(payload) => {
+                self.last_valid_inbound = Some(tokio::time::Instant::now());
                 let _ = self.protocol.handle_control(ControlMessage::Ping);
-                Ok(self
-                    .transport
-                    .send(OutboundMessage::Pong(payload))
-                    .await
-                    .is_err())
+                Ok(self.send(OutboundMessage::Pong(payload)).await.is_err())
             }
             InboundMessage::Pong(_) => {
+                self.last_valid_inbound = Some(tokio::time::Instant::now());
                 let _ = self.protocol.handle_control(ControlMessage::Pong);
                 Ok(false)
             }
@@ -1112,6 +1187,7 @@ where
 
         let (report, exchange_ts_us) = match parsed {
             Ok(payload) => {
+                self.last_valid_inbound = Some(tokio::time::Instant::now());
                 let exchange_ts_us = first_exchange_timestamp_us(&payload);
                 let line = RecordingLine::new(recv_ts_us, RecordingKind::WsEvent, payload.clone());
                 let receipt = match self.recording.try_record_with_receipt(line) {

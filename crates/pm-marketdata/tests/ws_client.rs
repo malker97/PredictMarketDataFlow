@@ -858,6 +858,390 @@ impl WsTransport for InMemoryTransport {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlledOperation {
+    Connect,
+    Subscribe,
+    DynamicSubscribe,
+    Unsubscribe,
+    Ping,
+    TextPong,
+    ControlPong,
+    Close,
+    Receive,
+}
+
+struct ControlledTransport {
+    stalled: Option<ControlledOperation>,
+    operations: mpsc::UnboundedSender<ControlledOperation>,
+    incoming: mpsc::UnboundedReceiver<InboundMessage>,
+}
+
+impl WsTransport for ControlledTransport {
+    fn connect<'a>(
+        &'a mut self,
+        _endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.operations.send(ControlledOperation::Connect).unwrap();
+            if self.stalled == Some(ControlledOperation::Connect) {
+                pending().await
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn send<'a>(
+        &'a mut self,
+        message: OutboundMessage,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            let operation = match message {
+                OutboundMessage::Text(text) if text == "PING" => ControlledOperation::Ping,
+                OutboundMessage::Text(text) if text == "PONG" => ControlledOperation::TextPong,
+                OutboundMessage::Text(text) => {
+                    match serde_json::from_str::<Value>(&text).unwrap()["operation"].as_str() {
+                        Some("unsubscribe") => ControlledOperation::Unsubscribe,
+                        Some("subscribe") => ControlledOperation::DynamicSubscribe,
+                        _ => ControlledOperation::Subscribe,
+                    }
+                }
+                OutboundMessage::Ping(_) => ControlledOperation::Ping,
+                OutboundMessage::Pong(_) => ControlledOperation::ControlPong,
+                OutboundMessage::Close => ControlledOperation::Close,
+            };
+            self.operations.send(operation).unwrap();
+            if self.stalled == Some(operation) {
+                pending().await
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn receive(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
+    {
+        // recv is cancellation-safe: timer/command selection cannot consume an unseen frame.
+        Box::pin(async move {
+            let message = self.incoming.recv().await;
+            self.operations.send(ControlledOperation::Receive).unwrap();
+            Ok(message)
+        })
+    }
+}
+
+fn controlled_transport(
+    stalled: Option<ControlledOperation>,
+) -> (
+    ControlledTransport,
+    mpsc::UnboundedSender<InboundMessage>,
+    mpsc::UnboundedReceiver<ControlledOperation>,
+) {
+    let (incoming, receiver) = mpsc::unbounded_channel();
+    let (operations, observed) = mpsc::unbounded_channel();
+    (
+        ControlledTransport {
+            stalled,
+            operations,
+            incoming: receiver,
+        },
+        incoming,
+        observed,
+    )
+}
+
+async fn observe_operation(
+    observed: &mut mpsc::UnboundedReceiver<ControlledOperation>,
+    expected: ControlledOperation,
+) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while observed.recv().await.expect("transport remains alive") != expected {}
+    })
+    .await
+    .expect("transport operation must occur before the test deadline");
+}
+
+async fn next_disconnect(resync: &mut mpsc::UnboundedReceiver<pm_marketdata::ResyncRequest>) {
+    tokio::time::timeout(Duration::from_secs(31), async {
+        while resync.recv().await.unwrap().trigger != ResyncTrigger::Disconnected {}
+    })
+    .await
+    .expect("silent connection must fail closed within 30 seconds");
+}
+
+fn synced_test_books() -> BookSet {
+    let mut protocol = protocol_with_market();
+    install_initial_books(&mut protocol);
+    let books = protocol.books().clone();
+    books
+}
+
+#[tokio::test(start_paused = true)]
+async fn inbound_deadline_dirties_silent_books_and_bounds_a_stalled_ping() {
+    for stalled in [None, Some(ControlledOperation::Ping)] {
+        let (transport, _incoming, mut observed) = controlled_transport(stalled);
+        let config = MarketWsConfig {
+            // The send would finish at 40s with only its own 15s deadline; inbound must win at 30s.
+            ping_interval: Duration::from_secs(25),
+            ..MarketWsConfig::default()
+        };
+        let mut client = MarketWsClient::new(
+            transport,
+            synced_test_books(),
+            config,
+            NoopRecordingHook,
+            NoopLatencyObserver,
+        )
+        .unwrap();
+        let books = client.protocol().shared_books();
+        let connection = client.protocol().shared_connection_state();
+        let (resync_sender, mut resync) = mpsc::unbounded_channel();
+        client = client.with_resync_sender(resync_sender);
+        let (commands, mut receiver) = mpsc::channel(1);
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move { client.run(&mut receiver).await });
+        observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+        next_disconnect(&mut resync).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        assert!(!connection.snapshot().connected);
+        assert!(books.read().iter().all(|(_, book)| matches!(
+            book.sync_state(),
+            SyncState::Dirty {
+                reason: DirtyReason::Disconnected,
+                ..
+            }
+        )));
+        commands.send(WsCommand::Shutdown).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_pongs_and_old_valid_market_payloads_keep_the_connection_alive() {
+    let (transport, incoming, mut observed) = controlled_transport(None);
+    let mut client = MarketWsClient::new(
+        transport,
+        synced_test_books(),
+        MarketWsConfig::default(),
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap();
+    let connection = client.protocol().shared_connection_state();
+    let (resync_sender, mut resync) = mpsc::unbounded_channel();
+    client = client.with_resync_sender(resync_sender);
+    let (commands, mut receiver) = mpsc::channel(1);
+    let task = tokio::spawn(async move { client.run(&mut receiver).await });
+    observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+    let generation = connection.snapshot().generation;
+    for message in [
+        InboundMessage::Text("PONG".to_owned()),
+        InboundMessage::Pong(vec![]),
+        InboundMessage::Text("PING".to_owned()),
+        InboundMessage::Ping(vec![]),
+        InboundMessage::Text(json!({"event_type":"best_bid_ask","asset_id":ASSET_A_YES,"market":MARKET_A,"best_bid":"0.4","best_ask":"0.6","spread":"0.2","timestamp":"1"}).to_string()),
+    ] {
+        tokio::time::advance(Duration::from_secs(29)).await;
+        incoming.send(message).unwrap();
+        observe_operation(&mut observed, ControlledOperation::Receive).await;
+        assert!(connection.snapshot().permits_recovery());
+        assert_eq!(connection.snapshot().generation, generation);
+        assert!(resync.try_recv().is_err());
+    }
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_inbound_traffic_does_not_reset_liveness() {
+    let (transport, incoming, mut observed) = controlled_transport(None);
+    let mut client = MarketWsClient::new(
+        transport,
+        synced_test_books(),
+        MarketWsConfig::default(),
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap();
+    let (resync_sender, mut resync) = mpsc::unbounded_channel();
+    client = client.with_resync_sender(resync_sender);
+    let (commands, mut receiver) = mpsc::channel(1);
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(async move { client.run(&mut receiver).await });
+    observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+    for message in [
+        InboundMessage::Text("{".to_owned()),
+        InboundMessage::Binary(vec![255]),
+        InboundMessage::Other("unsupported".to_owned()),
+    ] {
+        tokio::time::advance(Duration::from_secs(8)).await;
+        incoming.send(message).unwrap();
+        observe_operation(&mut observed, ControlledOperation::Receive).await;
+    }
+    next_disconnect(&mut resync).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_completes_when_any_transport_operation_stalls() {
+    for stalled in [
+        ControlledOperation::Connect,
+        ControlledOperation::Subscribe,
+        ControlledOperation::Unsubscribe,
+        ControlledOperation::DynamicSubscribe,
+        ControlledOperation::Ping,
+        ControlledOperation::TextPong,
+        ControlledOperation::ControlPong,
+        ControlledOperation::Close,
+    ] {
+        let (transport, incoming, mut observed) = controlled_transport(Some(stalled));
+        let mut client = MarketWsClient::new(
+            transport,
+            synced_test_books(),
+            MarketWsConfig::default(),
+            NoopRecordingHook,
+            NoopLatencyObserver,
+        )
+        .unwrap();
+        let (commands, mut receiver) = mpsc::channel(2);
+        let task = tokio::spawn(async move { client.run(&mut receiver).await });
+        observe_operation(&mut observed, ControlledOperation::Connect).await;
+        if stalled != ControlledOperation::Connect {
+            observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+            match stalled {
+                ControlledOperation::Unsubscribe | ControlledOperation::DynamicSubscribe => {
+                    let mut subscriptions = SubscriptionSet::new();
+                    subscriptions.replace([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]);
+                    let diff = subscriptions.replace([market("market-b", "200", "201")]);
+                    commands
+                        .send(WsCommand::ApplySubscriptionDiff(diff))
+                        .await
+                        .unwrap();
+                }
+                ControlledOperation::TextPong => incoming
+                    .send(InboundMessage::Text("PING".to_owned()))
+                    .unwrap(),
+                ControlledOperation::ControlPong => {
+                    incoming.send(InboundMessage::Ping(vec![])).unwrap()
+                }
+                ControlledOperation::Close => commands.send(WsCommand::Shutdown).await.unwrap(),
+                _ => {}
+            }
+            if stalled != ControlledOperation::Subscribe {
+                observe_operation(&mut observed, stalled).await;
+            }
+        }
+        let started = tokio::time::Instant::now();
+        if stalled != ControlledOperation::Close {
+            commands.send(WsCommand::Shutdown).await.unwrap();
+        }
+        let bound = if stalled == ControlledOperation::Close {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(15)
+        };
+        tokio::time::timeout(bound + Duration::from_millis(1), task)
+            .await
+            .expect("shutdown must finish after the blocked I/O deadline")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() <= bound, "{stalled:?} exceeded {bound:?}");
+    }
+}
+
+#[tokio::test]
+async fn stalled_send_shutdown_flushes_raw_and_journal_and_closes_epoch() {
+    let run_id = pm_marketdata::new_evidence_run_id().unwrap();
+    let root = std::env::temp_dir().join(format!("pm-ws-shutdown-{run_id}"));
+    tokio::fs::create_dir(&root).await.unwrap();
+    let root = root.canonicalize().unwrap();
+    let epoch = pm_marketdata::RecordingEpoch::begin(&root, "crypto-hourly", &run_id).unwrap();
+    let (recorder, raw_writer) = pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+        epoch.recording_path(),
+        16,
+        4096,
+        run_id,
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(epoch.reference_journal_path(), 16, recorder.status())
+            .await
+            .unwrap();
+    let (transport, incoming, mut observed) =
+        controlled_transport(Some(ControlledOperation::TextPong));
+    let books = BookSet::from_markets([market(MARKET_A, ASSET_A_YES, ASSET_A_NO)]).unwrap();
+    let mut client = MarketWsClient::new(
+        transport,
+        books,
+        MarketWsConfig {
+            operation_timeout: Duration::from_millis(20),
+            ..MarketWsConfig::default()
+        },
+        recorder.clone(),
+        NoopLatencyObserver,
+    )
+    .unwrap();
+    client
+        .protocol_mut()
+        .install_reference_journal(journal.clone());
+    let (commands, mut receiver) = mpsc::channel(1);
+    let task = tokio::spawn(async move { client.run(&mut receiver).await });
+    observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+    let snapshot = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    incoming
+        .send(InboundMessage::Text(
+            book_event_value(&snapshot).to_string(),
+        ))
+        .unwrap();
+    observe_operation(&mut observed, ControlledOperation::Receive).await;
+    incoming
+        .send(InboundMessage::Text("PING".to_owned()))
+        .unwrap();
+    observe_operation(&mut observed, ControlledOperation::TextPong).await;
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // The same ordering as daemon shutdown: stop mutation producers, flush journal, then raw.
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    let checkpoint = journal.checkpoint();
+    assert!(checkpoint.accepted_causal_seq > 0);
+    assert_eq!(
+        checkpoint.accepted_causal_seq,
+        checkpoint.persisted_causal_seq
+    );
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    let closed = epoch.close().unwrap();
+    assert_eq!(closed.files.len(), 3);
+    let raw = tokio::fs::read_to_string(epoch.recording_path())
+        .await
+        .unwrap();
+    let lines = raw
+        .lines()
+        .map(|line| serde_json::from_str::<RecordingLine>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].payload, book_event_value(&snapshot));
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
 #[tokio::test]
 async fn in_memory_transport_hot_reload_sends_t21_unsubscribe_and_subscribe_diff() {
     let first = market("condition-1", "10", "11");
