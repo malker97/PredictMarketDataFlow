@@ -1610,22 +1610,47 @@ jq -e \
      and .continuity.daily_temperature.journal_entries_since_start == 0' \
     "$HEALTH_FILE" >/dev/null
 
-FLOAT_PROOF_FILE="$TEST_TMP/float-proof.json"
-jq '.main_pid = 31965.0' "$PROOF_FILE" > "$FLOAT_PROOF_FILE"
-FLOAT_HEALTH_FILE="$TEST_TMP/float-health.jsonl"
-run_health "$FLOAT_HEALTH_FILE" "$FLOAT_PROOF_FILE" "$BREACH_FILE"
-jq -e \
-    '.continuity.proof_valid == false
-     and .continuity.continuity_ok == false' \
-    "$FLOAT_HEALTH_FILE" >/dev/null
+# Python preserves literal floats; jq 1.6 rewrites 31965.0 into integer JSON before the test.
+INVALID_HEALTH_CASES="$TEST_TMP/invalid-health-proof-cases.txt"
+python3 - "$PROOF_FILE" "$TEST_TMP" > "$INVALID_HEALTH_CASES" <<'PY'
+import json
+from pathlib import Path
+import sys
 
-DUPLICATE_HEALTH_FILE="$TEST_TMP/duplicate-health.jsonl"
-run_health "$DUPLICATE_HEALTH_FILE" "$PROOF_FILE" "$BREACH_FILE" \
-    SOAK_MARKETDATA_PROOF_JSON_OVERRIDE='{"schema_version":1,"schema_version":1}'
-jq -e \
-    '.continuity.proof_valid == false
-     and .continuity.continuity_ok == false' \
-    "$DUPLICATE_HEALTH_FILE" >/dev/null
+proof = json.loads(Path(sys.argv[1]).read_text())
+integer_fields = (
+    "schema_version", "main_pid", "active_enter_epoch_ms", "active_enter_monotonic",
+    "n_restarts", "bound_at_epoch_ms", "journal_anchor_realtime_us",
+    "journal_audited_through_epoch_ms", "daily_temperature_journal_entries_at_bind",
+)
+cases = [
+    ("float-" + field, json.dumps({**proof, field: float(proof[field])}))
+    for field in integer_fields
+]
+cases.extend(
+    (kind + "-main_pid", json.dumps({**proof, "main_pid": value}))
+    for kind, value in [("boolean", True), ("string", str(proof["main_pid"])), ("null", None)]
+)
+cases.append(("missing-main_pid", json.dumps({key: value for key, value in proof.items() if key != "main_pid"})))
+# Keep the complete valid proof so missing fields cannot mask removal of unique_object.
+cases.append(("duplicate-schema_version", '{"schema_version":1,' + json.dumps(proof)[1:]))
+for name, raw in cases:
+    Path(sys.argv[2], name + "-proof.json").write_text(raw + "\n")
+    print(name)
+PY
+while IFS= read -r health_case; do
+    INVALID_HEALTH_FILE="$TEST_TMP/$health_case-health.jsonl"
+    run_health "$INVALID_HEALTH_FILE" "$TEST_TMP/$health_case-proof.json" "$BREACH_FILE"
+    if ! jq -e \
+        '.continuity.proof_valid == false
+         and .continuity.continuity_ok == false
+         and .continuity.expected_marketdata == {}' \
+        "$INVALID_HEALTH_FILE" >/dev/null; then
+        printf 'invalid health proof was not rejected before jq: %s\n' "$health_case" >&2
+        cat "$INVALID_HEALTH_FILE" >&2
+        exit 1
+    fi
+done < "$INVALID_HEALTH_CASES"
 
 LATCH_HEALTH_FILE="$TEST_TMP/latch-health.jsonl"
 LATCH_HEALTH_BREACH="$TEST_TMP/health-breach.json"

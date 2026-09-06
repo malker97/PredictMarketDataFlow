@@ -104,6 +104,13 @@ def unique_object(pairs):
 value = json.load(sys.stdin, object_pairs_hook=unique_object)
 if not isinstance(value, dict):
     raise SystemExit(1)
+integer_fields = (
+    "schema_version", "main_pid", "active_enter_epoch_ms", "active_enter_monotonic",
+    "n_restarts", "bound_at_epoch_ms", "journal_anchor_realtime_us",
+    "journal_audited_through_epoch_ms", "daily_temperature_journal_entries_at_bind",
+)
+if any(type(value.get(field)) is not int for field in integer_fields):
+    raise SystemExit(1)
 print(json.dumps(value, separators=(",", ":")))
 ' 2>/dev/null <<< "$RAW_PROOF_JSON"); then
     :
