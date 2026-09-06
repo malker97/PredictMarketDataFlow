@@ -258,7 +258,7 @@ pub enum RetentionMode {
     Apply,
 }
 
-/// Filesystem watermarks used only for explicit storage health reporting.
+/// Filesystem thresholds: high starts pressure cleanup, low is its target, hard reports failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskWatermarks {
     pub low_percent: u8,
@@ -270,7 +270,7 @@ impl Default for DiskWatermarks {
     fn default() -> Self {
         Self {
             low_percent: 70,
-            high_percent: 80,
+            high_percent: 75,
             hard_percent: 90,
         }
     }
@@ -283,6 +283,8 @@ pub struct RetentionConfig {
     pub source: String,
     pub max_age: Duration,
     pub max_bytes: u64,
+    /// Minimum age since close before any new age/bytes/pressure deletion decision.
+    pub min_closed_age: Duration,
     pub watermarks: DiskWatermarks,
     pub mode: RetentionMode,
 }
@@ -307,13 +309,31 @@ pub struct RetentionReport {
     pub mode: String,
     pub filesystem_total_bytes: u64,
     pub filesystem_available_bytes: u64,
+    #[serde(default)]
+    pub filesystem_used_bytes: u64,
     pub filesystem_used_percent: u8,
+    #[serde(default)]
+    pub filesystem_used_percent_before: u8,
+    #[serde(default)]
+    pub filesystem_available_bytes_before: u64,
+    #[serde(default)]
+    pub disk_pressure_triggered: bool,
+    #[serde(default)]
+    pub disk_pressure_target_percent: u8,
+    #[serde(default)]
+    pub disk_pressure_target_reached: bool,
+    #[serde(default)]
+    pub disk_pressure_no_progress: bool,
+    #[serde(default)]
+    pub eligible_closed_epochs_remaining: u64,
     pub watermark_state: DiskWatermarkState,
     pub hard_threshold_breached: bool,
     pub managed_closed_bytes_before: u64,
     pub managed_closed_bytes_after: u64,
     pub protected_active_epochs: u64,
     pub protected_incomplete_epochs: u64,
+    #[serde(default)]
+    pub protected_recent_epochs: u64,
     pub protected_legacy_files: u64,
     pub protected_legacy_bytes: u64,
     pub planned_epochs: u64,
@@ -338,6 +358,8 @@ struct ExistingStatusIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilesystemCapacity {
     pub total_bytes: u64,
+    /// Used blocks reported by df, excluding filesystem-reserved free blocks.
+    pub used_bytes: u64,
     pub available_bytes: u64,
 }
 
@@ -355,16 +377,26 @@ pub enum RetentionError {
 /// Runs the worker against the real filesystem capacity reported by POSIX `df -Pk`.
 pub fn run_retention(config: &RetentionConfig) -> Result<RetentionReport, RetentionError> {
     let root = validate_root(&config.root)?;
-    let capacity = filesystem_capacity(&root)?;
-    run_retention_with_capacity(config, capacity)
+    run_retention_with_capacity_reader(config, || filesystem_capacity(&root))
 }
 
-/// Deterministic worker entry used by tests and callers with an independently sampled capacity.
+/// Uses a fixed, independently sampled capacity for deterministic callers.
+///
+/// Deletion does not manufacture free-space credit: an unchanged high-pressure sample reports
+/// no progress. Production callers should use [`run_retention`] for fresh filesystem readings.
 pub fn run_retention_with_capacity(
     config: &RetentionConfig,
     capacity: FilesystemCapacity,
 ) -> Result<RetentionReport, RetentionError> {
-    validate_policy(config, capacity)?;
+    run_retention_with_capacity_reader(config, || Ok(capacity))
+}
+
+fn run_retention_with_capacity_reader(
+    config: &RetentionConfig,
+    mut read_capacity: impl FnMut() -> Result<FilesystemCapacity, RetentionError>,
+) -> Result<RetentionReport, RetentionError> {
+    let before_capacity = read_capacity()?;
+    validate_policy(config, before_capacity)?;
     validate_source(&config.source)?;
     let root = validate_root(&config.root)?;
     validate_root_marker(&root)?;
@@ -399,9 +431,11 @@ pub fn run_retention_with_capacity(
     let (legacy_files, legacy_bytes) = protected_legacy_files(&root, &config.source)?;
     let now_ms = unix_time_ms()?;
     let cutoff_ms = now_ms.saturating_sub(duration_ms(config.max_age));
+    let eligible_before_ms = now_ms.saturating_sub(duration_ms(config.min_closed_age));
 
     let mut protected_active = 0_u64;
     let mut protected_incomplete = 0_u64;
+    let mut protected_recent = 0_u64;
     let mut closed_total = 0_u64;
     for lifecycle in lifecycles.values_mut() {
         if lifecycle.deleted.is_some() {
@@ -421,6 +455,9 @@ pub fn run_retention_with_capacity(
                 validate_interrupted_delete(started, intent, &source_root, &trash)?;
             } else {
                 validate_closed_directory_metadata(closed, &source_root)?;
+                if closed.closed_at_ms > eligible_before_ms {
+                    protected_recent += 1;
+                }
             }
             closed_total = closed_total
                 .checked_add(closed.total_bytes)
@@ -448,9 +485,24 @@ pub fn run_retention_with_capacity(
         ));
     }
 
+    let before_percent = used_percent(before_capacity)?;
+    let mut pressure_triggered = before_percent >= config.watermarks.high_percent
+        || lifecycles.values().any(|lifecycle| {
+            lifecycle.deleted.is_none()
+                && lifecycle
+                    .intent
+                    .as_ref()
+                    .is_some_and(|intent| intent.reason == "disk_pressure")
+        });
+    let mut selection_capacity = before_capacity;
     let mut remaining = closed_total;
-    let mut planned = Vec::<(u64, String)>::new();
-    for lifecycle in lifecycles.values() {
+    let mut planned_epochs = 0_u64;
+    let mut planned_bytes = 0_u64;
+    let mut deleted_epochs = 0_u64;
+    let mut deleted_bytes = 0_u64;
+    let mut resumed = 0_u64;
+    let mut pressure_no_progress = false;
+    for lifecycle in lifecycles.values_mut() {
         if lifecycle.deleted.is_some() {
             continue;
         }
@@ -459,12 +511,20 @@ pub fn run_retention_with_capacity(
             // Ordering is a prefix over closed epochs, not over protected lifecycle gaps.
             continue;
         };
+        let pending_intent = lifecycle.intent.is_some();
+        // A durable intent completes its already-authorized operation even after policy changes.
+        // The minimum age protects every new decision, including max-age and max-byte pressure.
+        if !pending_intent && closed.closed_at_ms > eligible_before_ms {
+            continue;
+        }
         let expired = closed.closed_at_ms <= cutoff_ms;
         let over_bytes = remaining > config.max_bytes;
-        let pending_intent = lifecycle.intent.is_some();
-        if !(expired || over_bytes || pending_intent) {
-            break;
+        let over_target =
+            pressure_triggered && used_percent(selection_capacity)? > config.watermarks.low_percent;
+        if !(expired || over_bytes || pending_intent || over_target) {
+            continue;
         }
+        let epoch_bytes = closed.total_bytes;
         let reason = if pending_intent {
             lifecycle
                 .intent
@@ -474,53 +534,77 @@ pub fn run_retention_with_capacity(
                 .clone()
         } else if expired {
             "max_age".to_owned()
-        } else {
+        } else if over_bytes {
             "max_bytes".to_owned()
+        } else {
+            "disk_pressure".to_owned()
         };
-        planned.push((lifecycle.epoch, reason));
-        remaining = remaining.saturating_sub(closed.total_bytes);
-    }
-
-    let planned_bytes = planned.iter().try_fold(0_u64, |total, (epoch, _)| {
-        lifecycles
-            .get(epoch)
-            .and_then(|lifecycle| lifecycle.closed.as_ref())
-            .map(|closed| total.saturating_add(closed.total_bytes))
-            .ok_or_else(|| RetentionError::Safety(format!("planned epoch {epoch} is not closed")))
-    })?;
-    for (epoch, _) in &planned {
-        let lifecycle = lifecycles.get(epoch).expect("planned lifecycle exists");
-        if lifecycle.intent.is_none() {
-            validate_closed_directory_digest(
-                lifecycle.closed.as_ref().expect("planned epoch is closed"),
-                &source_root,
-            )?;
+        // Verify and retire one epoch before hashing the next. Do not delay the first reclaimed
+        // byte behind a full digest pass over every candidate; retain both existing SHA guards.
+        if !pending_intent {
+            validate_closed_directory_digest(closed, &source_root)?;
         }
-    }
-    let mut deleted_epochs = 0_u64;
-    let mut deleted_bytes = 0_u64;
-    let mut resumed = 0_u64;
-    if config.mode == RetentionMode::Apply {
-        for (epoch, reason) in &planned {
-            let lifecycle = lifecycles.get_mut(epoch).expect("planned lifecycle exists");
-            if lifecycle.intent.is_some() {
-                resumed = resumed.saturating_add(1);
+        planned_epochs += 1;
+        planned_bytes = planned_bytes.saturating_add(epoch_bytes);
+        remaining = remaining.saturating_sub(epoch_bytes);
+        match config.mode {
+            RetentionMode::DryRun => {
+                // Only the plan uses logical-byte estimates. Reported filesystem state below
+                // always comes from a real sample, never from this hypothetical free-space gain.
+                let estimated_reclaim = epoch_bytes.min(selection_capacity.used_bytes);
+                selection_capacity.used_bytes -= estimated_reclaim;
+                selection_capacity.available_bytes += estimated_reclaim;
             }
-            let deleted =
-                delete_closed_epoch(lifecycle, &manifests, &source_root, &trash, reason, now_ms)?;
-            deleted_epochs = deleted_epochs.saturating_add(1);
-            deleted_bytes = deleted_bytes.saturating_add(deleted);
+            RetentionMode::Apply => {
+                if pending_intent {
+                    resumed += 1;
+                }
+                let deleted = delete_closed_epoch(
+                    lifecycle,
+                    &manifests,
+                    &source_root,
+                    &trash,
+                    &reason,
+                    now_ms,
+                )?;
+                deleted_epochs += 1;
+                deleted_bytes = deleted_bytes.saturating_add(deleted);
+                let after = read_capacity()?;
+                validate_policy(config, after)?;
+                pressure_triggered |= used_percent(after)? >= config.watermarks.high_percent;
+                pressure_no_progress = pressure_triggered
+                    && used_percent(after)? > config.watermarks.low_percent
+                    && after.available_bytes <= selection_capacity.available_bytes;
+                selection_capacity = after;
+                if pressure_no_progress {
+                    break;
+                }
+            }
         }
     }
 
-    let used_percent = used_percent(capacity)?;
-    let watermark_state = classify_watermark(used_percent, config.watermarks);
+    let capacity = read_capacity()?;
+    validate_policy(config, capacity)?;
+    let after_percent = used_percent(capacity)?;
+    pressure_triggered |= after_percent >= config.watermarks.high_percent;
+    let pressure_target_reached = after_percent <= config.watermarks.low_percent;
+    let eligible_remaining = lifecycles
+        .values()
+        .filter(|lifecycle| {
+            lifecycle.deleted.is_none()
+                && lifecycle.closed.as_ref().is_some_and(|closed| {
+                    lifecycle.intent.is_some() || closed.closed_at_ms <= eligible_before_ms
+                })
+        })
+        .count() as u64;
+    let watermark_state = classify_watermark(after_percent, config.watermarks);
     let hard = watermark_state == DiskWatermarkState::Hard;
+    let pressure_unresolved = pressure_triggered && !pressure_target_reached;
     Ok(RetentionReport {
         schema_version: RECORDING_EPOCH_SCHEMA_VERSION,
         source: config.source.clone(),
         root: root.display().to_string(),
-        checked_at_ms: now_ms,
+        checked_at_ms: unix_time_ms()?,
         mode: match config.mode {
             RetentionMode::DryRun => "dry_run",
             RetentionMode::Apply => "apply",
@@ -528,22 +612,31 @@ pub fn run_retention_with_capacity(
         .to_owned(),
         filesystem_total_bytes: capacity.total_bytes,
         filesystem_available_bytes: capacity.available_bytes,
-        filesystem_used_percent: used_percent,
+        filesystem_used_bytes: capacity.used_bytes,
+        filesystem_used_percent: after_percent,
+        filesystem_used_percent_before: before_percent,
+        filesystem_available_bytes_before: before_capacity.available_bytes,
+        disk_pressure_triggered: pressure_triggered,
+        disk_pressure_target_percent: config.watermarks.low_percent,
+        disk_pressure_target_reached: pressure_target_reached,
+        disk_pressure_no_progress: pressure_no_progress,
+        eligible_closed_epochs_remaining: eligible_remaining,
         watermark_state,
         hard_threshold_breached: hard,
         managed_closed_bytes_before: closed_total,
         managed_closed_bytes_after: closed_total.saturating_sub(deleted_bytes),
         protected_active_epochs: protected_active,
         protected_incomplete_epochs: protected_incomplete,
+        protected_recent_epochs: protected_recent,
         protected_legacy_files: legacy_files,
         protected_legacy_bytes: legacy_bytes,
-        planned_epochs: u64::try_from(planned.len()).unwrap_or(u64::MAX),
+        planned_epochs,
         planned_bytes,
         deleted_epochs,
         deleted_bytes,
         resumed_delete_intents: resumed,
         retention_failures: 0,
-        recording_storage_complete: !hard && protected_incomplete == 0,
+        recording_storage_complete: !hard && !pressure_unresolved && protected_incomplete == 0,
     })
 }
 
@@ -670,11 +763,7 @@ fn validate_policy(
             "watermarks must satisfy 0 < low < high < hard <= 100".to_owned(),
         ));
     }
-    if capacity.total_bytes == 0 || capacity.available_bytes > capacity.total_bytes {
-        return Err(RetentionError::Safety(
-            "filesystem capacity is invalid".to_owned(),
-        ));
-    }
+    used_percent(capacity)?;
     Ok(())
 }
 
@@ -712,24 +801,32 @@ fn parse_df_capacity(output: &str) -> Result<FilesystemCapacity, RetentionError>
     let available = fields[3].parse::<u64>().map_err(|error| {
         RetentionError::Io(format!("df available blocks were invalid: {error}"))
     })?;
+    let used = fields[2]
+        .parse::<u64>()
+        .map_err(|error| RetentionError::Io(format!("df used blocks were invalid: {error}")))?;
+    let bytes = |blocks: u64| {
+        blocks.checked_mul(1024).ok_or_else(|| {
+            RetentionError::Io("df block count overflowed its byte representation".to_owned())
+        })
+    };
     Ok(FilesystemCapacity {
-        total_bytes: blocks.saturating_mul(1024),
-        available_bytes: available.saturating_mul(1024),
+        total_bytes: bytes(blocks)?,
+        used_bytes: bytes(used)?,
+        available_bytes: bytes(available)?,
     })
 }
 
 fn used_percent(capacity: FilesystemCapacity) -> Result<u8, RetentionError> {
-    if capacity.total_bytes == 0 || capacity.available_bytes > capacity.total_bytes {
+    // df's Use% excludes reserved free blocks from the denominator. u128 keeps multiplication
+    // and the round-up exact even near the u64 byte limit.
+    let used = u128::from(capacity.used_bytes);
+    let usable = used + u128::from(capacity.available_bytes);
+    if capacity.total_bytes == 0 || usable == 0 || usable > u128::from(capacity.total_bytes) {
         return Err(RetentionError::Safety(
             "filesystem capacity is invalid".to_owned(),
         ));
     }
-    let used = capacity.total_bytes - capacity.available_bytes;
-    let percent = used
-        .saturating_mul(100)
-        .saturating_add(capacity.total_bytes.saturating_sub(1))
-        / capacity.total_bytes;
-    Ok(u8::try_from(percent).unwrap_or(100).min(100))
+    Ok((used * 100).div_ceil(usable) as u8)
 }
 
 fn classify_watermark(used: u8, watermarks: DiskWatermarks) -> DiskWatermarkState {
@@ -1066,7 +1163,10 @@ fn validate_delete_intent(
         || intent.epoch_dir != started.epoch_dir
         || intent.expected_bytes != closed.total_bytes
         || intent.files != closed.files
-        || !matches!(intent.reason.as_str(), "max_age" | "max_bytes")
+        || !matches!(
+            intent.reason.as_str(),
+            "max_age" | "max_bytes" | "disk_pressure"
+        )
     {
         return Err(RetentionError::Manifest(format!(
             "delete intent did not match epoch {}",
@@ -2421,6 +2521,7 @@ mod tests {
             source: "crypto-hourly".to_owned(),
             max_age: Duration::from_millis(1),
             max_bytes: 1,
+            min_closed_age: Duration::ZERO,
             watermarks: DiskWatermarks::default(),
             mode,
         }
@@ -2429,8 +2530,214 @@ mod tests {
     fn capacity(used_percent: u64) -> FilesystemCapacity {
         FilesystemCapacity {
             total_bytes: 1000,
+            used_bytes: used_percent * 10,
             available_bytes: 1000 - used_percent * 10,
         }
+    }
+
+    fn pressure_config(root: &Path, mode: RetentionMode) -> RetentionConfig {
+        RetentionConfig {
+            max_age: Duration::from_secs(u64::MAX),
+            max_bytes: u64::MAX,
+            ..config(root, mode)
+        }
+    }
+
+    fn closed_epoch(root: &Path, run: &str) -> RecordingEpoch {
+        let epoch = RecordingEpoch::begin(root, "crypto-hourly", run).unwrap();
+        write_epoch_files(&epoch, 1);
+        epoch.close().unwrap();
+        epoch
+    }
+
+    #[test]
+    fn pressure_cleanup_uses_real_samples_and_stops_at_low_watermark() {
+        for initial in [75, 95] {
+            let root = TestRoot::new("pressure-stop");
+            let epochs = ["one", "two", "three"].map(|run| closed_epoch(root.path(), run));
+            let mut readings = [initial, 72, 70, 70].into_iter();
+            let mut calls = 0;
+            let report = run_retention_with_capacity_reader(
+                &pressure_config(root.path(), RetentionMode::Apply),
+                || {
+                    if calls == 1 {
+                        assert!(!epochs[0].epoch_dir.exists());
+                        assert!(epochs[1].epoch_dir.exists());
+                    }
+                    calls += 1;
+                    Ok(capacity(readings.next().unwrap()))
+                },
+            )
+            .unwrap();
+            assert_eq!(calls, 4);
+            assert_eq!(report.deleted_epochs, 2);
+            assert_eq!(report.filesystem_used_percent_before, initial as u8);
+            assert_eq!(report.filesystem_used_percent, 70);
+            assert_eq!(report.filesystem_used_bytes, 700);
+            assert_eq!(report.filesystem_available_bytes, 300);
+            assert!(report.disk_pressure_triggered);
+            assert!(report.disk_pressure_target_reached);
+            assert!(!report.disk_pressure_no_progress);
+            assert!(report.recording_storage_complete);
+            assert!(!report.hard_threshold_breached);
+            assert_eq!(report.eligible_closed_epochs_remaining, 1);
+            assert!(epochs[2].epoch_dir.exists());
+            let intent: DeleteIntentManifest = read_json(
+                &epochs[0]
+                    .source_root
+                    .join("manifests")
+                    .join(intent_manifest_name(1)),
+            )
+            .unwrap();
+            assert_eq!(intent.reason, "disk_pressure");
+        }
+    }
+
+    #[test]
+    fn pressure_below_high_does_not_delete_and_dry_run_never_fakes_free_space() {
+        let root = TestRoot::new("pressure-dry");
+        let first = closed_epoch(root.path(), "one");
+        let second = closed_epoch(root.path(), "two");
+        let cfg = pressure_config(root.path(), RetentionMode::Apply);
+        let report = run_retention_with_capacity(&cfg, capacity(74)).unwrap();
+        assert_eq!(report.deleted_epochs, 0);
+        assert!(!report.disk_pressure_triggered);
+
+        let bytes = first.close().unwrap().total_bytes;
+        let capacity = FilesystemCapacity {
+            total_bytes: bytes * 20,
+            used_bytes: bytes * 15,
+            available_bytes: bytes * 5,
+        };
+        let report = run_retention_with_capacity(
+            &pressure_config(root.path(), RetentionMode::DryRun),
+            capacity,
+        )
+        .unwrap();
+        assert_eq!(report.planned_epochs, 1);
+        assert_eq!(report.deleted_epochs, 0);
+        assert_eq!(report.filesystem_used_percent, 75);
+        assert_eq!(report.filesystem_available_bytes, capacity.available_bytes);
+        assert!(!report.disk_pressure_target_reached);
+        assert!(first.epoch_dir.exists() && second.epoch_dir.exists());
+    }
+
+    #[test]
+    fn unchanged_space_stops_pressure_cleanup_without_deleting_the_next_epoch() {
+        let root = TestRoot::new("pressure-no-progress");
+        let first = closed_epoch(root.path(), "one");
+        let second = closed_epoch(root.path(), "two");
+        let report = run_retention_with_capacity(
+            &pressure_config(root.path(), RetentionMode::Apply),
+            capacity(80),
+        )
+        .unwrap();
+        assert_eq!(report.deleted_epochs, 1);
+        assert_eq!(report.filesystem_used_percent, 80);
+        assert!(report.disk_pressure_no_progress);
+        assert!(!report.disk_pressure_target_reached);
+        assert!(!report.recording_storage_complete);
+        assert_eq!(report.eligible_closed_epochs_remaining, 1);
+        assert!(!first.epoch_dir.exists() && second.epoch_dir.exists());
+    }
+
+    #[test]
+    fn minimum_closed_age_protects_every_new_deletion_reason() {
+        for reason in ["age", "bytes", "pressure"] {
+            let root = TestRoot::new(reason);
+            let recent = closed_epoch(root.path(), "recent");
+            let mut cfg = pressure_config(root.path(), RetentionMode::Apply);
+            cfg.min_closed_age = Duration::from_secs(86_400);
+            let used = match reason {
+                "age" => {
+                    cfg.max_age = Duration::from_nanos(1);
+                    20
+                }
+                "bytes" => {
+                    cfg.max_bytes = 1;
+                    20
+                }
+                "pressure" => 75,
+                _ => unreachable!(),
+            };
+            let report = run_retention_with_capacity(&cfg, capacity(used)).unwrap();
+            assert_eq!(report.deleted_epochs, 0, "{reason}");
+            assert_eq!(report.planned_epochs, 0, "{reason}");
+            assert_eq!(report.protected_recent_epochs, 1);
+            assert_eq!(report.eligible_closed_epochs_remaining, 0);
+            assert!(recent.epoch_dir.exists());
+            if reason == "pressure" {
+                assert!(!report.disk_pressure_target_reached);
+                assert!(!report.recording_storage_complete);
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_with_only_protected_files_reports_unmet_target() {
+        let root = TestRoot::new("protected-pressure");
+        let incomplete = RecordingEpoch::begin(root.path(), "crypto-hourly", "incomplete").unwrap();
+        write_epoch_files(&incomplete, 1);
+        drop(incomplete);
+        let active = RecordingEpoch::begin(root.path(), "crypto-hourly", "active").unwrap();
+        write_epoch_files(&active, 1);
+        let legacy = root.path().join("crypto-hourly.jsonl");
+        fs::write(&legacy, b"{}\n").unwrap();
+        let report = run_retention_with_capacity(
+            &pressure_config(root.path(), RetentionMode::Apply),
+            capacity(95),
+        )
+        .unwrap();
+        assert_eq!(report.deleted_epochs, 0);
+        assert_eq!(report.protected_active_epochs, 1);
+        assert_eq!(report.protected_incomplete_epochs, 1);
+        assert_eq!(report.protected_legacy_files, 1);
+        assert!(report.hard_threshold_breached);
+        assert!(!report.disk_pressure_target_reached);
+        assert_eq!(report.eligible_closed_epochs_remaining, 0);
+        assert!(active.recording_path().exists() && legacy.exists());
+    }
+
+    #[test]
+    fn capacity_failure_after_deletion_does_not_continue_with_estimated_free_space() {
+        let root = TestRoot::new("capacity-error");
+        let first = closed_epoch(root.path(), "one");
+        let second = closed_epoch(root.path(), "two");
+        let mut calls = 0;
+        let error = run_retention_with_capacity_reader(
+            &pressure_config(root.path(), RetentionMode::Apply),
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok(capacity(90))
+                } else {
+                    Err(RetentionError::Io("df failed".to_owned()))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("df failed"));
+        assert!(!first.epoch_dir.exists() && second.epoch_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_epoch_is_reclaimed_before_the_next_full_digest_pass() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestRoot::new("incremental-digest");
+        let first = closed_epoch(root.path(), "one");
+        let second = closed_epoch(root.path(), "two");
+        let path = second.recording_path();
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.iter_mut().find(|byte| **byte == b'0').unwrap() = b'1';
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let error =
+            run_retention_with_capacity(&config(root.path(), RetentionMode::Apply), capacity(20))
+                .unwrap_err();
+        assert!(error.to_string().contains("changed after close"));
+        assert!(!first.epoch_dir.exists());
+        assert!(second.epoch_dir.exists());
     }
 
     #[test]
@@ -2592,42 +2899,46 @@ mod tests {
 
     #[test]
     fn interrupted_delete_intent_is_resumed_idempotently() {
-        let root = TestRoot::new("resume");
-        let epoch = RecordingEpoch::begin(root.path(), "crypto-hourly", "run-a").unwrap();
-        write_epoch_files(&epoch, 1);
-        let closed = epoch.close().unwrap();
-        let source_root = root.path().join(LAYOUT_DIRECTORY).join("crypto-hourly");
-        let manifests = source_root.join("manifests");
-        let intent = DeleteIntentManifest {
-            schema_version: 1,
-            kind: "epoch_delete_intent".to_owned(),
-            source: "crypto-hourly".to_owned(),
-            epoch: 1,
-            run_id: "run-a".to_owned(),
-            decided_at_ms: unix_time_ms().unwrap(),
-            reason: "max_bytes".to_owned(),
-            epoch_dir: closed.epoch_dir.clone(),
-            expected_bytes: closed.total_bytes,
-            files: closed.files.clone(),
-        };
-        write_immutable_json(&manifests.join(intent_manifest_name(1)), &intent).unwrap();
-        let trash_dir = source_root
-            .join("trash")
-            .join(epoch.epoch_dir.file_name().unwrap());
-        fs::rename(&epoch.epoch_dir, &trash_dir).unwrap();
-        fs::remove_file(trash_dir.join(&closed.files[0].relative_path)).unwrap();
+        for reason in ["max_bytes", "disk_pressure"] {
+            let root = TestRoot::new("resume");
+            let epoch = RecordingEpoch::begin(root.path(), "crypto-hourly", "run-a").unwrap();
+            write_epoch_files(&epoch, 1);
+            let closed = epoch.close().unwrap();
+            let source_root = root.path().join(LAYOUT_DIRECTORY).join("crypto-hourly");
+            let manifests = source_root.join("manifests");
+            let intent = DeleteIntentManifest {
+                schema_version: 1,
+                kind: "epoch_delete_intent".to_owned(),
+                source: "crypto-hourly".to_owned(),
+                epoch: 1,
+                run_id: "run-a".to_owned(),
+                decided_at_ms: unix_time_ms().unwrap(),
+                reason: reason.to_owned(),
+                epoch_dir: closed.epoch_dir.clone(),
+                expected_bytes: closed.total_bytes,
+                files: closed.files.clone(),
+            };
+            write_immutable_json(&manifests.join(intent_manifest_name(1)), &intent).unwrap();
+            let trash_dir = source_root
+                .join("trash")
+                .join(epoch.epoch_dir.file_name().unwrap());
+            fs::rename(&epoch.epoch_dir, &trash_dir).unwrap();
+            fs::remove_file(trash_dir.join(&closed.files[0].relative_path)).unwrap();
 
-        let report =
-            run_retention_with_capacity(&config(root.path(), RetentionMode::Apply), capacity(20))
-                .unwrap();
-        assert_eq!(report.resumed_delete_intents, 1);
-        assert_eq!(report.deleted_epochs, 1);
-        assert!(!trash_dir.exists());
+            let mut cfg = config(root.path(), RetentionMode::Apply);
+            cfg.min_closed_age = Duration::from_secs(86_400);
+            let report = run_retention_with_capacity(&cfg, capacity(20)).unwrap();
+            assert_eq!(report.resumed_delete_intents, 1);
+            assert_eq!(report.deleted_epochs, 1);
+            assert!(!trash_dir.exists());
 
-        let again =
-            run_retention_with_capacity(&config(root.path(), RetentionMode::Apply), capacity(20))
-                .unwrap();
-        assert_eq!(again.deleted_epochs, 0);
+            let again = run_retention_with_capacity(
+                &config(root.path(), RetentionMode::Apply),
+                capacity(20),
+            )
+            .unwrap();
+            assert_eq!(again.deleted_epochs, 0);
+        }
     }
 
     #[test]
@@ -2798,7 +3109,7 @@ mod tests {
         for (used, expected) in [
             (69, DiskWatermarkState::Normal),
             (70, DiskWatermarkState::Low),
-            (80, DiskWatermarkState::High),
+            (75, DiskWatermarkState::High),
             (90, DiskWatermarkState::Hard),
         ] {
             let report = run_retention_with_capacity(
@@ -2809,7 +3120,10 @@ mod tests {
             assert_eq!(report.watermark_state, expected);
             assert_eq!(
                 report.recording_storage_complete,
-                expected != DiskWatermarkState::Hard
+                matches!(
+                    expected,
+                    DiskWatermarkState::Normal | DiskWatermarkState::Low
+                )
             );
         }
     }
@@ -2821,6 +3135,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.total_bytes, 1_024_000);
+        assert_eq!(parsed.used_bytes, 256_000);
         assert_eq!(parsed.available_bytes, 768_000);
+    }
+
+    #[test]
+    fn df_usage_excludes_reserved_blocks_and_never_overflows() {
+        let parsed = parse_df_capacity(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 700 250 74% /data\n",
+        ).unwrap();
+        assert_eq!(used_percent(parsed).unwrap(), 74);
+        assert_eq!(
+            used_percent(FilesystemCapacity {
+                total_bytes: u64::MAX,
+                used_bytes: u64::MAX - 1,
+                available_bytes: 1,
+            })
+            .unwrap(),
+            100
+        );
+        for capacity in [
+            FilesystemCapacity {
+                total_bytes: 0,
+                used_bytes: 0,
+                available_bytes: 0,
+            },
+            FilesystemCapacity {
+                total_bytes: 100,
+                used_bytes: 0,
+                available_bytes: 0,
+            },
+            FilesystemCapacity {
+                total_bytes: 100,
+                used_bytes: 60,
+                available_bytes: 50,
+            },
+        ] {
+            assert!(used_percent(capacity).is_err());
+        }
+        assert!(parse_df_capacity("/dev/x 18446744073709551615 1 1 50% /data").is_err());
     }
 }

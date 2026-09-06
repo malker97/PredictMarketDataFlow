@@ -1,10 +1,11 @@
 [Unit]
-Description=Hourly Polymarket recording retention worker (%i)
+Description=Five-minute Polymarket recording retention worker (%i)
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*-*-* *:00/5:00
 Persistent=yes
-RandomizedDelaySec=5m
+RandomizedDelaySec=30s
+AccuracySec=30s
 Unit=pm-recording-retention@%i.service
 
 [Install]

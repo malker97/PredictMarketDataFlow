@@ -77,6 +77,50 @@ fn cli_rejects_status_target_inside_evidence_root_before_scanning() {
     assert_eq!(fs::read(marker).unwrap(), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_apply_reports_unmet_pressure_and_protects_the_minimum_closed_age() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TestRoot::new();
+    let recent = RecordingEpoch::begin(&root.path, "crypto-hourly", "recent").unwrap();
+    write_epoch_files(&recent);
+    recent.close().unwrap();
+    let bin = root.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let df = bin.join("df");
+    fs::write(&df, b"#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/test 1000 750 250 75%% /test\\n'\n").unwrap();
+    fs::set_permissions(&df, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_pm-recording-retention"))
+        .env("PATH", path)
+        .args([
+            "--root",
+            root.path.to_str().unwrap(),
+            "--source",
+            "crypto-hourly",
+            "--min-closed-age-secs",
+            "86400",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: RetentionReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.disk_pressure_triggered);
+    assert!(!report.disk_pressure_target_reached);
+    assert!(!report.disk_pressure_no_progress);
+    assert_eq!(report.filesystem_used_percent, 75);
+    assert_eq!(report.protected_recent_epochs, 1);
+    assert_eq!(report.eligible_closed_epochs_remaining, 0);
+    assert_eq!(report.deleted_epochs, 0);
+    assert!(recent.recording_path().exists());
+}
+
 fn write_epoch_files(epoch: &RecordingEpoch) {
     fs::write(epoch.recording_path(), b"{}\n").unwrap();
     let raw = epoch.recording_path();

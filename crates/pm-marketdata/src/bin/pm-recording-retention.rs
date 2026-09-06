@@ -64,7 +64,11 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            if report.hard_threshold_breached {
+            if report.hard_threshold_breached
+                || (cli.config.mode == RetentionMode::Apply
+                    && report.disk_pressure_triggered
+                    && !report.disk_pressure_target_reached)
+            {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -107,6 +111,7 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
     let mut source = None;
     let mut max_age_secs = DEFAULT_MAX_AGE_SECS;
     let mut max_managed_bytes = DEFAULT_MAX_MANAGED_BYTES;
+    let mut min_closed_age_secs = 0;
     let mut watermarks = DiskWatermarks::default();
     let mut mode = RetentionMode::DryRun;
     let mut mode_was_explicit = false;
@@ -123,6 +128,9 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
             "--root" => root = Some(path_value(&mut args, "--root")?),
             "--source" => source = Some(string_value(&mut args, "--source")?),
             "--max-age-secs" => max_age_secs = number_value(&mut args, "--max-age-secs")?,
+            "--min-closed-age-secs" => {
+                min_closed_age_secs = number_value(&mut args, "--min-closed-age-secs")?
+            }
             "--max-managed-bytes" | "--max-bytes" => {
                 max_managed_bytes = number_value(&mut args, &argument)?
             }
@@ -159,6 +167,7 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
             source,
             max_age: Duration::from_secs(max_age_secs),
             max_bytes: max_managed_bytes,
+            min_closed_age: Duration::from_secs(min_closed_age_secs),
             watermarks,
             mode,
         },
@@ -231,11 +240,13 @@ fn print_help() {
         "pm-recording-retention --root PATH --source SOURCE [OPTIONS]\n\
          \nDefaults to an audit-only dry run. Managed epochs are bounded by both age and bytes;\n\
          root-level legacy recordings are reported but never adopted or deleted.\n\
+         High filesystem usage also deletes oldest eligible closed epochs until low is reached.\n\
          \nOptions:\n\
            --max-age-secs N          default: {DEFAULT_MAX_AGE_SECS}\n\
            --max-managed-bytes N     default: {DEFAULT_MAX_MANAGED_BYTES}\n\
+           --min-closed-age-secs N   protect recent closed epochs from all new decisions (default: 0)\n\
            --low-percent N           default: 70\n\
-           --high-percent N          default: 80\n\
+           --high-percent N          default: 75\n\
            --hard-percent N          default: 90\n\
            --status-file PATH        atomically replace machine-readable status\n\
            --dry-run                 report decisions without deletion (default)\n\
@@ -261,6 +272,7 @@ mod tests {
         assert_eq!(cli.config.mode, RetentionMode::DryRun);
         assert_eq!(cli.config.max_age, Duration::from_secs(604_800));
         assert_eq!(cli.config.max_bytes, 53_687_091_200);
+        assert_eq!(cli.config.min_closed_age, Duration::ZERO);
     }
 
     #[test]
@@ -273,11 +285,14 @@ mod tests {
             OsString::from("crypto-hourly"),
             OsString::from("--max-bytes"),
             OsString::from("100"),
+            OsString::from("--min-closed-age-secs"),
+            OsString::from("86400"),
             OsString::from("--apply"),
         ])
         .unwrap()
         .unwrap();
         assert_eq!(cli.config.mode, RetentionMode::Apply);
         assert_eq!(cli.config.max_bytes, 100);
+        assert_eq!(cli.config.min_closed_age, Duration::from_secs(86_400));
     }
 }

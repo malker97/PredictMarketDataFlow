@@ -14,8 +14,9 @@ StateDirectory=pm-recording-retention/%i
 WorkingDirectory=/var/lib/pm-recording-retention/%i
 Environment=PM_RETENTION_MAX_AGE_SECS=604800
 Environment=PM_RETENTION_MAX_MANAGED_BYTES=53687091200
+Environment=PM_RETENTION_MIN_CLOSED_AGE_SECS=86400
 Environment=PM_RETENTION_LOW_PERCENT=70
-Environment=PM_RETENTION_HIGH_PERCENT=80
+Environment=PM_RETENTION_HIGH_PERCENT=75
 Environment=PM_RETENTION_HARD_PERCENT=90
 Environment=PM_RETENTION_MODE=--dry-run
 EnvironmentFile=-/etc/pm-recording-retention/%i.env
@@ -24,6 +25,7 @@ ExecStart=/usr/local/bin/pm-recording-retention \
   --source %i \
   --max-age-secs ${PM_RETENTION_MAX_AGE_SECS} \
   --max-managed-bytes ${PM_RETENTION_MAX_MANAGED_BYTES} \
+  --min-closed-age-secs ${PM_RETENTION_MIN_CLOSED_AGE_SECS} \
   --low-percent ${PM_RETENTION_LOW_PERCENT} \
   --high-percent ${PM_RETENTION_HIGH_PERCENT} \
   --hard-percent ${PM_RETENTION_HARD_PERCENT} \
