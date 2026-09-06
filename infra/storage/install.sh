@@ -48,6 +48,21 @@ Unit=pm-storage.service
 [Install]
 WantedBy=timers.target
 UNIT
+cat > /etc/systemd/system/pm-validator-archive@.service <<'UNIT'
+[Unit]
+Description=Archive stopped Polymarket validator run (%i)
+After=local-fs.target
+RequiresMountsFor=/data
+AssertPathIsMountPoint=/data
+[Service]
+Type=oneshot
+# Keep both rename endpoints in the host mount namespace. The main validator's
+# ReadWritePaths creates a nested bind mount, even for its privileged ExecStartPre.
+ExecStart=/usr/local/libexec/pm-storage.py prepare-run --profile %i
+TimeoutStartSec=0
+StandardOutput=journal
+StandardError=journal
+UNIT
 install -d -m 0755 "/etc/systemd/system/$validator.d"
 cat > "/etc/systemd/system/$validator.d/rolling-storage.conf" <<UNIT
 [Unit]
@@ -55,7 +70,7 @@ RequiresMountsFor=/data $target
 AssertPathIsMountPoint=/data
 AssertPathIsMountPoint=$target
 [Service]
-ExecStartPre=+/usr/local/libexec/pm-storage.py prepare-run --profile $profile
+ExecStartPre=+/bin/systemctl start pm-validator-archive@$profile.service
 ReadWritePaths=/data/polymarket/validator-$profile
 ReadOnlyPaths=/data/polymarket/reference-evidence
 UNIT
@@ -99,6 +114,6 @@ UNIT
 logrotate --debug /etc/logrotate.conf >"$backup/logrotate-check.txt" 2>&1
 systemctl disable --now pm-recording-retention@crypto-hourly.timer
 systemctl daemon-reload
-systemd-analyze verify pm-storage.service pm-storage.timer "$validator"
+systemd-analyze verify pm-storage.service pm-storage.timer "pm-validator-archive@$profile.service" "$validator"
 systemctl restart systemd-journald.service logrotate.timer
 printf 'Installed rolling storage for %s. Enable pm-storage.timer after manual dry-run/apply verification.\n' "$profile"
