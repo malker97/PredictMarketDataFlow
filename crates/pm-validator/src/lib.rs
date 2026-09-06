@@ -25,7 +25,7 @@ pub use model::{
     BookDiff, ContentComparison, ExpiredAuthorizedPrefixWitness, HashComparison, LevelDifference,
     ReferenceForkAcceptanceV2, ReferenceForkCandidate, ReferenceForkChainWitness,
     ReferenceForkClassification, ReferenceForkCounts, ReferenceForkEvidenceManifest,
-    ReferenceForkPrefixWitness, ReferenceForkProof, ReferenceForkReconciliation,
+    ReferenceForkProof, ReferenceForkRangeWitness, ReferenceForkReconciliation,
     ReferenceForkReplayCandidateState, ReferenceForkStatus, ReferenceForkSummary, ReportKind,
     RoundCoverage, Severity, Side, SoakAssessment, SourceError, SourceKind, StateContinuity,
     StateTransition, SummaryReport, ValidationEvent, ValidationInspection, ValidationOutcome,
@@ -42,7 +42,7 @@ pub use reconciliation::{
     ReferenceForkVerificationInput, ReferenceIngressFence, ReferenceJournalCheckpoint,
     ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
     ReferenceMutationSource, ReferenceRecoveryToken, ReferenceRetiredArchiveIdentity,
-    ReferenceSyncState, RestCausalContext, SequentialScanCoverage, StablePrefixWitness,
+    ReferenceSyncState, RestCausalContext, SequentialScanCoverage, StableRangeWitness,
     WsCausalContext,
 };
 pub use report::{

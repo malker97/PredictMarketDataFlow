@@ -127,6 +127,7 @@ input_witness() {
 import hashlib
 import json
 import os
+import stat
 import sys
 
 validation_path, reference_path, start_path, run_path, proof_path, start, run_id, proof = sys.argv[1:]
@@ -145,17 +146,40 @@ def path_identity(path):
     ]
 
 
-def prefix_identity(path, witness):
-    if not isinstance(witness, dict):
+def no_symlink_components(path):
+    current = os.path.sep
+    try:
+        for component in path.split(os.path.sep):
+            if component in {".", ".."}:
+                return False
+            if component:
+                current = os.path.join(current, component)
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    return False
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def range_identity(path, witness, require_eof=False):
+    if not isinstance(witness, dict) or not no_symlink_components(path):
         return ["invalid_witness"]
-    captured_len = witness.get("captured_prefix_len")
-    if type(captured_len) is not int or captured_len <= 0:
+    start = witness.get("range_start")
+    end = witness.get("range_end_exclusive")
+    records = witness.get("range_records")
+    if type(start) is not int or type(end) is not int or type(records) is not int or not (0 <= start < end and 0 < records <= end - start):
         return ["invalid_witness"]
     try:
-        with open(path, "rb") as source:
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as source:
             opened = os.fstat(source.fileno())
-            remaining = captured_len
-            digest = hashlib.sha1()
+            if not stat.S_ISREG(opened.st_mode):
+                return ["not_regular"]
+            if require_eof and opened.st_size != end:
+                return ["range_not_eof"]
+            source.seek(start)
+            remaining = end - start
+            digest = hashlib.sha256()
             while remaining:
                 chunk = source.read(min(remaining, 1024 * 1024))
                 if not chunk:
@@ -163,6 +187,10 @@ def prefix_identity(path, witness):
                 digest.update(chunk)
                 remaining -= len(chunk)
         current = os.stat(path)
+        if not no_symlink_components(path):
+            return ["unsafe_path"]
+        if require_eof and current.st_size != end:
+            return ["range_not_eof"]
     except (OSError, TypeError, ValueError, OverflowError):
         return ["missing"]
     return [
@@ -174,7 +202,7 @@ def prefix_identity(path, witness):
     ]
 
 
-def reference_evidence_prefixes(path):
+def reference_evidence_ranges(path):
     evidence_prefixes = {}
     try:
         with open(path, "r", encoding="utf-8") as source:
@@ -196,13 +224,13 @@ def reference_evidence_prefixes(path):
         raw_index = raw.get("index_path")
         journal_path = journal.get("path")
         for evidence_path, witness in (
-            (raw_index, manifest.get("raw_index_prefix")),
-            (journal_path, manifest.get("journal_prefix")),
+            (raw_index, manifest.get("raw_index_range")),
+            (journal_path, manifest.get("journal_range")),
         ):
             if isinstance(evidence_path, str) and os.path.isabs(evidence_path):
                 witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
-                evidence_prefixes[(evidence_path, witness_json)] = witness
-        segments = manifest.get("raw_segment_prefixes")
+                evidence_prefixes[(evidence_path, witness_json)] = (witness, False)
+        segments = manifest.get("raw_segment_ranges")
         if isinstance(raw_base, str) and isinstance(segments, dict):
             for segment_key, witness in segments.items():
                 if not isinstance(segment_key, str) or not segment_key.isdigit():
@@ -212,9 +240,10 @@ def reference_evidence_prefixes(path):
                     raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
                 )
                 witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
-                evidence_prefixes[(evidence_path, witness_json)] = witness
+                last_segment = max(int(key) for key in segments if isinstance(key, str) and key.isdigit())
+                evidence_prefixes[(evidence_path, witness_json)] = (witness, segment != last_segment)
     return [
-        (evidence_path, witness_json, evidence_prefixes[(evidence_path, witness_json)])
+        (evidence_path, witness_json, *evidence_prefixes[(evidence_path, witness_json)])
         for evidence_path, witness_json in sorted(evidence_prefixes)
     ]
 
@@ -232,8 +261,8 @@ payload = json.dumps(
             )
         ],
         [
-            [evidence_path, witness_json, prefix_identity(evidence_path, witness)]
-            for evidence_path, witness_json, witness in reference_evidence_prefixes(reference_path)
+            [evidence_path, witness_json, range_identity(evidence_path, witness, require_eof)]
+            for evidence_path, witness_json, witness, require_eof in reference_evidence_ranges(reference_path)
         ],
         start,
         run_id,
@@ -713,38 +742,64 @@ def prefix_witness_valid(witness):
         "first_inode",
         "second_device",
         "second_inode",
-        "captured_prefix_len",
+        "range_start",
+        "range_end_exclusive",
+        "raw_start_line",
         "first_file_len",
         "second_file_len",
-        "captured_prefix_records",
+        "range_records",
     )
     if not all(is_uint(witness.get(field)) for field in integer_fields):
         return False
-    captured_len = witness["captured_prefix_len"]
+    captured_len = witness["range_end_exclusive"]
     return (
         witness["first_device"] == witness["second_device"]
         and witness["first_inode"] == witness["second_inode"]
-        and captured_len > 0
-        and witness["captured_prefix_records"] > 0
+        and 0 <= witness["range_start"] < captured_len
+        and 0 < witness["range_records"] <= captured_len - witness["range_start"]
         and witness["first_file_len"] >= captured_len
-        and witness["second_file_len"] >= captured_len
-        and valid_sha1_hex(witness.get("first_prefix_sha1"))
-        and witness.get("first_prefix_sha1") == witness.get("second_prefix_sha1")
+        and witness["second_file_len"] >= witness["first_file_len"]
+        and valid_sha256_hex(witness.get("first_range_sha256"))
+        and witness.get("first_range_sha256") == witness.get("second_range_sha256")
     )
 
 
-def stable_prefix_matches(path, witness):
-    """Re-hash one exact captured prefix without rejecting later appends."""
+def sequence_range_valid(witness, first, last, root, epoch_scoped):
+    if not (prefix_witness_valid(witness) and witness.get("raw_start_line") == 0
+            and is_uint(first, 1) and is_uint(last, first)):
+        return False
+    if epoch_scoped:
+        return first == root and witness["range_records"] == last - first + 1
+    return first == 1 and witness["range_start"] == 0 and witness["range_records"] >= last
+
+
+def no_symlink_components(path):
+    current = os.path.sep
+    try:
+        for component in path.split(os.path.sep):
+            if component in {".", ".."}:
+                return False
+            if component:
+                current = os.path.join(current, component)
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    return False
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def stable_prefix_matches(path, witness, require_eof=False):
+    """Re-hash one exact JSONL range; only a terminal raw segment permits later appends."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return False
-    if not prefix_witness_valid(witness):
+    if not prefix_witness_valid(witness) or not no_symlink_components(path):
         return False
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = None
     try:
         descriptor = os.open(path, flags)
         opened = os.fstat(descriptor)
-        captured_len = witness["captured_prefix_len"]
+        captured_len = witness["range_end_exclusive"]
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_dev != witness["first_device"]
@@ -754,10 +809,17 @@ def stable_prefix_matches(path, witness):
             or opened.st_size < captured_len
             or opened.st_size < witness["first_file_len"]
             or opened.st_size < witness["second_file_len"]
+            or (require_eof and opened.st_size != captured_len)
         ):
             return False
-        remaining = captured_len
-        digest = hashlib.sha1()
+        start = witness["range_start"]
+        if start:
+            os.lseek(descriptor, start - 1, os.SEEK_SET)
+            if os.read(descriptor, 1) != b"\n":
+                return False
+        os.lseek(descriptor, start, os.SEEK_SET)
+        remaining = captured_len - start
+        digest = hashlib.sha256()
         record_count = 0
         final_byte = None
         while remaining:
@@ -778,10 +840,12 @@ def stable_prefix_matches(path, witness):
             and closed_over.st_size >= witness["second_file_len"]
             and current.st_size >= witness["first_file_len"]
             and current.st_size >= witness["second_file_len"]
+            and no_symlink_components(path)
+            and (not require_eof or closed_over.st_size == current.st_size == captured_len)
             and final_byte == ord("\n")
-            and record_count == witness["captured_prefix_records"]
-            and digest.hexdigest() == witness["first_prefix_sha1"]
-            and digest.hexdigest() == witness["second_prefix_sha1"]
+            and record_count == witness["range_records"]
+            and digest.hexdigest() == witness["first_range_sha256"]
+            and digest.hexdigest() == witness["second_range_sha256"]
         )
     except (OSError, TypeError, ValueError, OverflowError):
         return False
@@ -811,13 +875,16 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     manifest = proof.get("evidence_manifest")
     if not isinstance(manifest, dict):
         return False
+    epoch_scoped = manifest.get("epoch_scoped")
+    if type(epoch_scoped) is not bool:
+        return False
     source = manifest.get("source")
     source_valid = (
         isinstance(source, str)
         and 0 < len(source) <= 64
         and all(character.isascii() and (character.isalnum() or character in "-_") for character in source)
     )
-    if not source_valid or manifest.get("schema_version") != 2:
+    if not source_valid or manifest.get("schema_version") != 3:
         return False
     verified_at_ms = manifest.get("verified_at_ms")
     gate_freshness_ms = manifest.get("gate_freshness_ms")
@@ -1042,17 +1109,33 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     ):
         return False
 
-    raw_index_prefix = manifest.get("raw_index_prefix")
-    journal_prefix = manifest.get("journal_prefix")
-    segment_prefixes = manifest.get("raw_segment_prefixes")
+    if epoch_scoped:
+        epoch = os.path.basename(os.path.dirname(raw_base))
+        suffix = "-" + producer_instance_id
+        number = epoch[6:-len(suffix)] if epoch.startswith("epoch-") and epoch.endswith(suffix) else ""
+        parent = os.path.dirname(os.path.dirname(raw_base))
+        source_parent = os.path.dirname(parent)
+        if not (len(number) == 20 and number.isascii() and number.isdigit() and 0 < int(number) <= 18446744073709551615
+                and os.path.basename(parent) == "epochs" and os.path.basename(source_parent) == source
+                and os.path.basename(os.path.dirname(source_parent)) == ".pm-recording-v1"
+                and os.path.normpath(raw_base) == raw_base):
+            return False
+
+    raw_index_range = manifest.get("raw_index_range")
+    journal_range = manifest.get("journal_range")
+    segment_prefixes = manifest.get("raw_segment_ranges")
     retained_mapping_records = manifest.get("raw_index_retained_mapping_records")
     retained_raw_records = manifest.get("raw_index_retained_target_records")
     retained_journal_records = manifest.get("journal_retained_target_records")
+    raw_from = manifest.get("raw_index_scanned_from")
+    journal_from = manifest.get("journal_scanned_from")
     raw_scanned = manifest.get("raw_index_scanned_through")
     journal_scanned = manifest.get("journal_scanned_through")
     if not (
         manifest.get("raw_index_sequence_complete") is True
         and manifest.get("journal_sequence_complete") is True
+        and is_uint(raw_from, 1)
+        and is_uint(journal_from, 1)
         and is_uint(raw_scanned, 1)
         and is_uint(journal_scanned, 1)
         and raw_scanned == raw.get("persisted_record_id")
@@ -1060,29 +1143,46 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
         and is_uint(retained_mapping_records, 1)
         and is_uint(retained_raw_records, 1)
         and is_uint(retained_journal_records, 1)
-        and retained_raw_records <= retained_mapping_records <= raw_scanned
-        and retained_journal_records <= journal_scanned
-        and prefix_witness_valid(raw_index_prefix)
-        and prefix_witness_valid(journal_prefix)
-        and raw_index_prefix.get("captured_prefix_records") >= raw_scanned
-        and journal_prefix.get("captured_prefix_records") >= journal_scanned
+        and retained_raw_records <= retained_mapping_records <= raw_scanned - raw_from + 1
+        and retained_journal_records <= journal_scanned - journal_from + 1
+        and prefix_witness_valid(raw_index_range)
+        and prefix_witness_valid(journal_range)
+        and sequence_range_valid(raw_index_range, raw_from, raw_scanned, proof.get("root_raw_record_id"), epoch_scoped)
+        and sequence_range_valid(journal_range, journal_from, journal_scanned, proof.get("root_causal_seq"), epoch_scoped)
         and isinstance(segment_prefixes, dict)
         and bool(segment_prefixes)
-        and stable_prefix_matches(raw_index, raw_index_prefix)
-        and stable_prefix_matches(journal_path, journal_prefix)
+        and stable_prefix_matches(raw_index, raw_index_range)
+        and stable_prefix_matches(journal_path, journal_range)
     ):
         return False
-    for segment_key, witness in segment_prefixes.items():
+    if not all(isinstance(key, str) and key.isascii() and key.isdigit() and str(int(key)) == key for key in segment_prefixes):
+        return False
+    previous_segment = None
+    last_segment = max(int(key) for key in segment_prefixes)
+    for segment_key in sorted(segment_prefixes, key=int):
+        witness = segment_prefixes[segment_key]
         if (
             not isinstance(segment_key, str)
             or not segment_key.isdigit()
             or str(int(segment_key)) != segment_key
             or not prefix_witness_valid(witness)
+            or not is_uint(witness.get("raw_start_line"), 1)
+            or (witness["range_start"] == 0) != (witness["raw_start_line"] == 1)
+            or witness["raw_start_line"] + witness["range_records"] - 1 > 18446744073709551615
         ):
             return False
         segment = int(segment_key)
+        if ((not epoch_scoped or previous_segment is not None)
+                and (witness["range_start"] != 0 or witness["raw_start_line"] != 1)):
+            return False
+        if previous_segment is not None and segment != previous_segment + 1:
+            return False
+        previous_segment = segment
         segment_path = raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
-        if not stable_prefix_matches(segment_path, witness):
+        require_eof = segment != last_segment
+        if require_eof and not (witness["range_end_exclusive"] == witness["first_file_len"] == witness["second_file_len"]):
+            return False
+        if not stable_prefix_matches(segment_path, witness, require_eof):
             return False
     return True
 
@@ -1243,7 +1343,7 @@ try:
         run_id = record.get("run_id")
         schema_valid = (
             type(record.get("schema_version")) is int
-            and record.get("schema_version") == 4
+            and record.get("schema_version") == 5
             and isinstance(run_id, str)
             and bool(run_id)
         )

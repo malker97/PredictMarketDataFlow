@@ -20,10 +20,10 @@ use crate::model::{
     VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
 };
 
-pub use crate::model::ReferenceForkPrefixWitness as StablePrefixWitness;
+pub use crate::model::ReferenceForkRangeWitness as StableRangeWitness;
 
 const EVIDENCE_SCHEMA_VERSION: u8 = 1;
-const PROOF_MANIFEST_SCHEMA_VERSION: u8 = 2;
+const PROOF_MANIFEST_SCHEMA_VERSION: u8 = 3;
 const VIEW_SCHEMA_VERSION: u8 = 2;
 const VERIFIED_WS_PREFIX_RETENTION: usize = 64;
 
@@ -316,6 +316,7 @@ pub struct ReferenceJournalRecord {
 pub struct SequentialScanCoverage {
     pub schema_version: u8,
     pub run_id: String,
+    pub scanned_from: u64,
     pub scanned_through: u64,
     pub sequence_complete: bool,
     pub retained_mapping_records: u64,
@@ -336,9 +337,10 @@ pub struct RawTargetEvent {
 /// tail, and target causal records are retained here.
 #[derive(Clone, Debug)]
 pub struct ReferenceEvidenceScan {
-    pub raw_index_prefix: StablePrefixWitness,
-    pub journal_prefix: StablePrefixWitness,
-    pub raw_segment_prefixes: BTreeMap<u64, StablePrefixWitness>,
+    pub epoch_scoped: bool,
+    pub raw_index_range: StableRangeWitness,
+    pub journal_range: StableRangeWitness,
+    pub raw_segment_ranges: BTreeMap<u64, StableRangeWitness>,
     pub raw_index_coverage: SequentialScanCoverage,
     pub journal_coverage: SequentialScanCoverage,
     pub raw_index: Vec<RawIndexRecord>,
@@ -689,6 +691,7 @@ fn verify_reference_fork_inner(
         .ok_or(ReconciliationFailureReason::ConvergenceNotAtTail)?;
     let evidence_manifest = ReferenceForkEvidenceManifest {
         schema_version: PROOF_MANIFEST_SCHEMA_VERSION,
+        epoch_scoped: input.scan.epoch_scoped,
         source: input.source.clone(),
         verified_at_ms: input.verified_at_ms,
         gate_freshness_ms: input.gate_freshness_ms,
@@ -702,14 +705,16 @@ fn verify_reference_fork_inner(
             .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
         asset_second: serde_json::to_value(&input.asset_second)
             .map_err(|_| ReconciliationFailureReason::ReplayFailed)?,
-        raw_index_prefix: input.scan.raw_index_prefix.clone(),
-        journal_prefix: input.scan.journal_prefix.clone(),
-        raw_segment_prefixes: input.scan.raw_segment_prefixes.clone(),
+        raw_index_range: input.scan.raw_index_range.clone(),
+        journal_range: input.scan.journal_range.clone(),
+        raw_segment_ranges: input.scan.raw_segment_ranges.clone(),
+        raw_index_scanned_from: input.scan.raw_index_coverage.scanned_from,
         raw_index_scanned_through: input.scan.raw_index_coverage.scanned_through,
         raw_index_sequence_complete: input.scan.raw_index_coverage.sequence_complete,
         raw_index_retained_mapping_records: input.scan.raw_index_coverage.retained_mapping_records,
         raw_index_retained_target_records: input.scan.raw_index_coverage.retained_target_records,
         journal_scanned_through: input.scan.journal_coverage.scanned_through,
+        journal_scanned_from: input.scan.journal_coverage.scanned_from,
         journal_sequence_complete: input.scan.journal_coverage.sequence_complete,
         journal_retained_target_records: input.scan.journal_coverage.retained_target_records,
     };
@@ -1325,22 +1330,9 @@ fn validate_asset_read<'a>(
 fn validate_stable_prefixes(
     scan: &ReferenceEvidenceScan,
 ) -> Result<(), ReconciliationFailureReason> {
-    for witness in std::iter::once(&scan.raw_index_prefix)
-        .chain(std::iter::once(&scan.journal_prefix))
-        .chain(scan.raw_segment_prefixes.values())
-    {
-        if witness.first_device != witness.second_device
-            || witness.first_inode != witness.second_inode
-            || witness.first_file_len < witness.captured_prefix_len
-            || witness.second_file_len < witness.captured_prefix_len
-            || !valid_sha1_hex(&witness.first_prefix_sha1)
-            || witness.first_prefix_sha1 != witness.second_prefix_sha1
-        {
-            return Err(ReconciliationFailureReason::StablePrefixChanged);
-        }
-    }
-    if scan.raw_index_prefix.captured_prefix_records < scan.raw_index_coverage.scanned_through
-        || scan.journal_prefix.captured_prefix_records < scan.journal_coverage.scanned_through
+    if !scan.raw_index_range.valid()
+        || !scan.journal_range.valid()
+        || !crate::model::raw_ranges_valid(&scan.raw_segment_ranges, scan.epoch_scoped)
     {
         return Err(ReconciliationFailureReason::StablePrefixChanged);
     }
@@ -1353,10 +1345,24 @@ fn validate_raw_evidence(
     lineage: CompleteLineage<'_>,
 ) -> Result<BTreeMap<u64, DecodedRawRecord>, ReconciliationFailureReason> {
     let coverage = &scan.raw_index_coverage;
+    if scan.epoch_scoped
+        && !managed_epoch_path(
+            &evidence.journal.raw.base_path,
+            &evidence.producer_instance_id,
+        )
+    {
+        return Err(ReconciliationFailureReason::RawIndexInvalid);
+    }
     if coverage.schema_version != EVIDENCE_SCHEMA_VERSION
         || coverage.run_id != evidence.producer_instance_id
         || !coverage.sequence_complete
-        || coverage.scanned_through < evidence.journal.raw.persisted_record_id
+        || coverage.scanned_through != evidence.journal.raw.persisted_record_id
+        || !scan.raw_index_range.covers_sequence(
+            coverage.scanned_from,
+            coverage.scanned_through,
+            lineage.root_raw_id,
+            scan.epoch_scoped,
+        )
         || coverage.retained_mapping_records
             != u64::try_from(scan.raw_index.len()).unwrap_or(u64::MAX)
         || coverage.retained_target_records
@@ -1386,10 +1392,15 @@ fn validate_raw_evidence(
             return Err(ReconciliationFailureReason::RawIndexInvalid);
         }
         let segment_prefix = scan
-            .raw_segment_prefixes
+            .raw_segment_ranges
             .get(&index.segment)
             .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
-        if index.line == 0 || index.line > segment_prefix.captured_prefix_records {
+        if index.line < segment_prefix.raw_start_line
+            || index
+                .line
+                .checked_sub(segment_prefix.raw_start_line)
+                .is_none_or(|offset| offset >= segment_prefix.range_records)
+        {
             return Err(ReconciliationFailureReason::RawMappingMissing);
         }
         let record = physical
@@ -1415,6 +1426,50 @@ struct DecodedRawRecord {
     line: RecordingLine,
 }
 
+pub(crate) fn managed_epoch_path(path: &std::path::Path, run_id: &str) -> bool {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    let Some(epoch) = path.parent() else {
+        return false;
+    };
+    let Some(name) = epoch.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(number) = name
+        .strip_prefix("epoch-")
+        .and_then(|name| name.strip_suffix(&format!("-{run_id}")))
+    else {
+        return false;
+    };
+    let Some(epochs) = epoch.parent() else {
+        return false;
+    };
+    let Some(source) = epochs.parent() else {
+        return false;
+    };
+    number.len() == 20
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u64>().is_ok_and(|number| number > 0)
+        && epochs.file_name().is_some_and(|name| name == "epochs")
+        && source
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .is_some_and(|name| name == ".pm-recording-v1")
+        && source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|source| {
+                path.file_name().and_then(|name| name.to_str())
+                    == Some(format!("{source}.jsonl").as_str())
+            })
+}
+
 fn validate_journal<'a>(
     scan: &'a ReferenceEvidenceScan,
     evidence: &ReferenceEvidenceDocument,
@@ -1424,7 +1479,13 @@ fn validate_journal<'a>(
     if coverage.schema_version != EVIDENCE_SCHEMA_VERSION
         || coverage.run_id != evidence.producer_instance_id
         || !coverage.sequence_complete
-        || coverage.scanned_through < evidence.journal.persisted_causal_seq
+        || coverage.scanned_through != evidence.journal.persisted_causal_seq
+        || !scan.journal_range.covers_sequence(
+            coverage.scanned_from,
+            coverage.scanned_through,
+            lineage.root_seq,
+            scan.epoch_scoped,
+        )
         || coverage.retained_target_records != u64::try_from(scan.journal.len()).unwrap_or(u64::MAX)
     {
         return Err(ReconciliationFailureReason::JournalGap);

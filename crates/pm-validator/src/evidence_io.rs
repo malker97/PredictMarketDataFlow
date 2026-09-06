@@ -1,13 +1,13 @@
 //! Primary-only Redis fencing and bounded filesystem acquisition for reference-fork proofs.
 //!
-//! Redis describes *which* immutable prefix to inspect.  It never supplies a trusted path: file
+//! Redis describes *which* lineage interval to inspect.  It never supplies a trusted path: file
 //! names are derived from an operator allowlisted root and a validated source name.  The scanner
 //! validates run-local global sequences while retaining only the candidate asset's replay inputs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::future::Future;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use pm_core::types::events::{MarketEvent, MarketEventFrame};
 use pm_core::types::recording::{RecordingKind, RecordingLine, RECORDING_SCHEMA_VERSION};
 use redis::Value;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
+use sha2::Digest;
 use sha2::Sha256;
 
 use crate::clients::{RedisReadError, RedisViewReaderClient};
@@ -26,7 +26,7 @@ use crate::reconciliation::{
     ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
     ReferenceForkPreflightInput, ReferenceForkVerification, ReferenceForkVerificationInput,
     ReferenceJournalRecord, ReferenceRetiredArchiveIdentity, SequentialScanCoverage,
-    StablePrefixWitness,
+    StableRangeWitness,
 };
 
 const EVIDENCE_SCHEMA_VERSION: u8 = 1;
@@ -435,6 +435,7 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
         }
     };
 
+    let lifecycle_paths = scan_spec.paths.clone();
     let scan_task = tokio::task::spawn_blocking(move || scan_reference_evidence(scan_spec)).await;
 
     // Complete the second half of the seqlock protocol even when the scanner failed. This keeps
@@ -492,6 +493,9 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
+    if let Err(error) = recheck_epoch(&lifecycle_paths) {
+        return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(error));
+    }
     let verified_at_ms = match unix_timestamp_ms() {
         Ok(verified_at_ms) => verified_at_ms,
         Err(error) => {
@@ -577,12 +581,77 @@ struct EvidencePaths {
     raw_index: PathBuf,
     journal: PathBuf,
     closed_files: Option<BTreeMap<PathBuf, ClosedEpochFileExpectation>>,
+    epoch: Option<EpochBinding>,
+}
+
+#[derive(Clone, Debug)]
+struct EpochBinding {
+    start_path: PathBuf,
+    close_path: PathBuf,
+    start_device: u64,
+    start_inode: u64,
+    start_sha256: String,
+    closed_sha256: Option<String>,
+    closed_identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
 struct ClosedEpochFileExpectation {
     bytes: u64,
     sha256: String,
+    fingerprint: ClosedFileFingerprint,
+}
+
+/// Private scan fence. Closed evidence may not change even outside the replay range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosedFileFingerprint {
+    device: u64,
+    inode: u64,
+    len: u64,
+    change_times: [i64; 4],
+}
+
+impl ClosedFileFingerprint {
+    fn capture(metadata: &Metadata) -> Result<Self, ReferenceForkRuntimeError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                len: metadata.len(),
+                change_times: [
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                ],
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Err(runtime_error(
+                ReferenceForkRuntimeStage::FileScan,
+                ReferenceForkRuntimeErrorCode::FileRead,
+                "closed evidence requires Unix mtime/ctime fences",
+            ))
+        }
+    }
+
+    fn check(&self, metadata: &Metadata, path: &Path) -> Result<(), ReferenceForkRuntimeError> {
+        if Self::capture(metadata)? != *self {
+            return Err(runtime_error(
+                ReferenceForkRuntimeStage::FileScan,
+                ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+                format!(
+                    "closed evidence changed during proof acquisition: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -738,6 +807,7 @@ fn legacy_evidence_paths(root: &Path, source: &str) -> EvidencePaths {
         raw_index: root.join(format!("{source}.jsonl.index.jsonl")),
         journal: root.join(format!("{source}.reference-journal-v1.jsonl")),
         closed_files: None,
+        epoch: None,
     }
 }
 
@@ -865,6 +935,7 @@ fn evidence_paths_for_hint(
         raw_index: epoch_dir.join(format!("{source}.jsonl.index.jsonl")),
         journal: epoch_dir.join(format!("{source}.reference-journal-v1.jsonl")),
         closed_files: None,
+        epoch: None,
     };
     if raw_path != paths.raw_base {
         return Err(runtime_error(
@@ -881,6 +952,10 @@ fn evidence_paths_for_hint(
         .join("manifests")
         .join(format!("epoch-{epoch:020}.started.json"));
     let (bytes, start_file) = read_path_validated_file(&start_path, &source_root)?;
+    let start_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let start_metadata = start_file
+        .metadata()
+        .map_err(|error| file_error(&start_path, error))?;
     let started: EpochStartedManifest = serde_json::from_slice(&bytes).map_err(|error| {
         runtime_error(
             ReferenceForkRuntimeStage::PathValidation,
@@ -905,9 +980,16 @@ fn evidence_paths_for_hint(
     let close_path = source_root
         .join("manifests")
         .join(format!("epoch-{epoch:020}.closed.json"));
+    let mut closed_sha256 = None;
+    let mut closed_identity = None;
     match std::fs::symlink_metadata(&close_path) {
         Ok(_) => {
-            let (bytes, _close_file) = read_path_validated_file(&close_path, &source_root)?;
+            let (bytes, close_file) = read_path_validated_file(&close_path, &source_root)?;
+            closed_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+            let metadata = close_file
+                .metadata()
+                .map_err(|e| file_error(&close_path, e))?;
+            closed_identity = Some((metadata_device(&metadata), metadata_inode(&metadata)));
             let closed: EpochClosedManifest = serde_json::from_slice(&bytes).map_err(|error| {
                 runtime_error(
                     ReferenceForkRuntimeStage::PathValidation,
@@ -930,7 +1012,73 @@ fn evidence_paths_for_hint(
             ));
         }
     }
+    paths.epoch = Some(EpochBinding {
+        start_path,
+        close_path,
+        start_device: metadata_device(&start_metadata),
+        start_inode: metadata_inode(&start_metadata),
+        start_sha256,
+        closed_sha256,
+        closed_identity,
+    });
     Ok(paths)
+}
+
+fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError> {
+    if let Some(files) = &paths.closed_files {
+        for (path, expected) in files {
+            let (_, metadata) = open_evidence_file(path)?;
+            expected.fingerprint.check(&metadata, path)?;
+        }
+    }
+    let Some(epoch) = &paths.epoch else {
+        return Ok(());
+    };
+    reject_symlink_components(&paths.raw_base)?;
+    let root = epoch
+        .start_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| recording_error(&epoch.start_path, "epoch manifest root was absent"))?;
+    let (bytes, lease) = read_path_validated_file(&epoch.start_path, root)?;
+    let metadata = lease
+        .metadata()
+        .map_err(|error| file_error(&epoch.start_path, error))?;
+    let changed = || {
+        runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+            "epoch lifecycle or manifest identity changed during scan",
+        )
+    };
+    if metadata_device(&metadata) != epoch.start_device
+        || metadata_inode(&metadata) != epoch.start_inode
+        || format!("{:x}", Sha256::digest(&bytes)) != epoch.start_sha256
+    {
+        return Err(changed());
+    }
+    match (
+        &epoch.closed_sha256,
+        std::fs::symlink_metadata(&epoch.close_path),
+    ) {
+        (Some(expected), Ok(_)) => {
+            let (bytes, file) = read_path_validated_file(&epoch.close_path, root)?;
+            let metadata = file
+                .metadata()
+                .map_err(|e| file_error(&epoch.close_path, e))?;
+            if format!("{:x}", Sha256::digest(&bytes)) != *expected
+                || epoch.closed_identity
+                    != Some((metadata_device(&metadata), metadata_inode(&metadata)))
+            {
+                return Err(changed());
+            }
+        }
+        (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            require_active_epoch_lease(&lease, &epoch.start_path)?;
+        }
+        _ => return Err(changed()),
+    }
+    Ok(())
 }
 
 fn read_path_validated_file(
@@ -1048,6 +1196,8 @@ fn validate_closed_epoch_manifest(
                 paths.journal.clone()
             }
         };
+        let (_, metadata) = open_evidence_file(&expected_path)?;
+        let fingerprint = ClosedFileFingerprint::capture(&metadata)?;
         if expected_path.parent() != Some(epoch_dir)
             || expected_path.file_name().and_then(|name| name.to_str())
                 != Some(file.relative_path.as_str())
@@ -1057,6 +1207,7 @@ fn validate_closed_epoch_manifest(
                     ClosedEpochFileExpectation {
                         bytes: file.bytes,
                         sha256: file.sha256.clone(),
+                        fingerprint,
                     },
                 )
                 .is_some()
@@ -1263,11 +1414,19 @@ fn path_runtime_error(
 #[derive(Debug)]
 struct ScanBudget {
     remaining: u64,
+    acquisition_bytes: u64,
+    stability_bytes: u64,
+    stability: bool,
 }
 
 impl ScanBudget {
     const fn new(limit: u64) -> Self {
-        Self { remaining: limit }
+        Self {
+            remaining: limit,
+            acquisition_bytes: 0,
+            stability_bytes: 0,
+            stability: false,
+        }
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), ReferenceForkRuntimeError> {
@@ -1280,19 +1439,28 @@ impl ScanBudget {
             ));
         }
         self.remaining -= bytes;
+        if self.stability {
+            self.stability_bytes += bytes;
+        } else {
+            self.acquisition_bytes += bytes;
+        }
         Ok(())
     }
 }
 
 #[derive(Debug)]
-struct PrefixCapture {
+struct RangeCapture {
+    must_end_at_eof: bool,
+    closed_fingerprint: Option<ClosedFileFingerprint>,
+    range_start: u64,
+    raw_start_line: u64,
     path: PathBuf,
     first_device: u64,
     first_inode: u64,
     first_file_len: u64,
-    captured_prefix_len: u64,
-    captured_prefix_records: u64,
-    first_prefix_sha1: String,
+    range_end_exclusive: u64,
+    range_records: u64,
+    first_range_sha256: String,
 }
 
 #[derive(Debug)]
@@ -1330,6 +1498,7 @@ impl ClosedFileScan {
         path: &Path,
         opened_before: &Metadata,
     ) -> Result<(), ReferenceForkRuntimeError> {
+        self.expected.fingerprint.check(opened_before, path)?;
         loop {
             let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
             if available.is_empty() {
@@ -1346,6 +1515,8 @@ impl ClosedFileScan {
             .map_err(|error| file_error(path, error))?;
         let path_after =
             std::fs::symlink_metadata(path).map_err(|error| file_error(path, error))?;
+        self.expected.fingerprint.check(&opened_after, path)?;
+        self.expected.fingerprint.check(&path_after, path)?;
         if path_after.file_type().is_symlink()
             || !path_after.is_file()
             || !same_file_identity(opened_before, &opened_after)
@@ -1383,6 +1554,7 @@ impl ClosedFileScan {
 fn closed_file_scan(
     spec: &ScanSpec,
     path: &Path,
+    opened_before: &Metadata,
 ) -> Result<Option<ClosedFileScan>, ReferenceForkRuntimeError> {
     let Some(files) = &spec.paths.closed_files else {
         return Ok(None);
@@ -1393,12 +1565,13 @@ fn closed_file_scan(
             "closed epoch manifest omitted evidence required by the proof",
         )
     })?;
+    expected.fingerprint.check(opened_before, path)?;
     Ok(Some(ClosedFileScan::new(expected)))
 }
 
 #[derive(Debug)]
 struct JournalScan {
-    prefix: PrefixCapture,
+    prefix: RangeCapture,
     retained: Vec<ReferenceJournalRecord>,
     referenced_raw_ids: BTreeSet<u64>,
 }
@@ -1406,46 +1579,69 @@ struct JournalScan {
 fn scan_reference_evidence(
     spec: ScanSpec,
 ) -> Result<ReferenceEvidenceScan, ReferenceForkRuntimeError> {
+    scan_reference_evidence_measured(spec).map(|(scan, _)| scan)
+}
+
+fn scan_reference_evidence_measured(
+    spec: ScanSpec,
+) -> Result<(ReferenceEvidenceScan, ScanBudget), ReferenceForkRuntimeError> {
+    recheck_epoch(&spec.paths)?;
     validate_evidence_file(&spec.paths.raw_index, &spec.evidence_root())?;
     validate_evidence_file(&spec.paths.journal, &spec.evidence_root())?;
     let mut budget = ScanBudget::new(spec.max_scan_bytes);
     let journal = scan_journal(&spec, &mut budget)?;
     let index_and_raw = scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
 
-    let raw_index_prefix = stabilize_prefix(index_and_raw.index_prefix, &mut budget)?;
-    let journal_prefix = stabilize_prefix(journal.prefix, &mut budget)?;
-    let mut raw_segment_prefixes = BTreeMap::new();
+    budget.stability = true;
+    let raw_index_range = stabilize_range(index_and_raw.index_prefix, &mut budget)?;
+    let journal_range = stabilize_range(journal.prefix, &mut budget)?;
+    let mut raw_segment_ranges = BTreeMap::new();
     for (segment, capture) in index_and_raw.raw.prefixes {
-        raw_segment_prefixes.insert(segment, stabilize_prefix(capture, &mut budget)?);
+        raw_segment_ranges.insert(segment, stabilize_range(capture, &mut budget)?);
     }
 
-    Ok(ReferenceEvidenceScan {
-        raw_index_prefix,
-        journal_prefix,
-        raw_segment_prefixes,
-        raw_index_coverage: SequentialScanCoverage {
-            schema_version: EVIDENCE_SCHEMA_VERSION,
-            run_id: spec.run_id.clone(),
-            scanned_through: spec.raw_checkpoint,
-            sequence_complete: true,
-            retained_mapping_records: u64::try_from(index_and_raw.raw.index.len())
-                .unwrap_or(u64::MAX),
-            retained_target_records: u64::try_from(index_and_raw.raw.target_events.len())
-                .unwrap_or(u64::MAX),
+    recheck_epoch(&spec.paths)?;
+    Ok((
+        ReferenceEvidenceScan {
+            epoch_scoped: spec.paths.epoch.is_some(),
+            raw_index_range,
+            journal_range,
+            raw_segment_ranges,
+            raw_index_coverage: SequentialScanCoverage {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                run_id: spec.run_id.clone(),
+                scanned_from: if spec.paths.epoch.is_some() {
+                    spec.root_raw_id
+                } else {
+                    1
+                },
+                scanned_through: spec.raw_checkpoint,
+                sequence_complete: true,
+                retained_mapping_records: u64::try_from(index_and_raw.raw.index.len())
+                    .unwrap_or(u64::MAX),
+                retained_target_records: u64::try_from(index_and_raw.raw.target_events.len())
+                    .unwrap_or(u64::MAX),
+            },
+            journal_coverage: SequentialScanCoverage {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                run_id: spec.run_id.clone(),
+                scanned_from: if spec.paths.epoch.is_some() {
+                    spec.root_causal_seq
+                } else {
+                    1
+                },
+                scanned_through: spec.journal_checkpoint,
+                sequence_complete: true,
+                retained_mapping_records: 0,
+                retained_target_records: u64::try_from(journal.retained.len()).unwrap_or(u64::MAX),
+            },
+            raw_index: index_and_raw.raw.index,
+            raw_records: index_and_raw.raw.records,
+            target_raw_events: index_and_raw.raw.target_events,
+            journal: journal.retained,
         },
-        journal_coverage: SequentialScanCoverage {
-            schema_version: EVIDENCE_SCHEMA_VERSION,
-            run_id: spec.run_id,
-            scanned_through: spec.journal_checkpoint,
-            sequence_complete: true,
-            retained_mapping_records: 0,
-            retained_target_records: u64::try_from(journal.retained.len()).unwrap_or(u64::MAX),
-        },
-        raw_index: index_and_raw.raw.index,
-        raw_records: index_and_raw.raw.records,
-        target_raw_events: index_and_raw.raw.target_events,
-        journal: journal.retained,
-    })
+        budget,
+    ))
 }
 
 impl ScanSpec {
@@ -1490,7 +1686,7 @@ fn validate_evidence_file(path: &Path, root: &Path) -> Result<(), ReferenceForkR
 
 #[derive(Debug)]
 struct IndexAndRawScan {
-    index_prefix: PrefixCapture,
+    index_prefix: RangeCapture,
     raw: RawScan,
 }
 
@@ -1502,11 +1698,25 @@ fn scan_index_and_raw(
     let path = &spec.paths.raw_index;
     let (file, metadata) = open_evidence_file(path)?;
     let mut reader = BufReader::new(file);
-    let mut hasher = Sha1::new();
-    let mut closed_scan = closed_file_scan(spec, path)?;
-    let mut bytes = 0_u64;
+    let mut hasher = Sha256::new();
+    let mut closed_scan = closed_file_scan(spec, path, &metadata)?;
+    let managed = spec.paths.epoch.is_some();
+    let seek = managed && spec.paths.closed_files.is_none();
+    let start_offset = if seek {
+        seek_exact_root(&mut reader, budget, path, spec.root_raw_id, |line| {
+            let record: RawIndexRecord = decode_json_line(line, path)?;
+            if record.schema_version != EVIDENCE_SCHEMA_VERSION || record.run_id != spec.run_id {
+                return Err(sequence_error(path, "seek probe schema/run mismatch"));
+            }
+            Ok(record.raw_record_id)
+        })?
+    } else {
+        0
+    };
+    let mut range_start = (!managed || seek).then_some(start_offset);
+    let mut bytes = start_offset;
     let mut physical_lines = 0_u64;
-    let mut expected = 1_u64;
+    let mut expected = if seek { spec.root_raw_id } else { 1 };
     let mut found_run = false;
     let mut previous_location = None;
     let mut current_segment = None::<RawSegmentScanner>;
@@ -1524,9 +1734,12 @@ fn scan_index_and_raw(
                 "raw index ended before its persisted checkpoint",
             ));
         }
-        physical_lines = physical_lines.saturating_add(1);
+        let line_start = bytes;
         bytes = bytes.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-        hasher.update(&line);
+        if !managed {
+            physical_lines += 1;
+            hasher.update(&line);
+        }
         if let Some(scan) = &mut closed_scan {
             scan.update(path, &line)?;
         }
@@ -1535,7 +1748,7 @@ fn scan_index_and_raw(
             return Err(recording_error(path, "unsupported raw-index schema"));
         }
         if record.run_id != spec.run_id {
-            if found_run {
+            if managed || found_run {
                 return Err(sequence_error(
                     path,
                     "raw run was interrupted before checkpoint",
@@ -1544,6 +1757,11 @@ fn scan_index_and_raw(
             continue;
         }
         found_run = true;
+        if managed && record.raw_record_id >= spec.root_raw_id {
+            range_start.get_or_insert(line_start);
+            physical_lines += 1;
+            hasher.update(&line);
+        }
         if record.raw_record_id != expected {
             return Err(sequence_error(path, "raw ids were not globally contiguous"));
         }
@@ -1553,6 +1771,18 @@ fn scan_index_and_raw(
                 path,
                 "raw physical mappings were not increasing",
             ));
+        }
+        if managed && record.raw_record_id > spec.root_raw_id {
+            if let Some((segment, line)) = previous_location {
+                if !(record.segment == segment && line.checked_add(1) == Some(record.line)
+                    || segment.checked_add(1) == Some(record.segment) && record.line == 1)
+                {
+                    return Err(sequence_error(
+                        path,
+                        "managed raw mappings skipped a physical line or segment",
+                    ));
+                }
+            }
         }
         previous_location = Some(location);
         expected = expected.saturating_add(1);
@@ -1574,7 +1804,7 @@ fn scan_index_and_raw(
                 .is_none_or(|scanner| scanner.segment != record.segment)
             {
                 if let Some(scanner) = current_segment.take() {
-                    let (segment, prefix) = scanner.finish(budget)?;
+                    let (segment, prefix) = scanner.finish(budget, true)?;
                     raw.prefixes.insert(segment, prefix);
                 }
                 current_segment = Some(RawSegmentScanner::open(spec, record.segment)?);
@@ -1608,15 +1838,27 @@ fn scan_index_and_raw(
         }
     }
     if let Some(scanner) = current_segment {
-        let (segment, prefix) = scanner.finish(budget)?;
+        let (segment, prefix) = scanner.finish(budget, false)?;
         raw.prefixes.insert(segment, prefix);
     }
+    let closed_fingerprint = closed_scan.as_ref().map(|scan| scan.expected.fingerprint);
     if let Some(scan) = closed_scan {
         scan.finish(&mut reader, budget, path, &metadata)?;
     }
     raw.target_events.sort_unstable();
     Ok(IndexAndRawScan {
-        index_prefix: prefix_capture(path, &metadata, bytes, physical_lines, hasher),
+        index_prefix: RangeCapture {
+            closed_fingerprint,
+            ..range_capture(
+                path,
+                &metadata,
+                range_start.ok_or_else(|| sequence_error(path, "lineage root was absent"))?,
+                bytes,
+                physical_lines,
+                0,
+                hasher,
+            )
+        },
         raw,
     })
 }
@@ -1628,11 +1870,25 @@ fn scan_journal(
     let path = &spec.paths.journal;
     let (file, metadata) = open_evidence_file(path)?;
     let mut reader = BufReader::new(file);
-    let mut hasher = Sha1::new();
-    let mut closed_scan = closed_file_scan(spec, path)?;
-    let mut bytes = 0_u64;
+    let mut hasher = Sha256::new();
+    let mut closed_scan = closed_file_scan(spec, path, &metadata)?;
+    let managed = spec.paths.epoch.is_some();
+    let seek = managed && spec.paths.closed_files.is_none();
+    let start_offset = if seek {
+        seek_exact_root(&mut reader, budget, path, spec.root_causal_seq, |line| {
+            let record: ReferenceJournalRecord = decode_json_line(line, path)?;
+            if record.schema_version != EVIDENCE_SCHEMA_VERSION || record.run_id != spec.run_id {
+                return Err(sequence_error(path, "seek probe schema/run mismatch"));
+            }
+            Ok(record.causal_seq)
+        })?
+    } else {
+        0
+    };
+    let mut range_start = (!managed || seek).then_some(start_offset);
+    let mut bytes = start_offset;
     let mut physical_lines = 0_u64;
-    let mut expected = 1_u64;
+    let mut expected = if seek { spec.root_causal_seq } else { 1 };
     let mut found_run = false;
     let mut retained = Vec::new();
     let mut referenced_raw_ids = BTreeSet::new();
@@ -1644,9 +1900,12 @@ fn scan_journal(
                 "journal ended before its persisted checkpoint",
             ));
         }
-        physical_lines = physical_lines.saturating_add(1);
+        let line_start = bytes;
         bytes = bytes.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-        hasher.update(&line);
+        if !managed {
+            physical_lines += 1;
+            hasher.update(&line);
+        }
         if let Some(scan) = &mut closed_scan {
             scan.update(path, &line)?;
         }
@@ -1655,7 +1914,7 @@ fn scan_journal(
             return Err(recording_error(path, "unsupported journal schema"));
         }
         if record.run_id != spec.run_id {
-            if found_run {
+            if managed || found_run {
                 return Err(sequence_error(
                     path,
                     "journal run was interrupted before checkpoint",
@@ -1664,6 +1923,11 @@ fn scan_journal(
             continue;
         }
         found_run = true;
+        if managed && record.causal_seq >= spec.root_causal_seq {
+            range_start.get_or_insert(line_start);
+            physical_lines += 1;
+            hasher.update(&line);
+        }
         if record.causal_seq != expected {
             return Err(sequence_error(
                 path,
@@ -1692,11 +1956,23 @@ fn scan_journal(
             ));
         }
     }
+    let closed_fingerprint = closed_scan.as_ref().map(|scan| scan.expected.fingerprint);
     if let Some(scan) = closed_scan {
         scan.finish(&mut reader, budget, path, &metadata)?;
     }
     Ok(JournalScan {
-        prefix: prefix_capture(path, &metadata, bytes, physical_lines, hasher),
+        prefix: RangeCapture {
+            closed_fingerprint,
+            ..range_capture(
+                path,
+                &metadata,
+                range_start.ok_or_else(|| sequence_error(path, "lineage root was absent"))?,
+                bytes,
+                physical_lines,
+                0,
+                hasher,
+            )
+        },
         retained,
         referenced_raw_ids,
     })
@@ -1711,7 +1987,7 @@ fn context_raw_id(context: &crate::ReferenceCausalContext) -> u64 {
 
 #[derive(Debug)]
 struct RawScan {
-    prefixes: BTreeMap<u64, PrefixCapture>,
+    prefixes: BTreeMap<u64, RangeCapture>,
     index: Vec<RawIndexRecord>,
     records: Vec<RawPhysicalRecord>,
     target_events: Vec<RawTargetEvent>,
@@ -1722,10 +1998,13 @@ struct RawSegmentScanner {
     path: PathBuf,
     metadata: Metadata,
     reader: BufReader<File>,
-    hasher: Sha1,
+    hasher: Sha256,
     closed_scan: Option<ClosedFileScan>,
     bytes: u64,
     physical_line: u64,
+    range_start: Option<u64>,
+    raw_start_line: u64,
+    range_records: u64,
 }
 
 impl RawSegmentScanner {
@@ -1733,16 +2012,19 @@ impl RawSegmentScanner {
         let path = raw_segment_path(&spec.paths.raw_base, segment)?;
         validate_evidence_file(&path, &spec.evidence_root())?;
         let (file, metadata) = open_evidence_file(&path)?;
-        let closed_scan = closed_file_scan(spec, &path)?;
+        let closed_scan = closed_file_scan(spec, &path, &metadata)?;
         Ok(Self {
             segment,
             path,
             metadata,
             reader: BufReader::new(file),
-            hasher: Sha1::new(),
+            hasher: Sha256::new(),
             closed_scan,
             bytes: 0,
             physical_line: 0,
+            range_start: None,
+            raw_start_line: 0,
+            range_records: 0,
         })
     }
 
@@ -1768,10 +2050,19 @@ impl RawSegmentScanner {
                 ));
             }
             self.physical_line = self.physical_line.saturating_add(1);
+            if self.range_start.is_none()
+                && (spec.paths.epoch.is_none() || self.physical_line == mapping.line)
+            {
+                self.range_start = Some(self.bytes);
+                self.raw_start_line = self.physical_line;
+            }
             self.bytes = self
                 .bytes
                 .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-            self.hasher.update(&line);
+            if self.range_start.is_some() {
+                self.hasher.update(&line);
+                self.range_records += 1;
+            }
             if let Some(scan) = &mut self.closed_scan {
                 scan.update(&self.path, &line)?;
             }
@@ -1781,6 +2072,12 @@ impl RawSegmentScanner {
         }
         let line = mapped_line.expect("mapping loop reaches the requested physical line");
         let exact_json = json_line_payload(&line, &self.path)?.to_vec();
+        if crate::reference_raw_sha1(&exact_json) != mapping.raw_sha1 {
+            return Err(recording_error(
+                &self.path,
+                "raw payload digest did not match its physical mapping",
+            ));
+        }
         let recording: RecordingLine = serde_json::from_slice(&exact_json)
             .map_err(|error| recording_error(&self.path, error.to_string()))?;
         if recording.v != RECORDING_SCHEMA_VERSION {
@@ -1808,17 +2105,39 @@ impl RawSegmentScanner {
     fn finish(
         mut self,
         budget: &mut ScanBudget,
-    ) -> Result<(u64, PrefixCapture), ReferenceForkRuntimeError> {
+        must_end_at_eof: bool,
+    ) -> Result<(u64, RangeCapture), ReferenceForkRuntimeError> {
+        if must_end_at_eof
+            && !self
+                .reader
+                .fill_buf()
+                .map_err(|e| file_error(&self.path, e))?
+                .is_empty()
+        {
+            return Err(sequence_error(
+                &self.path,
+                "raw segment had unmapped bytes before the next segment",
+            ));
+        }
+        let closed_fingerprint = self
+            .closed_scan
+            .as_ref()
+            .map(|scan| scan.expected.fingerprint);
         if let Some(scan) = self.closed_scan.take() {
             scan.finish(&mut self.reader, budget, &self.path, &self.metadata)?;
         }
-        let prefix = prefix_capture(
+        let mut prefix = range_capture(
             &self.path,
             &self.metadata,
+            self.range_start
+                .ok_or_else(|| sequence_error(&self.path, "raw range was empty"))?,
             self.bytes,
-            self.physical_line,
+            self.range_records,
+            self.raw_start_line,
             self.hasher,
         );
+        prefix.must_end_at_eof = must_end_at_eof;
+        prefix.closed_fingerprint = closed_fingerprint;
         Ok((self.segment, prefix))
     }
 }
@@ -1900,6 +2219,71 @@ fn read_line(
     Ok(line)
 }
 
+/// Byte probes locate a complete record; only an exact, decoded root can authorize a seek.
+fn seek_exact_root(
+    reader: &mut BufReader<File>,
+    budget: &mut ScanBudget,
+    path: &Path,
+    root: u64,
+    decode_id: impl Fn(&[u8]) -> Result<u64, ReferenceForkRuntimeError>,
+) -> Result<u64, ReferenceForkRuntimeError> {
+    let mut low = 0;
+    let mut high = reader
+        .get_ref()
+        .metadata()
+        .map_err(|e| file_error(path, e))?
+        .len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        reader
+            .seek(SeekFrom::Start(middle.saturating_sub(1)))
+            .map_err(|e| file_error(path, e))?;
+        if middle > 0 {
+            // Consume the partial record (or its preceding newline), charging every probe byte.
+            loop {
+                let available = reader.fill_buf().map_err(|e| file_error(path, e))?;
+                if available.is_empty() {
+                    return Err(recording_error(path, "unterminated seek probe"));
+                }
+                let newline = available.iter().position(|byte| *byte == b'\n');
+                let take = newline.map_or(available.len(), |index| index + 1);
+                budget.charge(take)?;
+                reader.consume(take);
+                if newline.is_some() {
+                    break;
+                }
+            }
+        }
+        let start = reader.stream_position().map_err(|e| file_error(path, e))?;
+        if start >= high {
+            high = middle;
+            continue;
+        }
+        let line = read_line(reader, budget, path)?;
+        if line.is_empty() {
+            high = middle;
+            continue;
+        }
+        let id = decode_id(&line)?;
+        if id < root {
+            low = reader.stream_position().map_err(|e| file_error(path, e))?;
+        } else {
+            high = middle;
+        }
+    }
+    reader
+        .seek(SeekFrom::Start(low))
+        .map_err(|e| file_error(path, e))?;
+    let line = read_line(reader, budget, path)?;
+    if line.is_empty() || decode_id(&line)? != root {
+        return Err(sequence_error(path, "exact lineage root was absent"));
+    }
+    reader
+        .seek(SeekFrom::Start(low))
+        .map_err(|e| file_error(path, e))?;
+    Ok(low)
+}
+
 fn decode_json_line<T: for<'de> Deserialize<'de>>(
     line: &[u8],
     path: &Path,
@@ -1918,32 +2302,47 @@ fn json_line_payload<'a>(
     Ok(payload.strip_suffix(b"\r").unwrap_or(payload))
 }
 
-fn prefix_capture(
+fn range_capture(
     path: &Path,
     metadata: &Metadata,
-    captured_prefix_len: u64,
-    captured_prefix_records: u64,
-    hasher: Sha1,
-) -> PrefixCapture {
-    PrefixCapture {
+    range_start: u64,
+    range_end_exclusive: u64,
+    range_records: u64,
+    raw_start_line: u64,
+    hasher: Sha256,
+) -> RangeCapture {
+    RangeCapture {
+        must_end_at_eof: false,
+        closed_fingerprint: None,
+        range_start,
+        raw_start_line,
         path: path.to_path_buf(),
         first_device: metadata_device(metadata),
         first_inode: metadata_inode(metadata),
         first_file_len: metadata.len(),
-        captured_prefix_len,
-        captured_prefix_records,
-        first_prefix_sha1: format!("{:x}", hasher.finalize()),
+        range_end_exclusive,
+        range_records,
+        first_range_sha256: format!("{:x}", hasher.finalize()),
     }
 }
 
-fn stabilize_prefix(
-    capture: PrefixCapture,
+fn stabilize_range(
+    capture: RangeCapture,
     budget: &mut ScanBudget,
-) -> Result<StablePrefixWitness, ReferenceForkRuntimeError> {
-    let (file, metadata) = open_evidence_file(&capture.path)?;
+) -> Result<StableRangeWitness, ReferenceForkRuntimeError> {
+    reject_symlink_components(&capture.path)?;
+    let (mut file, metadata) = open_evidence_file(&capture.path)?;
+    if let Some(fingerprint) = capture.closed_fingerprint {
+        fingerprint.check(&metadata, &capture.path)?;
+    }
     if metadata_device(&metadata) != capture.first_device
         || metadata_inode(&metadata) != capture.first_inode
-        || metadata.len() < capture.captured_prefix_len
+        || metadata.len() < capture.range_end_exclusive
+        || metadata.len() < capture.first_file_len
+        || capture.range_start >= capture.range_end_exclusive
+        || (capture.must_end_at_eof
+            && (metadata.len() != capture.range_end_exclusive
+                || capture.first_file_len != capture.range_end_exclusive))
     {
         return Err(runtime_error(
             ReferenceForkRuntimeStage::FileScan,
@@ -1954,10 +2353,29 @@ fn stabilize_prefix(
             ),
         ));
     }
-    let mut take = file.take(capture.captured_prefix_len);
-    let mut hasher = Sha1::new();
+    if capture.range_start > 0 {
+        file.seek(SeekFrom::Start(capture.range_start - 1))
+            .map_err(|e| file_error(&capture.path, e))?;
+        let mut previous = [0];
+        file.read_exact(&mut previous)
+            .map_err(|e| file_error(&capture.path, e))?;
+        budget.charge(1)?;
+        if previous != [b'\n'] {
+            return Err(sequence_error(
+                &capture.path,
+                "range start is not a JSONL boundary",
+            ));
+        }
+    }
+    file.seek(SeekFrom::Start(capture.range_start))
+        .map_err(|e| file_error(&capture.path, e))?;
+    let range_len = capture.range_end_exclusive - capture.range_start;
+    let mut take = file.take(range_len);
+    let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut read_total = 0_u64;
+    let mut records = 0_u64;
+    let mut last_byte = None;
     loop {
         let read = take
             .read(&mut buffer)
@@ -1968,40 +2386,72 @@ fn stabilize_prefix(
         budget.charge(read)?;
         read_total = read_total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
         hasher.update(&buffer[..read]);
+        records += buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
+        last_byte = Some(buffer[read - 1]);
     }
-    if read_total != capture.captured_prefix_len {
+    if read_total != range_len || records != capture.range_records || last_byte != Some(b'\n') {
         return Err(runtime_error(
             ReferenceForkRuntimeStage::FileScan,
             ReferenceForkRuntimeErrorCode::FilePrefixChanged,
             format!(
-                "evidence prefix became unreadable: {}",
+                "evidence range became unreadable: {}",
                 capture.path.display()
             ),
         ));
     }
-    let second_prefix_sha1 = format!("{:x}", hasher.finalize());
-    if second_prefix_sha1 != capture.first_prefix_sha1 {
+    let second_range_sha256 = format!("{:x}", hasher.finalize());
+    if second_range_sha256 != capture.first_range_sha256 {
         return Err(runtime_error(
             ReferenceForkRuntimeStage::FileScan,
             ReferenceForkRuntimeErrorCode::FilePrefixChanged,
-            format!("evidence prefix mutated: {}", capture.path.display()),
+            format!("evidence range mutated: {}", capture.path.display()),
         ));
     }
-    Ok(StablePrefixWitness {
+    let after = take
+        .get_ref()
+        .metadata()
+        .map_err(|e| file_error(&capture.path, e))?;
+    reject_symlink_components(&capture.path)?;
+    let path_after =
+        std::fs::symlink_metadata(&capture.path).map_err(|e| file_error(&capture.path, e))?;
+    if let Some(fingerprint) = capture.closed_fingerprint {
+        fingerprint.check(&after, &capture.path)?;
+        fingerprint.check(&path_after, &capture.path)?;
+    }
+    if !path_after.is_file()
+        || path_after.file_type().is_symlink()
+        || !same_file_identity(&metadata, &after)
+        || !same_file_identity(&metadata, &path_after)
+        || after.len() < metadata.len()
+        || path_after.len() < metadata.len()
+        || (capture.must_end_at_eof
+            && (after.len() != capture.range_end_exclusive
+                || path_after.len() != capture.range_end_exclusive))
+    {
+        return Err(runtime_error(
+            ReferenceForkRuntimeStage::FileScan,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+            "range identity changed during reread",
+        ));
+    }
+    Ok(StableRangeWitness {
         first_device: capture.first_device,
         first_inode: capture.first_inode,
         second_device: metadata_device(&metadata),
         second_inode: metadata_inode(&metadata),
-        captured_prefix_len: capture.captured_prefix_len,
+        range_start: capture.range_start,
+        raw_start_line: capture.raw_start_line,
+        range_end_exclusive: capture.range_end_exclusive,
         first_file_len: capture.first_file_len,
         second_file_len: metadata.len(),
-        captured_prefix_records: capture.captured_prefix_records,
-        first_prefix_sha1: capture.first_prefix_sha1,
-        second_prefix_sha1,
+        range_records: capture.range_records,
+        first_range_sha256: capture.first_range_sha256,
+        second_range_sha256,
     })
 }
 
 fn open_evidence_file(path: &Path) -> Result<(File, Metadata), ReferenceForkRuntimeError> {
+    reject_symlink_components(path)?;
     let path_metadata = std::fs::symlink_metadata(path).map_err(|error| file_error(path, error))?;
     if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
         return Err(runtime_error(
@@ -2485,7 +2935,456 @@ mod tests {
             }]
         );
         assert_eq!(scan.journal.len(), 1);
-        assert_eq!(scan.raw_segment_prefixes.len(), 1);
+        assert_eq!(scan.raw_segment_ranges.len(), 1);
+    }
+
+    #[test]
+    fn managed_ranges_match_full_scan_at_exact_roots_and_budget_boundaries() {
+        for prefix in [0, 1, 2, 17, 127] {
+            let fixture = Fixture::managed(prefix, false);
+            let spec = fixture.spec(u64::MAX);
+            let (range, budget) = scan_reference_evidence_measured(spec.clone()).unwrap();
+            assert_eq!(range.raw_index_coverage.scanned_from, prefix + 1);
+            assert_eq!(range.journal_coverage.scanned_from, prefix + 1);
+            assert_eq!(range.raw_index_range.range_records, 1);
+            assert_eq!(range.journal_range.range_records, 1);
+            let raw = range.raw_segment_ranges.values().next().unwrap();
+            assert_eq!(raw.raw_start_line, (prefix + 1).min(3));
+            assert_eq!(raw.range_records, 1);
+            let required = budget.acquisition_bytes + budget.stability_bytes;
+            scan_reference_evidence(fixture.spec(required)).unwrap();
+            assert_eq!(
+                scan_reference_evidence(fixture.spec(required - 1))
+                    .unwrap_err()
+                    .code,
+                ReferenceForkRuntimeErrorCode::ScanLimitExceeded
+            );
+            let mut baseline = spec;
+            baseline.paths.epoch = None;
+            let full = scan_reference_evidence(baseline).unwrap();
+            assert_eq!(range.raw_index, full.raw_index);
+            assert_eq!(range.raw_records, full.raw_records);
+            assert_eq!(range.target_raw_events, full.target_raw_events);
+            assert_eq!(range.journal, full.journal);
+        }
+    }
+
+    #[test]
+    fn exact_seek_handles_variable_lines_crlf_and_rejects_missing_roots() {
+        let directory = TestDirectory::new("seek");
+        let path = directory.path.join("index.jsonl");
+        for newline in ["\n", "\r\n"] {
+            let data = (1..=25)
+                .map(|id| {
+                    format!(
+                        "{}{}",
+                        json!({"id":id,"padding":"x".repeat(id * 7)}),
+                        newline
+                    )
+                })
+                .collect::<String>();
+            fs::write(&path, data).unwrap();
+            for root in 1..=25 {
+                let mut reader = BufReader::new(File::open(&path).unwrap());
+                let offset = seek_exact_root(
+                    &mut reader,
+                    &mut ScanBudget::new(u64::MAX),
+                    &path,
+                    root,
+                    |line| {
+                        let value: serde_json::Value = decode_json_line(line, &path)?;
+                        Ok(value["id"].as_u64().unwrap())
+                    },
+                )
+                .unwrap();
+                assert!(offset < fs::metadata(&path).unwrap().len());
+            }
+            let mut reader = BufReader::new(File::open(&path).unwrap());
+            assert!(seek_exact_root(
+                &mut reader,
+                &mut ScanBudget::new(u64::MAX),
+                &path,
+                26,
+                |line| {
+                    let value: serde_json::Value = decode_json_line(line, &path)?;
+                    Ok(value["id"].as_u64().unwrap())
+                }
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn managed_sequences_and_raw_mapping_fail_closed() {
+        for failure in [
+            "missing-root",
+            "wrong-run",
+            "duplicate",
+            "gap",
+            "invalid-json",
+            "unterminated",
+            "mapping",
+        ] {
+            let fixture = Fixture::managed(17, false);
+            let mut spec = fixture.spec(u64::MAX);
+            let path = &fixture.paths.raw_index;
+            let contents = fs::read_to_string(path).unwrap();
+            let mut rows = contents.lines().map(str::to_owned).collect::<Vec<_>>();
+            let mut last: serde_json::Value = serde_json::from_str(rows.last().unwrap()).unwrap();
+            match failure {
+                "missing-root" => {
+                    rows.pop();
+                }
+                "wrong-run" => {
+                    last["run_id"] = json!("other-run");
+                    *rows.last_mut().unwrap() = last.to_string();
+                }
+                "mapping" => {
+                    last["line"] = json!(2);
+                    *rows.last_mut().unwrap() = last.to_string();
+                }
+                "duplicate" | "gap" => {
+                    spec.raw_checkpoint += 1;
+                    if failure == "gap" {
+                        last["raw_record_id"] = json!(spec.raw_checkpoint + 1);
+                    }
+                    rows.push(last.to_string());
+                }
+                "invalid-json" | "unterminated" => {
+                    *rows.last_mut().unwrap() = "{".to_owned();
+                }
+                _ => unreachable!(),
+            }
+            let ending = if failure == "unterminated" { "" } else { "\n" };
+            fs::write(path, rows.join("\n") + ending).unwrap();
+            assert!(scan_reference_evidence(spec).is_err(), "{failure}");
+        }
+    }
+
+    #[test]
+    fn managed_closed_and_lifecycle_changes_retain_full_file_protection() {
+        let closed = Fixture::managed(127, true);
+        let (range, budget) = scan_reference_evidence_measured(closed.spec(u64::MAX)).unwrap();
+        assert!(range.raw_index_range.range_start > 0);
+        assert!(budget.acquisition_bytes > budget.stability_bytes * 20);
+        let bytes = fs::read(&closed.paths.journal).unwrap();
+        let mut changed = bytes.clone();
+        let at = changed
+            .windows(9)
+            .position(|part| part == b"unrelated")
+            .unwrap();
+        changed[at..at + 9].copy_from_slice(b"different");
+        fs::write(&closed.paths.journal, changed).unwrap();
+        assert!(scan_reference_evidence(closed.spec(u64::MAX)).is_err());
+        let mut active = Fixture::managed(17, false);
+        let paths = active.paths.clone();
+        active._lease.take();
+        assert!(recheck_epoch(&paths).is_err());
+        let active = Fixture::managed(17, false);
+        fs::write(&active.paths.epoch.as_ref().unwrap().close_path, b"{}").unwrap();
+        assert_eq!(
+            recheck_epoch(&active.paths).unwrap_err().code,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged
+        );
+    }
+
+    #[test]
+    fn managed_raw_scan_crosses_segments_and_retains_unjournaled_checkpoint_tail() {
+        for segment in [2, 3] {
+            let fixture = Fixture::managed(17, false);
+            let mut spec = fixture.spec(u64::MAX);
+            spec.raw_checkpoint += 1;
+            let previous_raw = raw_segment_path(&fixture.paths.raw_base, 1).unwrap();
+            let raw = fs::read_to_string(previous_raw)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .to_owned();
+            let next_raw = raw_segment_path(&fixture.paths.raw_base, segment).unwrap();
+            write_json_line(&next_raw, raw.as_bytes());
+            let index = RawIndexRecord {
+                schema_version: 1,
+                run_id: RUN_ID.to_owned(),
+                raw_record_id: spec.raw_checkpoint,
+                gap_epoch: 0,
+                segment,
+                line: 1,
+                raw_sha1: crate::reference_raw_sha1(raw.as_bytes()),
+            };
+            append_serialized_line(&fixture.paths.raw_index, &index);
+            let scan = scan_reference_evidence(spec);
+            if segment == 2 {
+                let scan = scan.unwrap();
+                assert_eq!(scan.raw_records.len(), 2);
+                assert_eq!(scan.target_raw_events.len(), 2);
+                assert_eq!(scan.journal.len(), 1);
+                assert_eq!(scan.raw_segment_ranges[&2].raw_start_line, 1);
+            } else {
+                assert!(scan.is_err(), "a missing segment must not hide raw events");
+            }
+        }
+    }
+
+    #[test]
+    fn intermediate_raw_segments_cannot_hide_unindexed_tail_even_with_valid_close_hashes() {
+        for closed in [false, true] {
+            let mut fixture = Fixture::managed(17, closed);
+            let root_segment = raw_segment_path(&fixture.paths.raw_base, 1).unwrap();
+            let target = fs::read_to_string(&root_segment)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .to_owned();
+            append_json_line(&root_segment, target.as_bytes());
+            let mut unrelated: RecordingLine = serde_json::from_str(&target).unwrap();
+            unrelated.payload["asset_id"] = json!("unrelated");
+            let unrelated = serde_json::to_vec(&unrelated).unwrap();
+            let next = raw_segment_path(&fixture.paths.raw_base, 2).unwrap();
+            write_json_line(&next, &unrelated);
+            fixture.raw_checkpoint += 1;
+            append_serialized_line(
+                &fixture.paths.raw_index,
+                &RawIndexRecord {
+                    schema_version: 1,
+                    run_id: RUN_ID.to_owned(),
+                    raw_record_id: fixture.raw_checkpoint,
+                    gap_epoch: 0,
+                    segment: 2,
+                    line: 1,
+                    raw_sha1: crate::reference_raw_sha1(&unrelated),
+                },
+            );
+            if closed {
+                let close_path = fixture.paths.epoch.as_ref().unwrap().close_path.clone();
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&close_path).unwrap()).unwrap();
+                let mut files = vec![
+                    file_manifest(&fixture.paths.raw_index, "raw_index", None),
+                    file_manifest(&fixture.paths.journal, "reference_journal", None),
+                ];
+                files.extend((0..=2).map(|segment| {
+                    file_manifest(
+                        &raw_segment_path(&fixture.paths.raw_base, segment as u64).unwrap(),
+                        "raw_segment",
+                        Some(segment),
+                    )
+                }));
+                manifest["total_bytes"] = json!(files
+                    .iter()
+                    .map(|file| file["bytes"].as_u64().unwrap())
+                    .sum::<u64>());
+                manifest["files"] = json!(files);
+                fs::write(close_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                fixture.paths = evidence_paths_for_hint(
+                    &fixture._directory.path,
+                    SOURCE,
+                    RUN_ID,
+                    &fixture.paths.raw_base,
+                )
+                .unwrap();
+            }
+            let error = scan_reference_evidence(fixture.spec(u64::MAX)).unwrap_err();
+            assert_eq!(error.code, ReferenceForkRuntimeErrorCode::InvalidSequence);
+            assert!(error.detail.contains("unmapped bytes"));
+        }
+        let directory = TestDirectory::new("sealed-range");
+        let path = directory.path.join("raw.jsonl");
+        fs::write(&path, b"proof\n").unwrap();
+        let mut capture = capture_entire_file(&path);
+        capture.must_end_at_eof = true;
+        append_json_line(&path, b"hidden");
+        assert_eq!(
+            stabilize_range(capture, &mut ScanBudget::new(100))
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn epoch_parent_symlink_swap_cannot_keep_a_same_inode_range_trusted() {
+        let fixture = Fixture::managed(17, false);
+        let journal =
+            scan_journal(&fixture.spec(u64::MAX), &mut ScanBudget::new(u64::MAX)).unwrap();
+        let epoch = fixture.paths.raw_base.parent().unwrap();
+        let moved = epoch.with_extension("moved");
+        fs::rename(epoch, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, epoch).unwrap();
+        assert_eq!(
+            stabilize_range(journal.prefix, &mut ScanBudget::new(u64::MAX))
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
+        );
+        assert_eq!(
+            recheck_epoch(&fixture.paths).unwrap_err().code,
+            ReferenceForkRuntimeErrorCode::UnsafeEvidencePath
+        );
+    }
+
+    #[test]
+    fn nonzero_ranges_allow_outside_changes_and_reject_inside_mutation() {
+        let directory = TestDirectory::new("range-mutation");
+        let path = directory.path.join("range.jsonl");
+        for mutation in ["append", "pre-root", "inside", "truncate", "replace"] {
+            fs::write(&path, b"old\nproof\n").unwrap();
+            let metadata = fs::metadata(&path).unwrap();
+            let mut hash = Sha256::new();
+            hash.update(b"proof\n");
+            let captured = range_capture(&path, &metadata, 4, 10, 1, 2, hash);
+            match mutation {
+                "append" => {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(b"later\n")
+                        .unwrap();
+                }
+                "pre-root" => fs::write(&path, b"new\nproof\n").unwrap(),
+                "inside" => fs::write(&path, b"old\nother\n").unwrap(),
+                "truncate" => fs::write(&path, b"old\npro").unwrap(),
+                "replace" => {
+                    fs::rename(&path, directory.path.join("old.jsonl")).unwrap();
+                    fs::write(&path, b"old\nproof\n").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                stabilize_range(captured, &mut ScanBudget::new(1000)).is_ok(),
+                matches!(mutation, "append" | "pre-root"),
+                "{mutation}"
+            );
+        }
+    }
+
+    /// Run with `cargo test --release -p pm-validator range_scan_benchmark -- --ignored --nocapture`.
+    /// Each mode runs in a fresh process over the same files; fixture generation is outside RSS.
+    #[test]
+    #[ignore = "explicit filesystem I/O benchmark; uses /usr/bin/time for isolated peak RSS"]
+    fn range_scan_benchmark() {
+        use std::process::Command;
+        use std::time::Instant;
+        if let Ok(directory) = std::env::var("PM_RANGE_BENCH_ROOT") {
+            let root = PathBuf::from(directory);
+            let root_id: u64 = std::env::var("PM_RANGE_BENCH_ROOT_ID")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let raw = root
+                .join(".pm-recording-v1")
+                .join(SOURCE)
+                .join("epochs")
+                .join(format!("epoch-00000000000000000001-{RUN_ID}"))
+                .join(format!("{SOURCE}.jsonl"));
+            let mut paths = evidence_paths_for_hint(&root, SOURCE, RUN_ID, &raw).unwrap();
+            let mode = std::env::var("PM_RANGE_BENCH_MODE").unwrap();
+            if mode == "byte0" {
+                paths.epoch = None;
+            }
+            let spec = ScanSpec {
+                paths,
+                run_id: RUN_ID.to_owned(),
+                raw_gap_epoch: 0,
+                raw_checkpoint: root_id,
+                journal_checkpoint: root_id,
+                root_raw_id: root_id,
+                max_raw_id: root_id,
+                root_causal_seq: root_id,
+                tail_causal_seq: root_id,
+                asset_id: ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                max_scan_bytes: u64::MAX,
+            };
+            let started = Instant::now();
+            let (scan, budget) = scan_reference_evidence_measured(spec).unwrap();
+            assert_eq!(scan.raw_records.len(), 1);
+            println!(
+                "PM_RANGE_BENCH_RESULT={}",
+                json!({"mode":mode,
+                "acquisition_bytes":budget.acquisition_bytes,"stability_reread_bytes":budget.stability_bytes,
+                "total_scan_bytes":budget.acquisition_bytes + budget.stability_bytes,
+                "wall_ms":started.elapsed().as_secs_f64() * 1000.0})
+            );
+            return;
+        }
+        let prefix = std::env::var("PM_RANGE_BENCH_PREFIX_RECORDS")
+            .ok()
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(50_000);
+        for closed in [false, true] {
+            let fixture = Fixture::managed(prefix, closed);
+            let mut totals = Vec::new();
+            for mode in ["byte0", "range"] {
+                let output = Command::new("/usr/bin/time")
+                    .arg(if cfg!(target_os = "macos") {
+                        "-l"
+                    } else {
+                        "-v"
+                    })
+                    .arg(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "evidence_io::tests::range_scan_benchmark",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("LC_ALL", "C")
+                    .env("PM_RANGE_BENCH_ROOT", &fixture._directory.path)
+                    .env("PM_RANGE_BENCH_ROOT_ID", fixture.root_id.to_string())
+                    .env("PM_RANGE_BENCH_MODE", mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let record = stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PM_RANGE_BENCH_RESULT="))
+                    .unwrap();
+                let mut record: serde_json::Value = serde_json::from_str(record).unwrap();
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                let peak: u64 = if cfg!(target_os = "macos") {
+                    stderr
+                        .lines()
+                        .find(|line| line.contains("maximum resident set size"))
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                } else {
+                    stderr
+                        .lines()
+                        .find_map(|line| {
+                            line.trim()
+                                .strip_prefix("Maximum resident set size (kbytes):")
+                        })
+                        .unwrap()
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap()
+                        * 1024
+                };
+                record["peak_rss_bytes"] = json!(peak);
+                record["lifecycle"] = json!(if closed { "closed" } else { "active" });
+                record["prefix_records"] = json!(prefix);
+                totals.push(record["total_scan_bytes"].as_u64().unwrap());
+                println!("PM_RANGE_BENCH_RESULT={record}");
+            }
+            assert!(
+                totals[1] < totals[0],
+                "range scanning must reduce charged I/O"
+            );
+        }
     }
 
     #[test]
@@ -2547,10 +3446,131 @@ mod tests {
             fs::metadata(&fixture.paths.raw_base).unwrap().len(),
             original_len
         );
+        // Model a corrupt file that already existed when this proof acquired its metadata:
+        // the original manifest hash must still force a complete EOF validation.
+        fixture
+            .paths
+            .closed_files
+            .as_mut()
+            .unwrap()
+            .get_mut(&fixture.paths.raw_base)
+            .unwrap()
+            .fingerprint =
+            ClosedFileFingerprint::capture(&fs::metadata(&fixture.paths.raw_base).unwrap())
+                .unwrap();
 
         let error = scan_reference_evidence(fixture.spec(u64::MAX)).unwrap_err();
         assert_eq!(error.code, ReferenceForkRuntimeErrorCode::InvalidRecording);
         assert!(error.detail.contains("SHA-256"));
+    }
+
+    #[test]
+    fn closed_range_fence_rejects_outside_mutations_between_acquisition_phases() {
+        for phase in ["before-reread", "after-reread"] {
+            for location in ["pre-root", "after-checkpoint"] {
+                let mut fixture = if location == "pre-root" {
+                    Fixture::managed(17, true)
+                } else {
+                    Fixture::new()
+                };
+                if location == "after-checkpoint" {
+                    append_json_line(&fixture.paths.raw_base, br#"{"padding":"aaaa"}"#);
+                    fixture.bind_closed_files();
+                }
+                let spec = fixture.spec(u64::MAX);
+                let mut budget = ScanBudget::new(u64::MAX);
+                let journal = scan_journal(&spec, &mut budget).unwrap();
+                let (path, capture) = if location == "pre-root" {
+                    (fixture.paths.journal.clone(), journal.prefix)
+                } else {
+                    let mut raw =
+                        scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)
+                            .unwrap();
+                    (
+                        fixture.paths.raw_base.clone(),
+                        raw.raw.prefixes.remove(&0).unwrap(),
+                    )
+                };
+                let capture = if phase == "after-reread" {
+                    stabilize_range(capture, &mut budget).unwrap();
+                    None
+                } else {
+                    Some(capture)
+                };
+                overwrite_same_length(
+                    &path,
+                    if location == "pre-root" {
+                        b"unrelated"
+                    } else {
+                        b"aaaa"
+                    },
+                );
+                if let Some(capture) = capture {
+                    assert_eq!(
+                        stabilize_range(capture, &mut budget).unwrap_err().code,
+                        ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+                        "{phase}/{location}"
+                    );
+                }
+                assert_eq!(
+                    recheck_epoch(&spec.paths).unwrap_err().code,
+                    ReferenceForkRuntimeErrorCode::FilePrefixChanged,
+                    "{phase}/{location}"
+                );
+            }
+        }
+        // The same pre-root change remains outside an active range's proof contract.
+        let fixture = Fixture::managed(17, false);
+        let mut budget = ScanBudget::new(u64::MAX);
+        let journal = scan_journal(&fixture.spec(u64::MAX), &mut budget).unwrap();
+        overwrite_same_length(&fixture.paths.journal, b"unrelated");
+        stabilize_range(journal.prefix, &mut budget).unwrap();
+        recheck_epoch(&fixture.paths).unwrap();
+    }
+
+    #[test]
+    fn closed_full_hash_fence_cannot_capture_a_mutation_after_consuming_old_bytes() {
+        let mut fixture = Fixture::new();
+        fixture.bind_closed_files();
+        let spec = fixture.spec(u64::MAX);
+        let path = &fixture.paths.raw_base;
+        let (file, metadata) = open_evidence_file(path).unwrap();
+        let mut reader = BufReader::new(file);
+        let mut scan = closed_file_scan(&spec, path, &metadata).unwrap().unwrap();
+        let bytes = read_line(&mut reader, &mut ScanBudget::new(u64::MAX), path).unwrap();
+        scan.update(path, &bytes).unwrap();
+        overwrite_same_length(path, ASSET.as_bytes());
+        assert_eq!(
+            scan.finish(&mut reader, &mut ScanBudget::new(u64::MAX), path, &metadata)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged
+        );
+        // ctime participates independently, including when an external writer restores mtime.
+        let metadata = fs::metadata(path).unwrap();
+        let mut fingerprint = ClosedFileFingerprint::capture(&metadata).unwrap();
+        fingerprint.change_times[3] ^= 1;
+        assert_eq!(
+            fingerprint.check(&metadata, path).unwrap_err().code,
+            ReferenceForkRuntimeErrorCode::FilePrefixChanged
+        );
+    }
+
+    fn overwrite_same_length(path: &Path, marker: &[u8]) {
+        let bytes = fs::read(path).unwrap();
+        let offset = bytes
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .unwrap();
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(offset as u64)).unwrap();
+        file.write_all(&vec![b'x'; marker.len()]).unwrap();
+        // Force a known distinct mtime; no sleep or filesystem-clock-resolution race.
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+        assert_eq!(file.metadata().unwrap().len(), bytes.len() as u64);
     }
 
     #[test]
@@ -2596,8 +3616,8 @@ mod tests {
             .unwrap()
             .write_all(b"two\n")
             .unwrap();
-        let witness = stabilize_prefix(append_capture, &mut ScanBudget::new(1024)).unwrap();
-        assert_eq!(witness.captured_prefix_len, 4);
+        let witness = stabilize_range(append_capture, &mut ScanBudget::new(1024)).unwrap();
+        assert_eq!(witness.range_end_exclusive, 4);
         assert_eq!(witness.second_file_len, 8);
 
         let truncate_capture = capture_entire_file(&path);
@@ -2609,7 +3629,7 @@ mod tests {
             .write_all(b"x")
             .unwrap();
         assert_eq!(
-            stabilize_prefix(truncate_capture, &mut ScanBudget::new(1024))
+            stabilize_range(truncate_capture, &mut ScanBudget::new(1024))
                 .unwrap_err()
                 .code,
             ReferenceForkRuntimeErrorCode::FilePrefixChanged
@@ -2620,7 +3640,7 @@ mod tests {
         fs::rename(&path, directory.path.join("evidence.old")).unwrap();
         fs::write(&path, b"same\n").unwrap();
         assert_eq!(
-            stabilize_prefix(replace_capture, &mut ScanBudget::new(1024))
+            stabilize_range(replace_capture, &mut ScanBudget::new(1024))
                 .unwrap_err()
                 .code,
             ReferenceForkRuntimeErrorCode::FilePrefixChanged
@@ -2831,18 +3851,28 @@ mod tests {
         );
     }
 
-    fn capture_entire_file(path: &Path) -> PrefixCapture {
+    fn capture_entire_file(path: &Path) -> RangeCapture {
         let bytes = fs::read(path).unwrap();
         let metadata = fs::metadata(path).unwrap();
-        let mut hasher = Sha1::new();
+        let mut hasher = Sha256::new();
         hasher.update(&bytes);
-        prefix_capture(path, &metadata, bytes.len() as u64, 1, hasher)
+        range_capture(
+            path,
+            &metadata,
+            0,
+            bytes.len() as u64,
+            bytes.iter().filter(|byte| **byte == b'\n').count() as u64,
+            1,
+            hasher,
+        )
     }
 
     struct Fixture {
         _directory: TestDirectory,
         paths: EvidencePaths,
         raw_checkpoint: u64,
+        root_id: u64,
+        _lease: Option<File>,
     }
 
     impl Fixture {
@@ -2914,7 +3944,119 @@ mod tests {
                 _directory: directory,
                 paths,
                 raw_checkpoint: 1,
+                root_id: 1,
+                _lease: None,
             }
+        }
+
+        fn managed(prefix_records: u64, closed: bool) -> Self {
+            use std::io::BufWriter;
+            let mut fixture = Self::new();
+            let root_id = prefix_records + 1;
+            let mut raw: RecordingLine =
+                serde_json::from_slice(&fs::read(&fixture.paths.raw_base).unwrap()).unwrap();
+            let mut index: RawIndexRecord =
+                serde_json::from_slice(&fs::read(&fixture.paths.raw_index).unwrap()).unwrap();
+            let mut journal: ReferenceJournalRecord =
+                serde_json::from_slice(&fs::read(&fixture.paths.journal).unwrap()).unwrap();
+            let source_root = fixture
+                ._directory
+                .path
+                .join(".pm-recording-v1")
+                .join(SOURCE);
+            let epoch_name = format!("epoch-00000000000000000001-{RUN_ID}");
+            let epoch_dir = source_root.join("epochs").join(&epoch_name);
+            let manifests = source_root.join("manifests");
+            fs::create_dir_all(&epoch_dir).unwrap();
+            fs::create_dir_all(&manifests).unwrap();
+            let start_path = manifests.join("epoch-00000000000000000001.started.json");
+            let started = json!({"schema_version":1,"kind":"epoch_started","source":SOURCE,
+                "epoch":1,"run_id":RUN_ID,"started_at_ms":1,"epoch_dir":format!("epochs/{epoch_name}")});
+            fs::write(&start_path, serde_json::to_vec(&started).unwrap()).unwrap();
+            let lease = File::open(&start_path).unwrap();
+            lease.lock().unwrap();
+            let paths = legacy_evidence_paths(&epoch_dir, SOURCE);
+            let mut raw_files = vec![BufWriter::new(File::create(&paths.raw_base).unwrap())];
+            if root_id > 3 {
+                raw_files.push(BufWriter::new(
+                    File::create(raw_segment_path(&paths.raw_base, 1).unwrap()).unwrap(),
+                ));
+            }
+            let mut index_file = BufWriter::new(File::create(&paths.raw_index).unwrap());
+            let mut journal_file = BufWriter::new(File::create(&paths.journal).unwrap());
+            for id in 1..=root_id {
+                let segment = u64::from(root_id > 3 && id >= root_id - 2);
+                raw.payload["asset_id"] = json!(if id == root_id { ASSET } else { "unrelated" });
+                let raw_json = serde_json::to_vec(&raw).unwrap();
+                raw_files[segment as usize].write_all(&raw_json).unwrap();
+                raw_files[segment as usize].write_all(b"\n").unwrap();
+                index.raw_record_id = id;
+                index.segment = segment;
+                index.line = if segment == 1 {
+                    id - (root_id - 2) + 1
+                } else {
+                    id
+                };
+                index.raw_sha1 = crate::reference_raw_sha1(&raw_json);
+                serde_json::to_writer(&mut index_file, &index).unwrap();
+                index_file.write_all(b"\n").unwrap();
+                journal.causal_seq = id;
+                journal.asset_id = if id == root_id { ASSET } else { "unrelated" }.to_owned();
+                if let Some(crate::ReferenceCausalContext::Ws(context)) = &mut journal.context {
+                    context.raw.raw_record_id = id;
+                }
+                serde_json::to_writer(&mut journal_file, &journal).unwrap();
+                journal_file.write_all(b"\n").unwrap();
+            }
+            for file in &mut raw_files {
+                file.flush().unwrap();
+            }
+            index_file.flush().unwrap();
+            journal_file.flush().unwrap();
+            fixture.paths = paths;
+            fixture.raw_checkpoint = root_id;
+            fixture.root_id = root_id;
+            fixture._lease = Some(lease);
+            if closed {
+                let files = std::iter::once((&fixture.paths.raw_index, "raw_index", None))
+                    .chain(std::iter::once((
+                        &fixture.paths.journal,
+                        "reference_journal",
+                        None,
+                    )))
+                    .map(|(path, kind, segment)| file_manifest(path, kind, segment))
+                    .chain((0..raw_files.len()).map(|segment| {
+                        file_manifest(
+                            &raw_segment_path(&fixture.paths.raw_base, segment as u64).unwrap(),
+                            "raw_segment",
+                            Some(segment),
+                        )
+                    }))
+                    .collect::<Vec<_>>();
+                let total: u64 = files
+                    .iter()
+                    .map(|file| file["bytes"].as_u64().unwrap())
+                    .sum();
+                let mut manifest = started;
+                manifest["kind"] = json!("epoch_closed");
+                manifest["closed_at_ms"] = json!(2);
+                manifest["total_bytes"] = json!(total);
+                manifest["files"] = json!(files);
+                fs::write(
+                    manifests.join("epoch-00000000000000000001.closed.json"),
+                    serde_json::to_vec(&manifest).unwrap(),
+                )
+                .unwrap();
+                fixture._lease.take();
+            }
+            fixture.paths = evidence_paths_for_hint(
+                &fixture._directory.path,
+                SOURCE,
+                RUN_ID,
+                &fixture.paths.raw_base,
+            )
+            .unwrap();
+            fixture
         }
 
         fn with_unjournaled_target() -> Self {
@@ -2969,11 +4111,11 @@ mod tests {
                 run_id: RUN_ID.to_owned(),
                 raw_gap_epoch: 0,
                 raw_checkpoint: self.raw_checkpoint,
-                journal_checkpoint: 1,
-                root_raw_id: 1,
-                max_raw_id: 1,
-                root_causal_seq: 1,
-                tail_causal_seq: 1,
+                journal_checkpoint: self.root_id,
+                root_raw_id: self.root_id,
+                max_raw_id: self.root_id,
+                root_causal_seq: self.root_id,
+                tail_causal_seq: self.root_id,
                 asset_id: ASSET.to_owned(),
                 condition_id: CONDITION.to_owned(),
                 max_scan_bytes,
@@ -2993,11 +4135,28 @@ mod tests {
                     ClosedEpochFileExpectation {
                         bytes: u64::try_from(bytes.len()).unwrap(),
                         sha256: sha256_hex(&bytes),
+                        fingerprint: ClosedFileFingerprint::capture(&fs::metadata(path).unwrap())
+                            .unwrap(),
                     },
                 );
             }
             self.paths.closed_files = Some(files);
         }
+    }
+
+    fn file_manifest(path: &Path, kind: &str, segment: Option<usize>) -> serde_json::Value {
+        let mut file = File::open(path).unwrap();
+        let mut hasher = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        json!({"kind":kind,"relative_path":path.file_name().unwrap().to_str().unwrap(),
+            "segment":segment,"bytes":file.metadata().unwrap().len(),"sha256":format!("{:x}",hasher.finalize())})
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {

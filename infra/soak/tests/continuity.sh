@@ -3,6 +3,7 @@ set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pm-soak-continuity.XXXXXX")
+TEST_TMP=$(cd "$TEST_TMP" && pwd -P)
 trap 'rm -rf "$TEST_TMP"' EXIT
 export SOAK_TEST_ROOT="$TEST_TMP"
 
@@ -60,7 +61,7 @@ jq -cn \
 jq -cn \
     --arg run_id "1784901161061-33098" \
     --argjson generated_at_ms "$NOW_MS" \
-    '{record_type: "reference_fork_summary", schema_version: 4,
+    '{record_type: "reference_fork_summary", schema_version: 5,
       report_kind: "PERIODIC", run_id: $run_id,
       started_at_ms: 1784901161061,
       generated_at_ms: $generated_at_ms,
@@ -260,7 +261,7 @@ write_reference_evidence_files() {
 }
 
 prefix_witness_json() {
-    python3 - "$1" <<'PY'
+    python3 - "$1" "${2:-1}" <<'PY'
 import hashlib
 import json
 import os
@@ -270,18 +271,22 @@ path = sys.argv[1]
 with open(path, "rb") as source:
     data = source.read()
 metadata = os.stat(path)
-digest = hashlib.sha1(data).hexdigest()
+start_line = int(sys.argv[2])
+start = sum(len(line) for line in data.splitlines(keepends=True)[:start_line - 1])
+digest = hashlib.sha256(data[start:]).hexdigest()
 print(json.dumps({
     "first_device": metadata.st_dev,
     "first_inode": metadata.st_ino,
     "second_device": metadata.st_dev,
     "second_inode": metadata.st_ino,
-    "captured_prefix_len": len(data),
+    "range_start": start,
+    "raw_start_line": start_line if os.path.basename(path).startswith("crypto-hourly.jsonl") and ".index." not in path else 0,
+    "range_end_exclusive": len(data),
     "first_file_len": len(data),
     "second_file_len": len(data),
-    "captured_prefix_records": data.count(b"\n"),
-    "first_prefix_sha1": digest,
-    "second_prefix_sha1": digest,
+    "range_records": data[start:].count(b"\n"),
+    "first_range_sha256": digest,
+    "second_range_sha256": digest,
 }, separators=(",", ":")))
 PY
 }
@@ -298,7 +303,7 @@ write_reconciled_reference_fork_fixture() {
     write_reference_evidence_files
     raw_prefix=$(prefix_witness_json "$REFERENCE_RAW_FILE")
     index_prefix=$(prefix_witness_json "$REFERENCE_INDEX_FILE")
-    journal_prefix=$(prefix_witness_json "$REFERENCE_JOURNAL_FILE")
+    journal_range=$(prefix_witness_json "$REFERENCE_JOURNAL_FILE")
     jq -cn \
         --arg run_id "1784901161061-33098" \
         --argjson checked_at_ms "$drift_checked_at_ms" \
@@ -362,7 +367,7 @@ write_reconciled_reference_fork_fixture() {
         --argjson checked_at_ms "$drift_checked_at_ms" \
         --argjson candidate_snapshot_published_at_ms "$candidate_snapshot_published_at_ms" \
         --argjson created_at_ms "$((NOW_MS - 3500))" \
-        '{record_type: "reference_fork_candidate", schema_version: 4,
+        '{record_type: "reference_fork_candidate", schema_version: 5,
           run_id: $run_id, candidate_id: ($run_id + ":reference-fork-candidate:1"),
           created_at_ms: $created_at_ms, original_event_id: ($run_id + ":1"),
           original_sequence: 1, original_round: 1, asset_id: "asset-a",
@@ -417,9 +422,9 @@ write_reconciled_reference_fork_fixture() {
         --argjson evidence_verified_at_ms "$evidence_verified_at_ms" \
         --argjson raw_prefix "$raw_prefix" \
         --argjson index_prefix "$index_prefix" \
-        --argjson journal_prefix "$journal_prefix" \
+        --argjson journal_range "$journal_range" \
         --argjson candidate_snapshot_published_at_ms "$candidate_snapshot_published_at_ms" \
-        '{record_type: "reference_fork_reconciliation", schema_version: 4,
+        '{record_type: "reference_fork_reconciliation", schema_version: 5,
           run_id: $run_id,
           reconciliation_id: ($run_id + ":reference-fork-reconciliation:2"),
           candidate_id: ($run_id + ":reference-fork-candidate:1"),
@@ -480,7 +485,7 @@ write_reconciled_reference_fork_fixture() {
                     last_trade_price: "0.5"
                   },
                   evidence_manifest: {
-                    schema_version: 2, source: "crypto-hourly",
+                    schema_version: 3, epoch_scoped: false, source: "crypto-hourly",
                     verified_at_ms: $evidence_verified_at_ms,
                     gate_freshness_ms: 90000,
                     gate_first_read_at_ms: ($gate_first_published_at_ms + 50),
@@ -575,13 +580,15 @@ write_reconciled_reference_fork_fixture() {
                       }
                     },
                     asset_second: null,
-                    raw_index_prefix: $index_prefix,
-                    journal_prefix: $journal_prefix,
-                    raw_segment_prefixes: {"0": $raw_prefix},
+                    raw_index_range: $index_prefix,
+                    journal_range: $journal_range,
+                    raw_segment_ranges: {"0": $raw_prefix},
+                    raw_index_scanned_from: 1,
                     raw_index_scanned_through: 3,
                     raw_index_sequence_complete: true,
                     raw_index_retained_mapping_records: 3,
                     raw_index_retained_target_records: 3,
+                    journal_scanned_from: 1,
                     journal_scanned_through: 3,
                     journal_sequence_complete: true,
                     journal_retained_target_records: 3
@@ -591,7 +598,7 @@ write_reconciled_reference_fork_fixture() {
     jq -cn \
         --arg run_id "1784901161061-33098" \
         --argjson generated_at_ms "$NOW_MS" \
-        '{record_type: "reference_fork_summary", schema_version: 4,
+        '{record_type: "reference_fork_summary", schema_version: 5,
           report_kind: "PERIODIC", run_id: $run_id,
           started_at_ms: 1784901161061, generated_at_ms: $generated_at_ms,
           raw_summary_generated_at_ms: $generated_at_ms,
@@ -619,6 +626,91 @@ grep -q '^DRIFT=1$' "$VERDICT_FILE"
 grep -q 'CONTENT_MISMATCH=1' "$VERDICT_FILE"
 grep -q 'effective_drift=0' "$VERDICT_FILE"
 grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+
+
+# Range schema must never infer omitted coordinates or silently accept the v4 prefix contract.
+RANGE_BASE_REFERENCE_FILE="$TEST_TMP/range-base-reference.jsonl"
+cp "$REFERENCE_FILE" "$RANGE_BASE_REFERENCE_FILE"
+for mutation in \
+    '.schema_version = 4' \
+    'if .proof then .proof.evidence_manifest.raw_index_range.range_end_exclusive = 1 else . end' \
+    'if .proof then .proof.evidence_manifest.raw_segment_ranges["0"].range_start = 1 | .proof.evidence_manifest.raw_segment_ranges["0"].raw_start_line = 2 else . end' \
+    'if .proof then .proof.evidence_manifest.schema_version = 2 else . end' \
+    'if .proof then del(.proof.evidence_manifest.epoch_scoped) else . end' \
+    'if .proof then del(.proof.evidence_manifest.raw_index_scanned_from) else . end' \
+    'if .proof then .proof.evidence_manifest.journal_scanned_from = 0 else . end' \
+    'if .proof then .proof.evidence_manifest.raw_index_range.range_start = .proof.evidence_manifest.raw_index_range.range_end_exclusive else . end' \
+    'if .proof then .proof.evidence_manifest.raw_segment_ranges["0"].raw_start_line = 0 else . end'; do
+    jq -c "$mutation" "$RANGE_BASE_REFERENCE_FILE" > "$REFERENCE_FILE"
+    run_verdict
+    grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+done
+
+# A managed range beginning at the second physical line is independently rehashed by both
+# input_witness and the proof parser. The complete legacy fixture is restored afterward.
+LEGACY_REFERENCE_EVIDENCE_DIR=$REFERENCE_EVIDENCE_DIR
+REFERENCE_EVIDENCE_DIR="$TEST_TMP/range-evidence/.pm-recording-v1/crypto-hourly/epochs/epoch-00000000000000000001-producer-a"
+REFERENCE_EVIDENCE_DIR=$(python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$REFERENCE_EVIDENCE_DIR")
+REFERENCE_RAW_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl"
+REFERENCE_INDEX_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl.index.jsonl"
+REFERENCE_JOURNAL_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.reference-journal-v1.jsonl"
+write_reconciled_reference_fork_fixture
+raw_range=$(prefix_witness_json "$REFERENCE_RAW_FILE" 2)
+index_range=$(prefix_witness_json "$REFERENCE_INDEX_FILE" 2)
+journal_range=$(prefix_witness_json "$REFERENCE_JOURNAL_FILE" 2)
+jq -c --argjson raw "$raw_range" --argjson index "$index_range" --argjson journal "$journal_range" '
+    if .record_type == "reference_fork_candidate" then
+        .reference_root_causal_seq = 2 | .inspection.view_reference_root_causal_seq = 2
+    elif .proof then
+        .proof.root_causal_seq = 2 | .proof.root_raw_record_id = 2 |
+        .proof.evidence_manifest |= (
+            .epoch_scoped = true | .raw_index_scanned_from = 2 | .journal_scanned_from = 2 |
+            .raw_index_range = $index | .journal_range = $journal | .raw_segment_ranges = {"0": $raw} |
+            .raw_index_retained_mapping_records = 2 | .raw_index_retained_target_records = 2 |
+            .journal_retained_target_records = 2 |
+            .asset_first.retired_archive.root_causal_seq = 2 |
+            .asset_first.evidence.lineage.root_causal_seq = 2 |
+            .asset_first.evidence.lineage.root_raw_record_id = 2 |
+            .asset_second = .asset_first)
+    else . end' "$REFERENCE_FILE" > "$RANGE_BASE_REFERENCE_FILE"
+cp "$RANGE_BASE_REFERENCE_FILE" "$REFERENCE_FILE"
+run_verdict
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+printf '{"appended":true}\n' >> "$REFERENCE_RAW_FILE"
+run_verdict
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+python3 - "$REFERENCE_RAW_FILE" <<'PYRANGE'
+import sys
+with open(sys.argv[1], "r+b") as source:
+    data = source.read()
+    source.seek(0)
+    source.write(data.replace(b'"raw":2', b'"raw":9'))
+PYRANGE
+run_verdict
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+# Earlier raw segments are sealed at EOF once a following segment is part of the proof.
+write_reference_evidence_files
+printf '{"next":1}\n' > "$REFERENCE_RAW_FILE.000001"
+next_range=$(prefix_witness_json "$REFERENCE_RAW_FILE.000001")
+jq -c --argjson next "$next_range" 'if .proof then .proof.evidence_manifest.raw_segment_ranges["1"] = $next else . end' \
+    "$RANGE_BASE_REFERENCE_FILE" > "$REFERENCE_FILE"
+run_verdict
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+printf '{"unjournaled":true}\n' >> "$REFERENCE_RAW_FILE"
+run_verdict
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+write_reference_evidence_files
+mv "$REFERENCE_EVIDENCE_DIR" "$REFERENCE_EVIDENCE_DIR.moved"
+ln -s "$REFERENCE_EVIDENCE_DIR.moved" "$REFERENCE_EVIDENCE_DIR"
+run_verdict
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+rm "$REFERENCE_EVIDENCE_DIR"
+mv "$REFERENCE_EVIDENCE_DIR.moved" "$REFERENCE_EVIDENCE_DIR"
+REFERENCE_EVIDENCE_DIR=$LEGACY_REFERENCE_EVIDENCE_DIR
+REFERENCE_RAW_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl"
+REFERENCE_INDEX_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl.index.jsonl"
+REFERENCE_JOURNAL_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.reference-journal-v1.jsonl"
+write_reconciled_reference_fork_fixture
 
 write_expired_reference_fixture() {
     source_file=$1
@@ -903,7 +995,7 @@ run_verdict SOAK_REFERENCE_FORK_FILE="$SCHEMA_V3_REFERENCE_FILE"
 assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
 
 FLOAT_SCHEMA_REFERENCE_FILE="$TEST_TMP/float-schema-reference-fork.jsonl"
-sed 's/"schema_version":4/"schema_version":4.0/g' \
+sed 's/"schema_version":5/"schema_version":5.0/g' \
   "$REFERENCE_FILE" > "$FLOAT_SCHEMA_REFERENCE_FILE"
 run_verdict SOAK_REFERENCE_FORK_FILE="$FLOAT_SCHEMA_REFERENCE_FILE"
 assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
@@ -1002,9 +1094,9 @@ assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
 TAMPERED_PREFIX_HASH_FILE="$TEST_TMP/tampered-prefix-hash-reference-fork.jsonl"
 jq -c \
     'if .record_type == "reference_fork_reconciliation" then
-       .proof.evidence_manifest.raw_index_prefix.first_prefix_sha1 =
+       .proof.evidence_manifest.raw_index_range.first_range_sha256 =
          "0000000000000000000000000000000000000000"
-       | .proof.evidence_manifest.raw_index_prefix.second_prefix_sha1 =
+       | .proof.evidence_manifest.raw_index_range.second_range_sha256 =
          "0000000000000000000000000000000000000000"
      else . end' "$REFERENCE_FILE" > "$TAMPERED_PREFIX_HASH_FILE"
 run_verdict SOAK_REFERENCE_FORK_FILE="$TAMPERED_PREFIX_HASH_FILE"

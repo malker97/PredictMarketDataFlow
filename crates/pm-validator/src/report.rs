@@ -961,16 +961,6 @@ fn reference_evidence_manifest_matches(
     ) else {
         return false;
     };
-    let prefix_valid = |prefix: &crate::model::ReferenceForkPrefixWitness| {
-        prefix.first_device == prefix.second_device
-            && prefix.first_inode == prefix.second_inode
-            && prefix.captured_prefix_len > 0
-            && prefix.captured_prefix_records > 0
-            && prefix.first_file_len >= prefix.captured_prefix_len
-            && prefix.second_file_len >= prefix.captured_prefix_len
-            && valid_sha1_hex(&prefix.first_prefix_sha1)
-            && prefix.first_prefix_sha1 == prefix.second_prefix_sha1
-    };
     let state_verified = |state: &crate::reconciliation::ReferenceBookState,
                           timestamp: Option<&str>,
                           hash: Option<&str>| {
@@ -1012,7 +1002,12 @@ fn reference_evidence_manifest_matches(
             .source
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    manifest.schema_version == 2
+    manifest.schema_version == 3
+        && (!manifest.epoch_scoped
+            || crate::reconciliation::managed_epoch_path(
+                &raw.base_path,
+                &proof.producer_instance_id,
+            ))
         && source_valid
         && manifest.gate_freshness_ms > 0
         && manifest.gate_first_read_at_ms >= gate_first.published_at_ms
@@ -1130,21 +1125,29 @@ fn reference_evidence_manifest_matches(
         && manifest.raw_index_retained_target_records > 0
         && manifest.journal_retained_target_records > 0
         && manifest.raw_index_retained_target_records <= manifest.raw_index_retained_mapping_records
-        && manifest.raw_index_retained_mapping_records <= manifest.raw_index_scanned_through
-        && manifest.journal_retained_target_records <= manifest.journal_scanned_through
-        && manifest.raw_index_prefix.captured_prefix_records >= manifest.raw_index_scanned_through
-        && manifest.journal_prefix.captured_prefix_records >= manifest.journal_scanned_through
-        && prefix_valid(&manifest.raw_index_prefix)
-        && prefix_valid(&manifest.journal_prefix)
-        && !manifest.raw_segment_prefixes.is_empty()
-        && manifest.raw_segment_prefixes.values().all(prefix_valid)
-}
-
-fn valid_sha1_hex(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        && manifest.raw_index_retained_mapping_records
+            <= manifest
+                .raw_index_scanned_through
+                .saturating_sub(manifest.raw_index_scanned_from)
+                .saturating_add(1)
+        && manifest.journal_retained_target_records
+            <= manifest
+                .journal_scanned_through
+                .saturating_sub(manifest.journal_scanned_from)
+                .saturating_add(1)
+        && manifest.raw_index_range.covers_sequence(
+            manifest.raw_index_scanned_from,
+            manifest.raw_index_scanned_through,
+            proof.root_raw_record_id,
+            manifest.epoch_scoped,
+        )
+        && manifest.journal_range.covers_sequence(
+            manifest.journal_scanned_from,
+            manifest.journal_scanned_through,
+            proof.root_causal_seq,
+            manifest.epoch_scoped,
+        )
+        && crate::model::raw_ranges_valid(&manifest.raw_segment_ranges, manifest.epoch_scoped)
 }
 
 fn valid_sha256_hex(value: &str) -> bool {
@@ -1238,7 +1241,7 @@ mod tests {
     use super::*;
     use crate::model::{
         BookDiff, ExpiredAuthorizedPrefixWitness, HashComparison, ReferenceForkChainWitness,
-        ReferenceForkClassification, ReferenceForkEvidenceManifest, ReferenceForkPrefixWitness,
+        ReferenceForkClassification, ReferenceForkEvidenceManifest, ReferenceForkRangeWitness,
         ReferenceForkReplayCandidateState, Severity, SourceError, StateContinuity,
         VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
     };
@@ -1507,20 +1510,23 @@ mod tests {
             raw_gap_epoch: Some(0),
             writers_healthy: Some(true),
         };
-        let prefix = ReferenceForkPrefixWitness {
+        let prefix = ReferenceForkRangeWitness {
+            range_start: 0,
+            raw_start_line: 0,
             first_device: 1,
             first_inode: 2,
             second_device: 1,
             second_inode: 2,
-            captured_prefix_len: 100,
+            range_end_exclusive: 100,
             first_file_len: 100,
             second_file_len: 100,
-            captured_prefix_records: 23,
-            first_prefix_sha1: "1111111111111111111111111111111111111111".to_owned(),
-            second_prefix_sha1: "1111111111111111111111111111111111111111".to_owned(),
+            range_records: 23,
+            first_range_sha256: "1".repeat(64),
+            second_range_sha256: "1".repeat(64),
         };
         let evidence_manifest = ReferenceForkEvidenceManifest {
-            schema_version: 2,
+            schema_version: 3,
+            epoch_scoped: false,
             source: "crypto-hourly".to_owned(),
             verified_at_ms: 3_004,
             gate_freshness_ms: 90_000,
@@ -1530,16 +1536,24 @@ mod tests {
             gate_second: serde_json::to_value(&gate).expect("gate serializes"),
             asset_first: serde_json::to_value(&asset).expect("asset serializes"),
             asset_second: serde_json::to_value(&asset).expect("asset serializes"),
-            raw_index_prefix: prefix.clone(),
-            journal_prefix: ReferenceForkPrefixWitness {
-                captured_prefix_records: 12,
+            raw_index_range: prefix.clone(),
+            journal_range: ReferenceForkRangeWitness {
+                range_records: 12,
                 ..prefix.clone()
             },
-            raw_segment_prefixes: BTreeMap::from([(0, prefix)]),
+            raw_segment_ranges: BTreeMap::from([(
+                0,
+                ReferenceForkRangeWitness {
+                    raw_start_line: 1,
+                    ..prefix
+                },
+            )]),
+            raw_index_scanned_from: 1,
             raw_index_scanned_through: 23,
             raw_index_sequence_complete: true,
             raw_index_retained_mapping_records: 3,
             raw_index_retained_target_records: 2,
+            journal_scanned_from: 1,
             journal_scanned_through: 12,
             journal_sequence_complete: true,
             journal_retained_target_records: 3,
@@ -1734,7 +1748,7 @@ mod tests {
         assert_reference_proof_rejected(fence);
 
         let mut prefix = reference_fork_proof();
-        prefix.evidence_manifest.raw_index_prefix.first_prefix_sha1 =
+        prefix.evidence_manifest.raw_index_range.first_range_sha256 =
             "2222222222222222222222222222222222222222".to_owned();
         assert_reference_proof_rejected(prefix);
 
@@ -1752,6 +1766,95 @@ mod tests {
         let mut read_time = reference_fork_proof();
         read_time.evidence_manifest.gate_first_read_at_ms = 0;
         assert_reference_proof_rejected(read_time);
+    }
+
+    #[test]
+    fn range_manifest_versions_fields_and_coordinates_fail_closed() {
+        for mutation in [
+            "old-schema",
+            "scope",
+            "from",
+            "empty",
+            "records",
+            "hash",
+            "raw-line",
+            "index-line",
+            "impossible-record-count",
+            "legacy-raw-seek",
+            "unsealed-intermediate-segment",
+        ] {
+            let mut proof = reference_fork_proof();
+            let manifest = &mut proof.evidence_manifest;
+            match mutation {
+                "old-schema" => manifest.schema_version = 2,
+                "scope" => manifest.epoch_scoped = true,
+                "from" => manifest.raw_index_scanned_from = 2,
+                "empty" => {
+                    manifest.raw_index_range.range_start =
+                        manifest.raw_index_range.range_end_exclusive
+                }
+                "records" => manifest.journal_range.range_records = 1,
+                "hash" => {
+                    manifest.raw_index_range.first_range_sha256 = "a".repeat(40);
+                    manifest.raw_index_range.second_range_sha256 = "a".repeat(40);
+                }
+                "raw-line" => {
+                    manifest
+                        .raw_segment_ranges
+                        .get_mut(&0)
+                        .unwrap()
+                        .raw_start_line = 0
+                }
+                "index-line" => manifest.raw_index_range.raw_start_line = 1,
+                "impossible-record-count" => manifest.raw_index_range.range_end_exclusive = 1,
+                "legacy-raw-seek" => {
+                    let range = manifest.raw_segment_ranges.get_mut(&0).unwrap();
+                    range.range_start = 1;
+                    range.raw_start_line = 2;
+                }
+                "unsealed-intermediate-segment" => {
+                    let mut raw = manifest.raw_segment_ranges[&0].clone();
+                    manifest.raw_segment_ranges.insert(1, raw.clone());
+                    raw.first_file_len += 1;
+                    raw.second_file_len += 1;
+                    manifest.raw_segment_ranges.insert(0, raw);
+                }
+                _ => unreachable!(),
+            }
+            assert_reference_proof_rejected(proof);
+        }
+        for field in [
+            "epoch_scoped",
+            "raw_index_scanned_from",
+            "journal_scanned_from",
+        ] {
+            let mut proof = serde_json::to_value(reference_fork_proof()).unwrap();
+            proof["evidence_manifest"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                serde_json::from_value::<ReferenceForkProof>(proof).is_err(),
+                "{field}"
+            );
+        }
+        for field in [
+            "range_start",
+            "range_end_exclusive",
+            "range_records",
+            "raw_start_line",
+            "first_range_sha256",
+        ] {
+            let mut proof = serde_json::to_value(reference_fork_proof()).unwrap();
+            proof["evidence_manifest"]["raw_index_range"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                serde_json::from_value::<ReferenceForkProof>(proof).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

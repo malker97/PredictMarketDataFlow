@@ -9,7 +9,7 @@ use serde_json::Value;
 pub const VIEW_SCHEMA_VERSION: u8 = 2;
 
 /// Append-only reference-fork report schema emitted beside strict validation records.
-pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 4;
+pub const REFERENCE_FORK_SCHEMA_VERSION: u8 = 5;
 
 /// Synchronization state carried by the Redis top document.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -304,27 +304,95 @@ pub struct ReferenceForkCandidate {
     pub inspection: ValidationInspection,
 }
 
-/// Stable-prefix coordinates retained so an offline auditor can re-hash the exact bytes used by
-/// a reconciliation proof. Appends beyond `captured_prefix_len` remain allowed.
+/// Exact JSONL byte range used by a proof. Later appends are outside this witness.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct ReferenceForkPrefixWitness {
+#[serde(deny_unknown_fields)]
+pub struct ReferenceForkRangeWitness {
     pub first_device: u64,
     pub first_inode: u64,
     pub second_device: u64,
     pub second_inode: u64,
-    pub captured_prefix_len: u64,
+    pub range_start: u64,
+    pub range_end_exclusive: u64,
     pub first_file_len: u64,
     pub second_file_len: u64,
-    pub captured_prefix_records: u64,
-    pub first_prefix_sha1: String,
-    pub second_prefix_sha1: String,
+    pub range_records: u64,
+    /// First physical line for raw segments; zero for logical index/journal ranges.
+    pub raw_start_line: u64,
+    pub first_range_sha256: String,
+    pub second_range_sha256: String,
 }
 
-/// Bounded, append-only manifest of the mutable Redis fences and immutable file prefixes that
+impl ReferenceForkRangeWitness {
+    pub(crate) fn valid_raw(&self) -> bool {
+        self.valid()
+            && self.raw_start_line > 0
+            && (self.range_start == 0) == (self.raw_start_line == 1)
+            && self
+                .raw_start_line
+                .checked_add(self.range_records - 1)
+                .is_some()
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.first_device == self.second_device
+            && self.first_inode == self.second_inode
+            && self.range_start < self.range_end_exclusive
+            && self.range_records > 0
+            && self.range_records <= self.range_end_exclusive - self.range_start
+            && self.first_file_len >= self.range_end_exclusive
+            && self.second_file_len >= self.first_file_len
+            && self.first_range_sha256.len() == 64
+            && self
+                .first_range_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && self.first_range_sha256 == self.second_range_sha256
+    }
+
+    pub(crate) fn covers_sequence(
+        &self,
+        from: u64,
+        through: u64,
+        root: u64,
+        epoch_scoped: bool,
+    ) -> bool {
+        self.valid()
+            && self.raw_start_line == 0
+            && from > 0
+            && from <= through
+            && if epoch_scoped {
+                from == root && self.range_records == through - from + 1
+            } else {
+                from == 1 && self.range_start == 0 && self.range_records >= through
+            }
+    }
+}
+
+pub(crate) fn raw_ranges_valid(
+    ranges: &BTreeMap<u64, ReferenceForkRangeWitness>,
+    epoch_scoped: bool,
+) -> bool {
+    !ranges.is_empty()
+        && ranges.values().enumerate().all(|(index, range)| {
+            range.valid_raw()
+                && ((epoch_scoped && index == 0)
+                    || (range.range_start == 0 && range.raw_start_line == 1))
+                && (index + 1 == ranges.len()
+                    || (range.range_end_exclusive == range.first_file_len
+                        && range.range_end_exclusive == range.second_file_len))
+        })
+        && ranges
+            .keys()
+            .zip(ranges.keys().skip(1))
+            .all(|(previous, next)| previous.checked_add(1) == Some(*next))
+}
+
+/// Bounded, append-only manifest of the mutable Redis fences and exact file ranges that
 /// authorized one proof. Full A1/A2 documents are retained because Redis may later retire them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReferenceForkEvidenceManifest {
     pub schema_version: u8,
+    pub epoch_scoped: bool,
     pub source: String,
     pub verified_at_ms: u64,
     pub gate_freshness_ms: u64,
@@ -334,14 +402,16 @@ pub struct ReferenceForkEvidenceManifest {
     pub gate_second: Value,
     pub asset_first: Value,
     pub asset_second: Value,
-    pub raw_index_prefix: ReferenceForkPrefixWitness,
-    pub journal_prefix: ReferenceForkPrefixWitness,
-    pub raw_segment_prefixes: BTreeMap<u64, ReferenceForkPrefixWitness>,
+    pub raw_index_range: ReferenceForkRangeWitness,
+    pub journal_range: ReferenceForkRangeWitness,
+    pub raw_segment_ranges: BTreeMap<u64, ReferenceForkRangeWitness>,
+    pub raw_index_scanned_from: u64,
     pub raw_index_scanned_through: u64,
     pub raw_index_sequence_complete: bool,
     pub raw_index_retained_mapping_records: u64,
     pub raw_index_retained_target_records: u64,
     pub journal_scanned_through: u64,
+    pub journal_scanned_from: u64,
     pub journal_sequence_complete: bool,
     pub journal_retained_target_records: u64,
 }

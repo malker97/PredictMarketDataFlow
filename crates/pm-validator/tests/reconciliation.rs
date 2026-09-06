@@ -19,7 +19,7 @@ use pm_validator::{
     ReferenceJournalCheckpoint, ReferenceJournalRecord, ReferenceLineageDescriptor,
     ReferenceLineageStatus, ReferenceMutationSource, ReferenceRecoveryToken,
     ReferenceRetiredArchiveIdentity, ReferenceSyncState, RestCausalContext, SequentialScanCoverage,
-    StablePrefixWitness, VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
+    StableRangeWitness, VerifiedWsHashEntry, ViewSnapshotDocument, ViewSyncState, ViewTopDocument,
     WsCausalContext,
 };
 
@@ -109,19 +109,21 @@ fn state(book: &OrderBook) -> ReferenceBookState {
     }
 }
 
-fn stable_prefix(records: u64) -> StablePrefixWitness {
-    StablePrefixWitness {
+fn stable_prefix(records: u64) -> StableRangeWitness {
+    StableRangeWitness {
+        range_start: 0,
+        raw_start_line: 0,
         first_device: 1,
         first_inode: 2,
         second_device: 1,
         second_inode: 2,
-        captured_prefix_len: 100,
+        range_end_exclusive: 100,
         first_file_len: 100,
         // A live writer may append while the verifier reads the already-captured prefix.
         second_file_len: 140,
-        captured_prefix_records: records,
-        first_prefix_sha1: "a9993e364706816aba3e25717850c26c9cd0d89d".to_owned(),
-        second_prefix_sha1: "a9993e364706816aba3e25717850c26c9cd0d89d".to_owned(),
+        range_records: records,
+        first_range_sha256: "a".repeat(64),
+        second_range_sha256: "a".repeat(64),
     }
 }
 
@@ -443,10 +445,18 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         gate_first: Some(gate(2_600)),
         asset_first: asset.clone(),
         scan: ReferenceEvidenceScan {
-            raw_index_prefix: stable_prefix(raw_count),
-            journal_prefix: stable_prefix(journal_count),
-            raw_segment_prefixes: BTreeMap::from([(0, stable_prefix(raw_count))]),
+            epoch_scoped: false,
+            raw_index_range: stable_prefix(raw_count),
+            journal_range: stable_prefix(journal_count),
+            raw_segment_ranges: BTreeMap::from([(
+                0,
+                StableRangeWitness {
+                    raw_start_line: 1,
+                    ..stable_prefix(raw_count)
+                },
+            )]),
             raw_index_coverage: SequentialScanCoverage {
+                scanned_from: 1,
                 schema_version: 1,
                 run_id: RUN.to_owned(),
                 scanned_through: raw_count,
@@ -455,6 +465,7 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
                 retained_target_records: raw_count - 1,
             },
             journal_coverage: SequentialScanCoverage {
+                scanned_from: 1,
                 schema_version: 1,
                 run_id: RUN.to_owned(),
                 scanned_through: journal_count,
@@ -601,13 +612,13 @@ fn append_persisted_unjournaled_event(
     input.scan.raw_index_coverage.scanned_through = next_id;
     input.scan.raw_index_coverage.retained_mapping_records += 1;
     input.scan.raw_index_coverage.retained_target_records += 1;
-    input.scan.raw_index_prefix.captured_prefix_records = next_id;
+    input.scan.raw_index_range.range_records = next_id;
     input
         .scan
-        .raw_segment_prefixes
+        .raw_segment_ranges
         .get_mut(&0)
         .expect("segment")
-        .captured_prefix_records = next_id;
+        .range_records = next_id;
     for asset in [&mut input.asset_first, &mut input.asset_second] {
         let raw = &mut asset.evidence.as_mut().expect("evidence").journal.raw;
         raw.accepted_record_id = next_id;
@@ -639,7 +650,7 @@ fn repeat_candidate_state_with_quiet_finalize(input: &mut ReferenceForkVerificat
     );
     input.scan.journal_coverage.scanned_through += 1;
     input.scan.journal_coverage.retained_target_records += 1;
-    input.scan.journal_prefix.captured_prefix_records += 1;
+    input.scan.journal_range.range_records += 1;
     for asset in [&mut input.asset_first, &mut input.asset_second] {
         let evidence = asset.evidence.as_mut().expect("evidence");
         evidence.lineage.tail_causal_seq = evidence
@@ -873,11 +884,11 @@ fn preflight_reuses_candidate_and_convergence_self_verification() {
 #[test]
 fn append_after_captured_prefix_is_allowed() {
     let mut input = fixture(false);
-    input.scan.raw_index_prefix.second_file_len = 10_000;
-    input.scan.journal_prefix.second_file_len = 20_000;
+    input.scan.raw_index_range.second_file_len = 10_000;
+    input.scan.journal_range.second_file_len = 20_000;
     input
         .scan
-        .raw_segment_prefixes
+        .raw_segment_ranges
         .get_mut(&0)
         .expect("segment")
         .second_file_len = 30_000;
@@ -890,17 +901,45 @@ fn append_after_captured_prefix_is_allowed() {
 #[test]
 fn stable_prefix_rejects_truncate_replace_and_prefix_mutation() {
     let mut truncated = fixture(false);
-    truncated.scan.journal_prefix.second_file_len = 99;
+    truncated.scan.journal_range.second_file_len = 99;
     assert_unresolved(&truncated, ReconciliationFailureReason::StablePrefixChanged);
 
     let mut replaced = fixture(false);
-    replaced.scan.raw_index_prefix.second_inode += 1;
+    replaced.scan.raw_index_range.second_inode += 1;
     assert_unresolved(&replaced, ReconciliationFailureReason::StablePrefixChanged);
 
     let mut changed = fixture(false);
-    changed.scan.raw_index_prefix.second_prefix_sha1 =
+    changed.scan.raw_index_range.second_range_sha256 =
         "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned();
     assert_unresolved(&changed, ReconciliationFailureReason::StablePrefixChanged);
+}
+
+#[test]
+fn impossible_ranges_and_legacy_raw_seek_fail_closed() {
+    let mut impossible = fixture(false);
+    impossible.scan.raw_index_range.range_end_exclusive = 1;
+    assert_unresolved(
+        &impossible,
+        ReconciliationFailureReason::StablePrefixChanged,
+    );
+    let mut legacy_seek = fixture(false);
+    let raw = legacy_seek.scan.raw_segment_ranges.get_mut(&0).unwrap();
+    raw.range_start = 1;
+    raw.raw_start_line = 2;
+    assert_unresolved(
+        &legacy_seek,
+        ReconciliationFailureReason::StablePrefixChanged,
+    );
+    let mut extra_segment = fixture(false);
+    extra_segment.scan.epoch_scoped = true;
+    let mut raw = extra_segment.scan.raw_segment_ranges[&0].clone();
+    raw.range_start = 1;
+    raw.raw_start_line = 2;
+    extra_segment.scan.raw_segment_ranges.insert(1, raw);
+    assert_unresolved(
+        &extra_segment,
+        ReconciliationFailureReason::StablePrefixChanged,
+    );
 }
 
 #[test]
