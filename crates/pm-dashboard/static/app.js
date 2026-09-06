@@ -37,8 +37,12 @@ function age(value) {
 }
 
 async function api(path) {
-  const response = await fetch(path, { cache: "no-store" });
-  const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+  const signal = AbortSignal.timeout(20_000);
+  const response = await fetch(path, { cache: "no-store", signal });
+  const body = await response.json().catch(() => {
+    if (signal.aborted) throw signal.reason;
+    return { error: `HTTP ${response.status}` };
+  });
   if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
   return body;
 }

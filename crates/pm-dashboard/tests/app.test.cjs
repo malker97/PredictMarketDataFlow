@@ -266,6 +266,59 @@ afterEach(() => {
   delete global.fetch;
 });
 
+test("request timeout clears trusted depth and retries after headers or body stall", async (t) => {
+  const controllers = [];
+  t.mock.method(AbortSignal, "timeout", (milliseconds) => {
+    assert.equal(milliseconds, 20_000);
+    const controller = new AbortController();
+    controllers.push(controller);
+    return controller.signal;
+  });
+  const timers = installFakeTimers();
+  try {
+    for (const stalledPhase of ["headers", "body"]) {
+      resetState();
+      const elements = installDom();
+      const selected = market(
+        "near-expiry",
+        [outcome("Up", "1")],
+        "event",
+        new Date(Date.now() + 60_000).toISOString(),
+      );
+      global.fetch = async () => response(inspection("1", "before-timeout"));
+      await dashboard.selectAsset(selected, selected.outcomes[0]);
+      const stalled = deferred();
+      global.fetch = async (_path, { signal }) => {
+        signal.addEventListener("abort", () => stalled.reject(signal.reason), { once: true });
+        return stalledPhase === "headers"
+          ? stalled.promise
+          : { ok: true, status: 200, json: () => stalled.promise };
+      };
+      const pending = dashboard.refreshComparison();
+      assert(dashboard.mirrorBookOrNull(dashboard.state.inspection));
+      controllers.at(-1).abort(new DOMException("Request timed out", "TimeoutError"));
+      await pending;
+
+      assert.equal(dashboard.state.inspection, null);
+      assert.equal(dashboard.state.comparisonInFlight, null);
+      assert.equal(elements.get("verdict").querySelector("strong").textContent, "UNAVAILABLE");
+      for (const id of ["mirror-book", "rest-book"]) {
+        assert.equal(descendantsWithClass(elements.get(id), "level").length, 0);
+        assert.match(elements.get(id).textContent, /timed out/);
+      }
+      assert.equal(dashboard.state.comparisonTimer.delay, 10);
+      global.fetch = async () => response(inspection("1", "after-timeout"));
+      timers.fire(dashboard.state.comparisonTimer.handle);
+      await dashboard.state.comparisonInFlight.promise;
+      assert.equal(dashboard.state.inspection.outcome.rest_timestamp, "after-timeout");
+      assert.equal(elements.get("verdict").querySelector("strong").textContent, "EXACT");
+    }
+  } finally {
+    dashboard.cancelComparisonTimer();
+    timers.restore();
+  }
+});
+
 test("canonicalizes the real opposite-order REST book without Number coercion or mutation", () => {
   const originalAsks = structuredClone(liveFixture.rest.asks);
   const originalBids = structuredClone(liveFixture.rest.bids);
