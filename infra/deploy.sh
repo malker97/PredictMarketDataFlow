@@ -14,36 +14,10 @@ Options:
   --source SOURCE  crypto-hourly or daily-temperature; required with --restart.
   -h, --help       Show this help.
 
-The default deploy installs artifacts and runs daemon-reload only. It never restarts or enables
-an instance.
+Only a native Linux x86_64/aarch64 builder targeting the same Linux architecture is supported.
+The default deploy initializes the evidence group/directory, installs artifacts and runs
+daemon-reload. It never starts, restarts or enables an instance.
 EOF
-}
-
-print_command() {
-  printf '+'
-  printf ' %q' "$@"
-  printf '\n'
-}
-
-run() {
-  if [[ "${dry_run}" == "1" ]]; then
-    print_command "$@"
-  else
-    "$@"
-  fi
-}
-
-run_in_repo() {
-  if [[ "${dry_run}" == "1" ]]; then
-    printf '+ cd %q &&' "${repo_root}"
-    printf ' %q' "$@"
-    printf '\n'
-  else
-    (
-      cd "${repo_root}"
-      "$@"
-    )
-  fi
 }
 
 ssh_host=""
@@ -109,18 +83,25 @@ elif [[ -n "${source_name}" ]]; then
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-binary="${repo_root}/target/release/pm-marketdata"
+# shellcheck source=deploy-preflight.sh
+source "${repo_root}/infra/deploy-preflight.sh"
 unit="${repo_root}/infra/systemd/pm-marketdata@.service"
 env_example="${repo_root}/infra/systemd/pm-marketdata.env.example"
 remote_stage=".cache/pm-marketdata-deploy"
 
-run_in_repo cargo build --release --offline -p pm-marketdata
+prepare_native_binary pm-marketdata
 run ssh -- "${ssh_host}" "install -d -m 0755 ${remote_stage}"
 run rsync --archive --chmod=F755 -- "${binary}" "${ssh_host}:${remote_stage}/pm-marketdata"
 run rsync --archive --chmod=F644 -- "${unit}" "${ssh_host}:${remote_stage}/pm-marketdata@.service"
 run rsync --archive --chmod=F644 -- "${env_example}" "${ssh_host}:${remote_stage}/pm-marketdata.env.example"
+run rsync --archive --chmod=F644 -- "${repo_root}/infra/systemd/pm-reference-audit.sysusers.conf" "${ssh_host}:${remote_stage}/pm-reference-audit.sysusers.conf"
+run rsync --archive --chmod=F644 -- "${repo_root}/infra/systemd/pm-reference-evidence.tmpfiles.conf" "${ssh_host}:${remote_stage}/pm-reference-evidence.tmpfiles.conf"
 
-remote_install="sudo install -d -m 0755 /etc/pm-marketdata && \
+remote_install="sudo install -d -m 0755 /etc/pm-marketdata /etc/sysusers.d /etc/tmpfiles.d && \
+sudo install -m 0644 ${remote_stage}/pm-reference-audit.sysusers.conf /etc/sysusers.d/pm-reference-audit.conf && \
+sudo install -m 0644 ${remote_stage}/pm-reference-evidence.tmpfiles.conf /etc/tmpfiles.d/pm-reference-evidence.conf && \
+sudo systemd-sysusers /etc/sysusers.d/pm-reference-audit.conf && \
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/pm-reference-evidence.conf && \
 sudo install -m 0755 ${remote_stage}/pm-marketdata /usr/local/bin/pm-marketdata && \
 sudo install -m 0644 ${remote_stage}/pm-marketdata@.service /etc/systemd/system/pm-marketdata@.service && \
 sudo install -m 0644 ${remote_stage}/pm-marketdata.env.example /etc/pm-marketdata/pm-marketdata.env.example && \
@@ -130,9 +111,12 @@ run ssh -- "${ssh_host}" "${remote_install}"
 if [[ "${restart}" == "1" ]]; then
   run ssh -- "${ssh_host}" \
     "sudo systemctl restart pm-marketdata@${source_name}.service"
-else
+elif [[ "$dry_run" == 0 ]]; then
   printf 'Deployment complete. No service was restarted or enabled.\n'
   printf 'Review /etc/pm-marketdata/pm-marketdata.env.example, create <source>.env, then start explicitly:\n'
   printf '  sudo systemctl start pm-marketdata@crypto-hourly.service\n'
   printf '  sudo systemctl start pm-marketdata@daily-temperature.service\n'
+fi
+if [[ "$dry_run" == 1 ]]; then
+  printf 'Dry run only. No build, target validation, upload, installation or service action was performed.\n'
 fi
