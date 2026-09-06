@@ -118,6 +118,23 @@ vm_proof_matches_runtime() {
     ' >/dev/null
 }
 
+capture_clock_status() {
+    local destination=$1
+    if command -v chronyc >/dev/null 2>&1; then
+        printf 'chrony\n' >"$destination/clock-source.txt"
+        chronyc tracking >"$destination/chrony-tracking.txt" || return
+        chronyc sources -v >"$destination/chrony-sources.txt"
+    else
+        printf 'systemd-timedated\n' >"$destination/clock-source.txt"
+        timedatectl status >"$destination/timedatectl-status.txt"
+    fi
+}
+
+# Keep the evidence helpers sourceable, as with the sibling maintenance-status script.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    return
+fi
+
 if [[ ${1:-} == --validate-comparison ]]; then
     [[ $# -eq 2 ]] || {
         echo "usage: collect-deployment-evidence.sh --validate-comparison ASSET_ID" >&2
@@ -398,8 +415,8 @@ systemctl show \
     -p Id -p ActiveState -p SubState -p MainPID -p InvocationID -p NRestarts \
     -p MemoryCurrent -p MemoryPeak -p CPUUsageNSec -p TasksCurrent \
     >"$output/services.txt"
-chronyc tracking >"$output/chrony-tracking.txt"
-chronyc sources -v >"$output/chrony-sources.txt"
+capture_clock_status "$output"
+sha256sum "$0" >"$output/collector-script-sha256.txt"
 findmnt -T /data >"$output/data-mount.txt"
 findmnt -T /var/lib/pm-reference-evidence >"$output/evidence-mount.txt"
 findmnt --verify --verbose >"$output/fstab-verify.txt"

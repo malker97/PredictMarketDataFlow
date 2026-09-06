@@ -152,3 +152,31 @@ grep -F '[[ ${#vm_run_lines[@]} -eq 1 && ${vm_run_lines[0]} == "$validator_run_i
     "$script" >/dev/null
 grep -F '[[ ! -e $vm_breach_file ]]' "$script" >/dev/null
 grep -F '"$dashboard_origin/api/v1/health"' "$script" >/dev/null
+
+# Use the installed clock provider and propagate status failures without installing one.
+source "$script"
+clock_case_dir=$(mktemp -d)
+trap 'rm -rf "$clock_case_dir"' EXIT
+mkdir -p "$clock_case_dir/bin" "$clock_case_dir/chrony" "$clock_case_dir/systemd" "$clock_case_dir/failure"
+cat >"$clock_case_dir/bin/chronyc" <<'MOCK'
+#!/bin/sh
+printf 'chrony %s\n' "$*"
+MOCK
+chmod +x "$clock_case_dir/bin/chronyc"
+(PATH="$clock_case_dir/bin"; capture_clock_status "$clock_case_dir/chrony")
+[[ $(cat "$clock_case_dir/chrony/clock-source.txt") == chrony ]]
+[[ -s "$clock_case_dir/chrony/chrony-tracking.txt" && -s "$clock_case_dir/chrony/chrony-sources.txt" ]]
+rm "$clock_case_dir/bin/chronyc"
+cat >"$clock_case_dir/bin/timedatectl" <<'MOCK'
+#!/bin/sh
+printf 'System clock synchronized: yes\n'
+MOCK
+chmod +x "$clock_case_dir/bin/timedatectl"
+(PATH="$clock_case_dir/bin"; capture_clock_status "$clock_case_dir/systemd")
+[[ $(cat "$clock_case_dir/systemd/clock-source.txt") == systemd-timedated ]]
+[[ -s "$clock_case_dir/systemd/timedatectl-status.txt" && ! -e "$clock_case_dir/systemd/chrony-tracking.txt" ]]
+printf '#!/bin/sh\nexit 7\n' >"$clock_case_dir/bin/timedatectl"
+if (PATH="$clock_case_dir/bin"; capture_clock_status "$clock_case_dir/failure"); then
+    echo 'clock evidence capture swallowed a provider failure' >&2
+    exit 1
+fi
