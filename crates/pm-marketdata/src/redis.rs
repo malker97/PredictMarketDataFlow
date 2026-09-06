@@ -2972,23 +2972,26 @@ mod tests {
     }
 
     async fn yield_until(mut predicate: impl FnMut() -> bool) {
-        for _ in 0..200 {
-            if predicate() {
-                return;
-            }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !predicate() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition did not become true within two seconds"
+            );
             tokio::task::yield_now().await;
         }
-        assert!(predicate(), "condition did not become true after yielding");
     }
 
     fn unique_test_paths() -> (PathBuf, PathBuf, PathBuf) {
+        static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time after epoch")
             .as_nanos();
         let base = std::env::temp_dir().join(format!(
-            "pm-marketdata-targeted-checkpoint-retry-{}-{unique}",
-            std::process::id()
+            "pm-marketdata-targeted-checkpoint-retry-{}-{unique}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
         ));
         (
             base.with_extension("raw.jsonl"),
@@ -3098,7 +3101,7 @@ mod tests {
             .expect("journal file cleanup must succeed");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn targeted_checkpoint_retry_is_not_starved_by_unrelated_asset_intents() {
         let (raw_path, raw_index_path, journal_path) = unique_test_paths();
         let raw = RawRecordingStatus::new(RUN_ID.to_owned(), raw_path, raw_index_path);
@@ -3156,6 +3159,8 @@ mod tests {
             .count();
         assert_eq!(startup_catalog_writes, 1);
         assert_eq!(startup_a_writes, 1);
+        // Finish real file I/O and startup ticks before simulating retry time.
+        tokio::time::pause();
 
         let noisy_handle = handle.clone();
         let noisy_b = tokio::spawn(async move {
