@@ -371,6 +371,16 @@ where
             if self
                 .candidates
                 .get(&capture.asset_id)
+                .is_some_and(|candidate| {
+                    candidate.capture == capture && candidate.reference == reference
+                })
+            {
+                self.record_inconclusive(report);
+                return;
+            }
+            if self
+                .candidates
+                .get(&capture.asset_id)
                 .is_some_and(|candidate| candidate.capture != capture)
             {
                 report.obsolete = report.obsolete.saturating_add(1);

@@ -514,6 +514,44 @@ async fn one_transient_mismatch_followed_by_exact_never_dirties_the_book() {
         .is_synced());
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_samples_preserve_the_default_confirmation_deadline() {
+    let local = snapshot("110", "11", "21");
+    let mismatch = snapshot("110", "999", "21");
+    let books = books_with_snapshot(&local);
+    let client = RepeatingClient::new([mismatch]);
+    let (worker, metrics, mut resync, mut commands) = worker_with_config(
+        client,
+        books.clone(),
+        connected_state(),
+        RestAuditConfig::default(),
+    );
+    let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(worker.run(shutdown_receiver));
+
+    // Only asset-a is Synced: audit it each second, faster than the five-second confirmation.
+    let request = tokio::time::timeout(Duration::from_secs(6), resync.recv())
+        .await
+        .expect("identical observations must confirm within six seconds")
+        .expect("audit must request recovery");
+    assert!(matches!(
+        request.trigger,
+        ResyncTrigger::PersistentRestAudit { .. }
+    ));
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert_eq!(metrics.snapshot().rest_audit.persistent_mismatch, 1);
+    assert!(matches!(
+        books.read().get("asset-a").unwrap().sync_state(),
+        SyncState::Dirty { .. }
+    ));
+    assert!(commands.try_recv().is_ok());
+    assert!(resync.try_recv().is_err());
+    shutdown_sender.send(true).unwrap();
+    let report = task.await.unwrap();
+    assert_eq!(report.repair_requested, 1);
+}
+
 #[tokio::test]
 async fn changing_reference_samples_never_form_persistence_proof() {
     let local = snapshot("110", "11", "21");
