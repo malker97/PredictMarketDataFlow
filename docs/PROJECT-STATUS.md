@@ -10,9 +10,11 @@
   已独立运行；完整外围脚本、Node、真实 Redis、`39912/34/3822/0` 回放通过。
 - reference-fork schema 5 / manifest 3 必须与新版 Rust/soak consumers 协调发布。
   Redis view v2、raw/index/journal v1 不变；Dashboard 10ms 快档、500ms cache 保留。
-- **07:38 UTC 只读现场复核**：VM root 100%、validator ENOSPC 重启、Redis bgsave err；
-  AWS root/data 100%、marketdata/validator failed。未执行生产恢复、重启、部署、APT 或历史删除。
-  [T3.4f](tasks/T3.4f-dual-host-storage-recovery.md) 已准备保全步骤，独立维护窗口待回复。
+- **20:30 UTC 授权恢复进展**：用户已授权75%自动清理与部署。VM root/data 43%/71%，
+  AWS 54%/65%；Redis原PID保持且bgsave恢复ok。旧数据已冻结登记、validator输出已移至/data
+  bind；VM旧epoch32正常关闭。MD/validator在维护窗口内停止等待最终发布包。
+- 新增T2.3o/T2.3p压力清理、T3.1k 30h soft run、T3.4g整轮归档与root日志上限。
+  最新Rust `3b4f7e0`，本机473 tests与四门禁/外围/固定回放通过；Linux精确release正在生成。
 - **M1 尚未验收**。先恢复存储，再从新 START/RUN/proof/baseline 启动至少 24h strict soak；
   旧 July 窗口不可续算，0 candidate 不证明 production reconciliation 已通过。
 

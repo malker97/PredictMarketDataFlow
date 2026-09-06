@@ -13,19 +13,16 @@
 - Redis view v2、raw/index/journal v1 保留；reference-fork schema 5 / manifest 3 的 Rust 与
   soak consumers 必须匹配。Dashboard 10ms 轮询和 500ms cache 保留。
 
-## 当前阻断与下一步
+## 当前部署窗口（2026-09-06 20:30 UTC）
 
-2026-09-06 07:38 UTC：VM root 100%，validator ENOSPC 重启、Redis bgsave失败；AWS
-root/data 100%，marketdata/validator failed。维护代码未部署；未执行生产停止/重启、
-迁移、APT 或历史删除。
+用户已授权 75% 自动回收与两机部署。T3.4f 的存储恢复已执行，VM root/data 为43%/71%，
+AWS为54%/65%；两机 Redis PID保持且bgsave ok。旧日志备份已校验，旧store冻结登记，
+当前canonical录制根重新bind，validator输出已bind到/data。VM旧epoch32正常关闭。
+当前MD/validator已停止等待精确发布包；Dashboard尚未切版，不能据旧页面判断新版本效果。
 
-1. 按 `docs/tasks/T3.4f-dual-host-storage-recovery.md` 在用户确认的独立窗口保全证据并恢复
-   存储；窗口问题尚未答复。AWS 需等待 retention 自然结束并检查实际释放量，再决定明确
-   获批的导出或容量方案，不能照搬 VM 的本机搬盘。
-2. 容量、挂载、Redis/catalog 门禁恢复后做精确 source 的协调 release/rollback；VM canary
-   通过后同步 AWS。组件 install-only 脚本不代替完整发布流程。
-3. 新空日志、新 START/RUN/proof/baseline 启动至少 24h strict soak，验证正常 rollover 和
-   retention；旧失败窗口不续算，0 candidate 不证明真实 proof 路径。
+新增 T2.3o/T2.3p/T3.1k 与 T3.4g，Rust `3b4f7e0`，本机473 tests与全部门禁通过。
+下一步为 VM canary/正常rollover/retention，再同步AWS；各自启动全新窗口。
+24h strict、真实proof命中与reboot debt仍未关闭。后续现场结果写回T3.4f及维护总览。
 
 ## 环境与约束
 

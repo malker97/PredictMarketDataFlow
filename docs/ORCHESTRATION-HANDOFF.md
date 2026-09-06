@@ -4,18 +4,21 @@
 
 ## 当前队列（2026-09-06，覆盖下方 July 历史队列）
 
-本地维护代码 `9df4053`、十张独立卡已完成。Mac/Linux 四门禁、458 tests、外围脚本、
-真实 Redis 和固定回放通过，见 `docs/maintenance-20260906.md`。T2.3m 已实现，
-reference-fork schema 5 / manifest 3 要求匹配的 validator/soak helpers。
+用户已明确授权两机 75% 自动清理及部署；不再等待旧窗口问题。存储恢复已执行：VM
+root/data 为 43%/71%，AWS 为 54%/65%；两机 Redis 原 PID 保持且 bgsave 恢复 ok。
+旧失败窗口与录制 store 已冻结，新的相同 canonical bind 根与 validator 数据盘 bind 已就绪。
+VM 旧 epoch 32 正常 flush/closed 后退出；AWS 原 retention 自然 ENOSPC 失败后才换根。
 
-1. 在约定的独立窗口执行 T3.4f 存储恢复：VM root 满且 validator 重启循环；AWS root/data
-   满且 marketdata/validator failed。用户尚未回复恢复窗口开始时间，不得推断已允许停止或迁移。
-2. 存储/挂载/Redis/catalog 恢复后，按完整 release/rollback 协议做 VM canary，再同步 AWS。
-3. 新 release 使用空输出、新 START/RUN/proof/baseline，完成至少 86,400 秒 strict soak、
-   rollover/retention 与真实 reconciliation 验收；不要把旧 18.58 GB validation 继续作为活跃窗口。
+T2.3o/T2.3p 实现 75→70 实测回收；T3.1k 30h soft validator run；T3.4g 负责整轮归档、
+持久化压力状态、五分钟 timer 与 native root 日志轮转。最新 Rust `3b4f7e0`，组合本机
+473 tests/四门禁/外围/回放通过。当前正在准备精确 Linux release，生产 MD/validator
+在已授权窗口内停止；不要把历史 PID 或旧 REVIEW 当作运行健康。
 
-下方 July 身份仅用于溯源，执行前必须刷新。旧 REVIEW、旧发布 PASS 和本地测试都不构成
-当前 M1 完成证据。本轮未执行生产恢复、部署、APT/reboot 或历史 evidence 删除。
+1. 精确 release/rollback，先 VM canary、正常 MD epoch rollover 与 retention 门禁，再 AWS。
+2. 新 run 使用新 START/RUN/proof/baseline；VM ExecStartPre 会归档旧 sidecars，因此先
+   start 新 validator、再从真实 run/process identity 建立正式绑定。
+3. 至少 86,400 秒 strict soak、真实 reconciliation 和 AWS reboot debt 继续独立验收。
+   改变 MD invocation 必须重算窗口，零 candidate 不能替代真实 proof 命中。
 
 ## 你的角色
 你既写代码也自我调度。按任务卡逐个推进，每个任务：读卡 → 实现 → 本机验收 → 单任务一 commit → 更新卡的「结果记录」。**溯源链就是 `docs/tasks/T*.md` + 每任务一条 commit。**

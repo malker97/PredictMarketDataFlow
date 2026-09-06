@@ -2,10 +2,14 @@
 
 ## Status
 
-Local implementation and Mac/Linux verification are complete on `codex/maintenance-20260906`.
-Code revision: `9df4053`. Later documentation/packaging changes do not alter runtime behavior.
-No production release, restart, migration, APT operation or historical evidence deletion was
-performed. The independent recovery window is awaiting the user's reply. **M1 is not accepted.**
+The user subsequently authorized 75% automatic cleanup and deployment on both hosts. Recovery is
+in progress under that authorization: VM root/data 43%/71%, AWS 54%/65%; both original Redis PIDs
+remain and bgsave is ok. Old evidence was frozen and enrolled with original lifecycle labels;
+validator output mounts now point at /data. VM epoch32 closed normally. Marketdata/validator are
+stopped for the coordinated release, which is now being built. No APT or reboot was performed.
+
+Latest Rust code is `3b4f7e0` (T2.3o/T2.3p/T3.1k); T3.4g adds the storage controller. Current Mac
+473 tests, four Cargo gates, peripheral checks and fixed replay passed. **M1 is not accepted.**
 
 ## Completed cards
 
