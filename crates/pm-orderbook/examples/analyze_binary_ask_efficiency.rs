@@ -1532,10 +1532,13 @@ fn write_outputs(
         )
     })?;
     write_json_lines(
-        output_dir.join("observations.jsonl"),
+        create_new_writer(output_dir.join("observations.jsonl"))?,
         &analysis.observations,
     )?;
-    write_json_lines(output_dir.join("episodes.jsonl"), &analysis.episodes)?;
+    write_json_lines(
+        create_new_writer(output_dir.join("episodes.jsonl"))?,
+        &analysis.episodes,
+    )?;
     let summary = SummaryDocument {
         schema_version: OUTPUT_SCHEMA_VERSION,
         host: &analysis.host,
@@ -1557,7 +1560,10 @@ fn write_outputs(
         duration_us: duration_summary(&analysis.episodes),
         markets: &analysis.market_summaries,
     };
-    write_pretty_json(output_dir.join("summary.json"), &summary)?;
+    write_pretty_json(
+        create_new_writer(output_dir.join("summary.json"))?,
+        &summary,
+    )?;
     let manifest = InputManifest {
         schema_version: OUTPUT_SCHEMA_VERSION,
         host: &analysis.host,
@@ -1571,7 +1577,10 @@ fn write_outputs(
             .collect(),
         files: file_results,
     };
-    write_pretty_json(output_dir.join("input-manifest.json"), &manifest)?;
+    write_pretty_json(
+        create_new_writer(output_dir.join("input-manifest.json"))?,
+        &manifest,
+    )?;
     let mut report = create_new_writer(output_dir.join("REPORT.md"))?;
     let durations = duration_summary(&analysis.episodes);
     writeln!(report, "# Binary best-ask efficiency — {}\n", analysis.host)?;
@@ -1612,6 +1621,7 @@ fn write_outputs(
         report,
         "The price test is exact fixed-point and atomic within one upstream `price_change` event. Legacy JSONL v1 does not prove uninterrupted live mirror synchronization, so boundaries and censored episodes are reported fail-closed and are never bridged across input groups, long receive gaps, book/REST events, or single-asset BBA events."
     )?;
+    report.flush()?;
     Ok(())
 }
 
@@ -1623,19 +1633,19 @@ fn create_new_writer(path: PathBuf) -> io::Result<BufWriter<File>> {
         .map(BufWriter::new)
 }
 
-fn write_json_lines<T: Serialize>(path: PathBuf, values: &[T]) -> Result<(), AnyError> {
-    let mut writer = create_new_writer(path)?;
+fn write_json_lines<T: Serialize>(mut writer: impl Write, values: &[T]) -> Result<(), AnyError> {
     for value in values {
         serde_json::to_writer(&mut writer, value)?;
         writer.write_all(b"\n")?;
     }
+    writer.flush()?;
     Ok(())
 }
 
-fn write_pretty_json(path: PathBuf, value: &impl Serialize) -> Result<(), AnyError> {
-    let mut writer = create_new_writer(path)?;
+fn write_pretty_json(mut writer: impl Write, value: &impl Serialize) -> Result<(), AnyError> {
     serde_json::to_writer_pretty(&mut writer, value)?;
     writer.write_all(b"\n")?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -1646,6 +1656,27 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn buffered_output_propagates_final_write_failures() {
+        struct FailedWrite;
+
+        impl Write for FailedWrite {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected final write failure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let value = serde_json::json!({ "host": "test" });
+        let lines_error = write_json_lines(BufWriter::new(FailedWrite), &[&value]).unwrap_err();
+        let json_error = write_pretty_json(BufWriter::new(FailedWrite), &value).unwrap_err();
+        assert_eq!(lines_error.to_string(), "injected final write failure");
+        assert_eq!(json_error.to_string(), "injected final write failure");
+    }
 
     struct TestDirectory(PathBuf);
 
