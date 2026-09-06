@@ -1,15 +1,35 @@
 # 2026-09-06 maintenance result and release handoff
 
-## Status
+## Status — final rollout
 
-The user subsequently authorized 75% automatic cleanup and deployment on both hosts. Recovery is
-in progress under that authorization: VM root/data 43%/71%, AWS 54%/65%; both original Redis PIDs
-remain and bgsave is ok. Old evidence was frozen and enrolled with original lifecycle labels;
-validator output mounts now point at /data. VM epoch32 closed normally. Marketdata/validator are
-stopped for the coordinated release, which is now being built. No APT or reboot was performed.
+应用运行 release `41aa691`（四个Linux ELF沿用已验39a4a67相同Rust树/SHA），collector只读工具
+已独立升级至 `200dde3`，其自身SHA被写入采集manifest。两机服务均运行，Redis原PID保持、
+bgsave恢复ok；未执行APT/reboot、未启动daily-temperature或交易程序。
 
-Latest Rust code is `3b4f7e0` (T2.3o/T2.3p/T3.1k); T3.4g adds the storage controller. Current Mac
-473 tests, four Cargo gates, peripheral checks and fixed replay passed. **M1 is not accepted.**
+| 主机 | Root / Data | MD PID / Invocation | 正式validator run / START UTC |
+|---|---|---|---|
+| VM 192.168.50.110 | 40% / 71% | 1173221 / 1613375098494d7eb1be112575b14fc8 | 1788730005815-1174287 / 2026-09-06T21:26:45Z |
+| AWS 52.209.114.170 | 49% / 65% | 1107320 / 418c77fe6573468db28ffa6bf9473ed0 | 1788730604030-1108995 / 2026-09-06T21:36:44Z |
+
+- `pm-storage.timer`每五分钟运行，75%触发、实测清至70%，失败/保护空间不足明确非零。
+  旧native retention timer停用，controller串行调用它；closed和sealed archive最近24h受保护。
+- validator输出已bind至/data，30h soft limit等既有proof排空后FINAL/自动restart；独立root
+  archive oneshot解决服务namespace跨bind的EXDEV。主validator的两个reference路径保持ro。
+  native journald/rsyslog已设上限与hourly轮转，避免根盘继续累积巨型summary。
+- Mac/Linux四门禁均473 passed / 0 failed / 1既有ignored benchmark；真实Redis1/1、外围
+  脚本/Node11/Python8、固定回放39912/34/3822/0通过。未新增依赖。
+- VM warmup13round/312checks、AWS21round/504checks通过，DRIFT/UNAVAILABLE0。
+  VM实测正常MD epoch1 closed(140,412,476B)→epoch2；validator临时1秒soft limit的自动
+  FINAL→归档→新run通过后恢复108000秒。测试run均独立归档，不混入正式窗口。
+- VM正式collector已完整封存：61round/1464checks raw audit PASS、24/24 comparison PASS、
+  无未恢复VIEW_DIRTY；曾失败的早期快照也保留。VM continuity/proof/baseline已绑定，health/
+  verdict timers恢复。AWS正式45round/1080checks时DRIFT/UNAVAILABLE0，但两只quiet ETH
+  token固定REST落后WS2ms、深度差15.09，正式覆盖保持REVIEW，未重置run或降低门禁。
+
+**M1/24h未宣称通过。** 最早满24h：VM 2026-09-07T21:26:45Z，AWS 21:36:44Z。
+Codex heartbeat `polymarket-24h`每小时只读复核；状态未变保持安静，有实质变化、失败或完成
+再提醒。MD invocation变化立即作废原窗口；零candidate不能代替真实proof命中。
+Quiet coverage见[T3.1l](tasks/T3.1l-quiet-reference-coverage.md)，reboot debt继续独立维护。
 
 ## Completed cards
 

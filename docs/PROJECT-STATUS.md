@@ -1,25 +1,39 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。最后更新：2026-09-06。本地维护通过 Mac/Linux 验收；生产存储恢复与新 24h soak 尚未完成。
+> 活文档。最后更新：2026-09-06。双机存储恢复与部署完成；新24h与quiet-market覆盖仍在验收。
 
-## 0. 当前维护状态（2026-09-06）
+## 0. 当前维护状态（2026-09-06 最终部署记录）
 
-- 本地代码 `9df4053`，分支 `codex/maintenance-20260906`；十张卡分别提交，见
-  [维护总览](maintenance-20260906.md)。原九项问题、T2.3m range scanner 和 Linux jq 1.6
-  整数兼容问题已修复；未新增依赖。两平台四门禁各 458 tests passed，1 ignored benchmark
-  已独立运行；完整外围脚本、Node、真实 Redis、`39912/34/3822/0` 回放通过。
-- reference-fork schema 5 / manifest 3 必须与新版 Rust/soak consumers 协调发布。
-  Redis view v2、raw/index/journal v1 不变；Dashboard 10ms 快档、500ms cache 保留。
-- **20:30 UTC 授权恢复进展**：用户已授权75%自动清理与部署。VM root/data 43%/71%，
-  AWS 54%/65%；Redis原PID保持且bgsave恢复ok。旧数据已冻结登记、validator输出已移至/data
-  bind；VM旧epoch32正常关闭。MD/validator在维护窗口内停止等待最终发布包。
-- 新增T2.3o/T2.3p压力清理、T3.1k 30h soft run、T3.4g整轮归档与root日志上限。
-  最新Rust `3b4f7e0`，本机473 tests与四门禁/外围/固定回放通过；Linux精确release正在生成。
-- **M1 尚未验收**。先恢复存储，再从新 START/RUN/proof/baseline 启动至少 24h strict soak；
-  旧 July 窗口不可续算，0 candidate 不证明 production reconciliation 已通过。
+应用运行 release `41aa691`（四个Linux ELF沿用已验39a4a67相同Rust树/SHA），collector只读工具
+已独立升级至 `200dde3`，其自身SHA被写入采集manifest。两机服务均运行，Redis原PID保持、
+bgsave恢复ok；未执行APT/reboot、未启动daily-temperature或交易程序。
 
-以下 July 的 PID、容量、读数和“正在运行”表述保留为 **2026-07-31 历史快照**，
-不代表当前现场或执行队列；当前状态以本节和维护总览为准。
+| 主机 | Root / Data | MD PID / Invocation | 正式validator run / START UTC |
+|---|---|---|---|
+| VM 192.168.50.110 | 40% / 71% | 1173221 / 1613375098494d7eb1be112575b14fc8 | 1788730005815-1174287 / 2026-09-06T21:26:45Z |
+| AWS 52.209.114.170 | 49% / 65% | 1107320 / 418c77fe6573468db28ffa6bf9473ed0 | 1788730604030-1108995 / 2026-09-06T21:36:44Z |
+
+- `pm-storage.timer`每五分钟运行，75%触发、实测清至70%，失败/保护空间不足明确非零。
+  旧native retention timer停用，controller串行调用它；closed和sealed archive最近24h受保护。
+- validator输出已bind至/data，30h soft limit等既有proof排空后FINAL/自动restart；独立root
+  archive oneshot解决服务namespace跨bind的EXDEV。主validator的两个reference路径保持ro。
+  native journald/rsyslog已设上限与hourly轮转，避免根盘继续累积巨型summary。
+- Mac/Linux四门禁均473 passed / 0 failed / 1既有ignored benchmark；真实Redis1/1、外围
+  脚本/Node11/Python8、固定回放39912/34/3822/0通过。未新增依赖。
+- VM warmup13round/312checks、AWS21round/504checks通过，DRIFT/UNAVAILABLE0。
+  VM实测正常MD epoch1 closed(140,412,476B)→epoch2；validator临时1秒soft limit的自动
+  FINAL→归档→新run通过后恢复108000秒。测试run均独立归档，不混入正式窗口。
+- VM正式collector已完整封存：61round/1464checks raw audit PASS、24/24 comparison PASS、
+  无未恢复VIEW_DIRTY；曾失败的早期快照也保留。VM continuity/proof/baseline已绑定，health/
+  verdict timers恢复。AWS正式45round/1080checks时DRIFT/UNAVAILABLE0，但两只quiet ETH
+  token固定REST落后WS2ms、深度差15.09，正式覆盖保持REVIEW，未重置run或降低门禁。
+
+**M1/24h未宣称通过。** 最早满24h：VM 2026-09-07T21:26:45Z，AWS 21:36:44Z。
+Codex heartbeat `polymarket-24h`每小时只读复核；状态未变保持安静，有实质变化、失败或完成
+再提醒。MD invocation变化立即作废原窗口；零candidate不能代替真实proof命中。
+Quiet coverage见[T3.1l](tasks/T3.1l-quiet-reference-coverage.md)，reboot debt继续独立维护。
+
+以下July身份/状态均保留为历史快照，不代表当前运行。
 
 ## 1. 背景与目标
 从零重构 Polymarket 毫秒级套利的市场数据基础设施。旧系统（AWS Ireland `/data/projects/`，Python runtime + Rust executor + Redis）的根本问题：**没有做到真正的 mirror orderbook**——WS 事件写 Redis 再读回算信号，靠 30s/120s 轮询事后发现漂移，Redis 在热路径上，效率低；hash 从不校验；漂移从不自动修复。详见 `docs/legacy-orderbook-audit.md`（12 条缺陷 D01–D12）与 `docs/marketdata-incident.md`（executor 冻结根因）。

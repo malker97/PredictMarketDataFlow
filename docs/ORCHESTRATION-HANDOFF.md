@@ -2,23 +2,18 @@
 
 本文件让 GPT-5.6 SOL（Codex CLI）作为**调度者+执行者**接手，把里程碑 1 剩余任务跑完。先读 `docs/PROJECT-STATUS.md` 掌握全局，再按本文件的协议执行。
 
-## 当前队列（2026-09-06，覆盖下方 July 历史队列）
+## 当前队列（2026-09-06 最终部署记录）
 
-用户已明确授权两机 75% 自动清理及部署；不再等待旧窗口问题。存储恢复已执行：VM
-root/data 为 43%/71%，AWS 为 54%/65%；两机 Redis 原 PID 保持且 bgsave 恢复 ok。
-旧失败窗口与录制 store 已冻结，新的相同 canonical bind 根与 validator 数据盘 bind 已就绪。
-VM 旧 epoch 32 正常 flush/closed 后退出；AWS 原 retention 自然 ENOSPC 失败后才换根。
+用户已授权的75%滚动清理与双机部署完成，应用release41aa691，collector工具200dde3。
+当前服务身份、run、容量和证据以`docs/HANDOFF.md`为准；不再等待旧窗口问题。
 
-T2.3o/T2.3p 实现 75→70 实测回收；T3.1k 30h soft validator run；T3.4g 负责整轮归档、
-持久化压力状态、五分钟 timer 与 native root 日志轮转。最新 Rust `3b4f7e0`，组合本机
-473 tests/四门禁/外围/回放通过。当前正在准备精确 Linux release，生产 MD/validator
-在已授权窗口内停止；不要把历史 PID 或旧 REVIEW 当作运行健康。
+1. 保持VM/AWS正式run，按原始证据完成86400秒strict soak；最早分别为9月7日21:26:45Z、
+   21:36:44Z。heartbeat polymarket-24h已每小时观察，避免创建重复监控。
+2. AWS两只quiet ETH token持续2ms/15.09深度差导致正式coverage REVIEW，见T3.1l。
+   不改动数据、freshness或run来取得PASS；没有独立proof不得称REFERENCE_STALE。
+3. M1未关闭，真实reconciliation命中及AWS reboot debt继续独立验收，暂缓M2/M3与扩容。
 
-1. 精确 release/rollback，先 VM canary、正常 MD epoch rollover 与 retention 门禁，再 AWS。
-2. 新 run 使用新 START/RUN/proof/baseline；VM ExecStartPre 会归档旧 sidecars，因此先
-   start 新 validator、再从真实 run/process identity 建立正式绑定。
-3. 至少 86,400 秒 strict soak、真实 reconciliation 和 AWS reboot debt 继续独立验收。
-   改变 MD invocation 必须重算窗口，零 candidate 不能替代真实 proof 命中。
+以下July/中间部署身份仅用于历史溯源。
 
 ## 你的角色
 你既写代码也自我调度。按任务卡逐个推进，每个任务：读卡 → 实现 → 本机验收 → 单任务一 commit → 更新卡的「结果记录」。**溯源链就是 `docs/tasks/T*.md` + 每任务一条 commit。**

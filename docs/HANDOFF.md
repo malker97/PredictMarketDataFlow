@@ -1,36 +1,52 @@
 # Polymarket maintenance handoff — 2026-09-06
 
-先读 `docs/PROJECT-STATUS.md` 当前状态，再读 `docs/maintenance-20260906.md`。
-`docs/ORCHESTRATION-HANDOFF.md` 保留工作协议与完整 release/rollback 流程；其中 July
-队列和旧 PID/容量数据是历史快照，不是当前执行指令。
+## 当前结果
 
-## 已完成
+应用运行 release `41aa691`（四个Linux ELF沿用已验39a4a67相同Rust树/SHA），collector只读工具
+已独立升级至 `200dde3`，其自身SHA被写入采集manifest。两机服务均运行，Redis原PID保持、
+bgsave恢复ok；未执行APT/reboot、未启动daily-temperature或交易程序。
 
-- 分支 `codex/maintenance-20260906`；维护代码 `9df4053`，十张卡各一个 commit。
-- 原九项缺陷、T2.3m range scanner 和 Linux jq 1.6 health 整数校验问题均已修复。
-- Mac/Linux 四门禁各 458 tests passed；1 ignored benchmark 已单独运行。Node 11、Python 8、
-  完整 shell/continuity、真实 Redis 和 `39912/34/3822/0` 回放通过。
-- Redis view v2、raw/index/journal v1 保留；reference-fork schema 5 / manifest 3 的 Rust 与
-  soak consumers 必须匹配。Dashboard 10ms 轮询和 500ms cache 保留。
+| 主机 | Root / Data | MD PID / Invocation | 正式validator run / START UTC |
+|---|---|---|---|
+| VM 192.168.50.110 | 40% / 71% | 1173221 / 1613375098494d7eb1be112575b14fc8 | 1788730005815-1174287 / 2026-09-06T21:26:45Z |
+| AWS 52.209.114.170 | 49% / 65% | 1107320 / 418c77fe6573468db28ffa6bf9473ed0 | 1788730604030-1108995 / 2026-09-06T21:36:44Z |
 
-## 当前部署窗口（2026-09-06 20:30 UTC）
+- `pm-storage.timer`每五分钟运行，75%触发、实测清至70%，失败/保护空间不足明确非零。
+  旧native retention timer停用，controller串行调用它；closed和sealed archive最近24h受保护。
+- validator输出已bind至/data，30h soft limit等既有proof排空后FINAL/自动restart；独立root
+  archive oneshot解决服务namespace跨bind的EXDEV。主validator的两个reference路径保持ro。
+  native journald/rsyslog已设上限与hourly轮转，避免根盘继续累积巨型summary。
+- Mac/Linux四门禁均473 passed / 0 failed / 1既有ignored benchmark；真实Redis1/1、外围
+  脚本/Node11/Python8、固定回放39912/34/3822/0通过。未新增依赖。
+- VM warmup13round/312checks、AWS21round/504checks通过，DRIFT/UNAVAILABLE0。
+  VM实测正常MD epoch1 closed(140,412,476B)→epoch2；validator临时1秒soft limit的自动
+  FINAL→归档→新run通过后恢复108000秒。测试run均独立归档，不混入正式窗口。
+- VM正式collector已完整封存：61round/1464checks raw audit PASS、24/24 comparison PASS、
+  无未恢复VIEW_DIRTY；曾失败的早期快照也保留。VM continuity/proof/baseline已绑定，health/
+  verdict timers恢复。AWS正式45round/1080checks时DRIFT/UNAVAILABLE0，但两只quiet ETH
+  token固定REST落后WS2ms、深度差15.09，正式覆盖保持REVIEW，未重置run或降低门禁。
 
-用户已授权 75% 自动回收与两机部署。T3.4f 的存储恢复已执行，VM root/data 为43%/71%，
-AWS为54%/65%；两机 Redis PID保持且bgsave ok。旧日志备份已校验，旧store冻结登记，
-当前canonical录制根重新bind，validator输出已bind到/data。VM旧epoch32正常关闭。
-当前MD/validator已停止等待精确发布包；Dashboard尚未切版，不能据旧页面判断新版本效果。
+**M1/24h未宣称通过。** 最早满24h：VM 2026-09-07T21:26:45Z，AWS 21:36:44Z。
+Codex heartbeat `polymarket-24h`每小时只读复核；状态未变保持安静，有实质变化、失败或完成
+再提醒。MD invocation变化立即作废原窗口；零candidate不能代替真实proof命中。
+Quiet coverage见[T3.1l](tasks/T3.1l-quiet-reference-coverage.md)，reboot debt继续独立维护。
 
-新增 T2.3o/T2.3p/T3.1k 与 T3.4g，Rust `3b4f7e0`，本机473 tests与全部门禁通过。
-下一步为 VM canary/正常rollover/retention，再同步AWS；各自启动全新窗口。
-24h strict、真实proof命中与reboot debt仍未关闭。后续现场结果写回T3.4f及维护总览。
+## 发布与证据
 
-## 环境与约束
+- 分支 `codex/maintenance-20260906`；原审查问题、T2.3m、75%回收、validator滚动及部署发现的
+  namespace/clock-provider问题均已分卡修复并验收。完整溯源见[维护总览](maintenance-20260906.md)。
+- VM release `/home/zhengmao/releases/polymarket-20260906T212900Z-41aa691`；AWS release
+  `/opt/polymarket/releases/polymarket-20260906T212900Z-41aa691`。四bin live/proc/release SHA已核对。
+- 包 `data/storage-rollout-20260906/release-41aa691.tar.gz`，SHA
+  `61fc38bf32ba4fb13e20a6edefaea8ccd8dedd3201d165444e5409a367e165a6`。
+- VM证据 `data/storage-rollout-20260906/vm-post-release-evidence.tar.gz`，28文件manifest独立核验；
+  AWS摘要 `data/storage-rollout-20260906/aws-final-41aa691/SUMMARY.json`，完整tar同目录。
+- 旧日志备份/冻结metadata/删除receipt均保留。当前与rollback release保留；仅清理本任务
+  已校验上传临时包和隔离Docker两个容器/专用network，原59容器、镜像缓存未动。
 
-- 仓库 `/Users/zhengmao/Documents/polymarket`；VM `zhengmao@192.168.50.110`，soak路径
-  `/home/zhengmao/soak`；AWS `i-09ec2838e7c2b69e5` / `52.209.114.170`。保存的旧 SSH alias
-  地址已过期，不可直接沿用；未修改 SSH 配置。
-- Cargo 使用 `--offline`，每张代码卡通过 build/test/clippy（零 warning）/fmt 后提交。
-- 一次一张卡，不并发编辑同一仓库，保留无关文件；价格/数量使用既有定点类型和 wire spelling。
-- Redis 不进入热路径。temperature、信号引擎和 executor 未启动；T1.3e/T2.3e hardening、
-  temperature 扩容、M2/M3 暂缓，AWS reboot debt 待处理。
-- 没有建立新的 production run 或 follow-up monitor；新窗口开始后才能绑定对应身份和验收。
+## 继续执行时
+
+先读上述当前状态、[T3.4f](tasks/T3.4f-dual-host-storage-recovery.md)与
+[T3.1l](tasks/T3.1l-quiet-reference-coverage.md)。先刷新实时身份；July和部署中间PID均是历史。
+保持原始数据与fail-closed契约，不用自动重启/新run掩盖REVIEW。需要改变data-plane invocation
+时重新建立完整窗口。工作协议与release/rollback细节在`docs/ORCHESTRATION-HANDOFF.md`。
