@@ -15,12 +15,12 @@ EnvironmentFile=/etc/pm-validator/%i.env
 ExecStart=/usr/local/bin/pm-validator
 ReadOnlyPaths=/var/lib/pm-reference-evidence
 
-Restart=on-failure
+Restart=always
 RestartSec=10s
 TimeoutStopSec=120s
 KillSignal=SIGTERM
 
-StandardOutput=journal
+StandardOutput=null
 StandardError=journal
 SyslogIdentifier=pm-validator-%i
 UMask=0027

@@ -37,6 +37,7 @@ Options:
   --output PATH                 Append-only JSONL path (default: pm-validator.jsonl)
   --interval-ms N               Validation interval (default: 30000)
   --summary-interval-ms N       Periodic report interval (default: 60000)
+  --max-run-secs N             Soft run limit; drain existing proofs before exit (0 disables)
   --exchange-freshness-ms N     Maximum exchange timestamp age (default: 10000)
   --publication-freshness-ms N  Maximum top/snapshot publish age (default: 150000)
   --freshness-ms N              Deprecated compatibility alias; sets both dimensions
@@ -65,6 +66,7 @@ Options:
 Environment fallbacks:
   PM_VALIDATOR_ASSETS, PM_VALIDATOR_CATALOG_SOURCE, PM_VALIDATOR_REDIS_URL, PM_VALIDATOR_CLOB_URL,
   PM_VALIDATOR_OUTPUT, PM_VALIDATOR_INTERVAL_MS, PM_VALIDATOR_SUMMARY_INTERVAL_MS,
+  PM_VALIDATOR_MAX_RUN_SECS (default: 0),
   PM_VALIDATOR_EXCHANGE_FRESHNESS_MS, PM_VALIDATOR_PUBLICATION_FRESHNESS_MS,
   PM_VALIDATOR_FRESHNESS_MS (deprecated compatibility fallback),
   PM_VALIDATOR_RACE_WINDOW_MS,
@@ -242,6 +244,7 @@ struct Cli {
     output: PathBuf,
     interval: Duration,
     summary_interval: Duration,
+    max_run: Duration,
     exchange_freshness: Duration,
     publication_freshness: Duration,
     race_window: Duration,
@@ -932,6 +935,7 @@ impl Cli {
         let mut interval_ms = env_millis(&mut read_env, "PM_VALIDATOR_INTERVAL_MS", 30_000)?;
         let mut summary_interval_ms =
             env_millis(&mut read_env, "PM_VALIDATOR_SUMMARY_INTERVAL_MS", 60_000)?;
+        let mut max_run_secs = env_u64(&mut read_env, "PM_VALIDATOR_MAX_RUN_SECS", 0)?;
         let legacy_freshness_env = env_optional_millis(&mut read_env, "PM_VALIDATOR_FRESHNESS_MS")?;
         let exchange_freshness_env =
             env_optional_millis(&mut read_env, "PM_VALIDATOR_EXCHANGE_FRESHNESS_MS")?;
@@ -1033,6 +1037,10 @@ impl Cli {
                 "--summary-interval-ms" => {
                     summary_interval_ms =
                         parse_millis(flag, &option_value(inline_value, &mut arguments, flag)?)?;
+                }
+                "--max-run-secs" => {
+                    max_run_secs =
+                        parse_u64(flag, &option_value(inline_value, &mut arguments, flag)?)?;
                 }
                 "--freshness-ms" => {
                     legacy_freshness_cli = Some(parse_millis(
@@ -1222,6 +1230,7 @@ impl Cli {
             output,
             interval: Duration::from_millis(interval_ms),
             summary_interval: Duration::from_millis(summary_interval_ms),
+            max_run: Duration::from_secs(max_run_secs),
             exchange_freshness: Duration::from_millis(exchange_freshness_ms),
             publication_freshness: Duration::from_millis(publication_freshness_ms),
             race_window: Duration::from_millis(race_window_ms),
@@ -1246,13 +1255,47 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let mut cli = match Cli::parse().map_err(invalid_input)? {
+    let cli = match Cli::parse().map_err(invalid_input)? {
         CliCommand::Run(cli) => cli,
         CliCommand::Help => {
             print!("{HELP}");
             return Ok(());
         }
     };
+    run_with_cli(*cli).await
+}
+
+fn run_limit_reached(max_run: Duration, elapsed: Duration) -> bool {
+    !max_run.is_zero() && elapsed >= max_run
+}
+
+fn proofs_drained(reference: Option<&ReferenceForkRuntime>) -> bool {
+    reference.is_none_or(|reference| {
+        reference.open_candidates.is_empty() && reference.queued_candidates.is_empty()
+    })
+}
+
+fn record_validation<W: Write>(
+    history: &mut HistoryTracker,
+    jsonl: &mut JsonlWriter<W>,
+    reference: Option<&mut ReferenceForkRuntime>,
+    round: u64,
+    inspection: &ValidationInspection,
+    accept_new_candidates: impl FnOnce() -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let event = history.record(round, inspection.outcome.clone());
+    jsonl.write_record(&event)?;
+    if let Some(reference) = reference {
+        if accept_new_candidates() {
+            reference.observe_validation(&event, inspection)?;
+        }
+        reference.queue_convergences(&event, inspection)?;
+        reference.drain_results()?;
+    }
+    Ok(())
+}
+
+async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
     if cli.legacy_freshness_used {
         eprintln!(
             "pm-validator: --freshness-ms/PM_VALIDATOR_FRESHNESS_MS is deprecated; migrate to the exchange/publication-specific settings"
@@ -1299,6 +1342,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .open(&cli.output)?;
     let mut jsonl = JsonlWriter::new(BufWriter::new(file));
     let started_at_ms = unix_timestamp_ms();
+    let run_started = Instant::now();
     let run_id = format!("{started_at_ms}-{}", std::process::id());
     let mut history = HistoryTracker::new(run_id.clone(), started_at_ms);
     let mut reference_fork = cli
@@ -1327,8 +1371,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
     reference_retry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    let mut draining = false;
 
     loop {
+        if !draining && run_limit_reached(cli.max_run, run_started.elapsed()) {
+            draining = true;
+            eprintln!("pm-validator: soft run limit reached; recording raw validations while draining existing proof candidates");
+        }
+        // This loop boundary is never inside a partially written validation round.
+        if draining && rounds_completed > 0 && proofs_drained(reference_fork.as_ref()) {
+            break;
+        }
         tokio::select! {
             result = &mut shutdown => {
                 result?;
@@ -1357,13 +1410,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 );
                 for asset_id in &expected_assets {
                     let inspection = validator.inspect_asset(asset_id).await;
-                    let event = history.record(round, inspection.outcome.clone());
-                    jsonl.write_record(&event)?;
-                    if let Some(reference) = reference_fork.as_mut() {
-                        reference.observe_validation(&event, &inspection)?;
-                        reference.queue_convergences(&event, &inspection)?;
-                        reference.drain_results()?;
-                    }
+                    record_validation(
+                        &mut history,
+                        &mut jsonl,
+                        reference_fork.as_mut(),
+                        round,
+                        &inspection,
+                        || !run_limit_reached(cli.max_run, run_started.elapsed()),
+                    )?;
                 }
                 let _ = history.complete_round(round, unix_timestamp_ms());
                 rounds_completed = round;
@@ -1597,6 +1651,365 @@ mod tests {
                 "last_trade_price": null
             }))
             .expect("test convergence book"),
+        }
+    }
+
+    fn run_limit_inspection(timestamp: &str, mismatch: bool) -> ValidationInspection {
+        let now = unix_timestamp_ms();
+        let mut rest: pm_core::types::rest::OrderBookResponse =
+            serde_json::from_value(serde_json::json!({
+                "market":"condition-a", "asset_id":"asset-a", "timestamp":timestamp, "hash":"",
+                "bids":[{"price":"0.49","size":"7"}], "asks":[{"price":"0.51","size":"8"}],
+                "min_order_size":"1", "tick_size":"0.01", "neg_risk":false, "last_trade_price":"0.5"
+            }))
+            .unwrap();
+        rest.hash = pm_orderbook::generate_orderbook_summary_hash(&rest).unwrap();
+        let mut view = rest.clone();
+        if mismatch {
+            view.bids[0].size = "9".parse().unwrap();
+        }
+        let view_hash = pm_orderbook::generate_orderbook_summary_hash(&view).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "outcome": {
+                "asset_id":"asset-a", "started_at_ms":now, "checked_at_ms":now, "elapsed_ms":0,
+                "verdict":if mismatch {"DRIFT"} else {"EXACT"},
+                "content_comparison":if mismatch {"MISMATCH"} else {"EXACT"},
+                "severity":"CRITICAL", "reason_codes":[], "timestamp_delta_ms":0,
+                "race_tolerance_ms":0, "view_sync_state":"Synced", "view_version":1,
+                "view_timestamp":timestamp, "rest_timestamp":timestamp,
+                "view_published_at_ms":now, "view_snapshot_published_at_ms":now,
+                "hashes":{"view_top_hash":view_hash,"view_snapshot_hash":view_hash,
+                    "rest_reported_hash":rest.hash,"rest_calculated_hash":rest.hash,
+                    "view_top_snapshot_match":true,"rest_reported_calculated_match":true,
+                    "all_three_match":!mismatch},
+                "diff":{"levels":[]}, "source_errors":[]
+            },
+            "view_snapshot_trusted":true, "rest_book_trusted":true,
+            "view_reference_producer_instance_id":"producer-a", "view_reference_root_causal_seq":1,
+            "view_top":{"schema_version":2,"view_version":1,"asset_id":"asset-a",
+                "condition_id":"condition-a","timestamp":timestamp,"published_at_ms":now,
+                "sync_state":"Synced","last_verified_hash":view_hash},
+            "view_snapshot":{"schema_version":2,"view_version":1,"asset_id":"asset-a",
+                "condition_id":"condition-a","timestamp":timestamp,"published_at_ms":now,
+                "sync_state":"Synced","last_verified_hash":view_hash,
+                "bids":view.bids,"asks":view.asks},
+            "rest_book":rest
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn soft_run_limit_defaults_overrides_and_boundaries() {
+        assert!(parse_cli(&["--asset", "asset-a"], &[])
+            .unwrap()
+            .max_run
+            .is_zero());
+        let cli = parse_cli(
+            &["--asset", "asset-a"],
+            &[("PM_VALIDATOR_MAX_RUN_SECS", "108000")],
+        )
+        .unwrap();
+        assert_eq!(cli.max_run, Duration::from_secs(108000));
+        let cli = parse_cli(
+            &["--asset", "asset-a", "--max-run-secs", "0"],
+            &[("PM_VALIDATOR_MAX_RUN_SECS", "108000")],
+        )
+        .unwrap();
+        assert!(cli.max_run.is_zero());
+        assert_eq!(
+            parse_cli(&["--asset", "asset-a", "--max-run-secs=2"], &[])
+                .unwrap()
+                .max_run,
+            Duration::from_secs(2)
+        );
+        for value in ["", "-1", "1.5", "invalid", "18446744073709551616"] {
+            assert!(parse_cli(&["--asset", "asset-a", "--max-run-secs", value], &[]).is_err());
+            assert!(parse_cli(
+                &["--asset", "asset-a"],
+                &[("PM_VALIDATOR_MAX_RUN_SECS", value)]
+            )
+            .is_err());
+        }
+        assert!(parse_cli(&["--asset", "asset-a", "--max-run-secs"], &[]).is_err());
+        assert!(!run_limit_reached(Duration::ZERO, Duration::MAX));
+        assert!(!run_limit_reached(
+            Duration::from_secs(1),
+            Duration::from_millis(999)
+        ));
+        assert!(run_limit_reached(
+            Duration::from_secs(1),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn soft_limit_keeps_raw_drift_and_drains_existing_convergence_retry_and_expiry() {
+        let path = env::temp_dir().join(format!(
+            "pm-validator-limit-proof-{}-{}.jsonl",
+            std::process::id(),
+            unix_timestamp_ms()
+        ));
+        let (job_sender, mut jobs) = mpsc::channel(16);
+        let (completions, result_receiver) = mpsc::unbounded_channel();
+        let run_id = "soft-limit-test";
+        let mut reference = ReferenceForkRuntime {
+            writer: JsonlWriter::new(BufWriter::new(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap(),
+            )),
+            tracker: ReferenceForkTracker::new(run_id, 1),
+            job_sender: Some(job_sender),
+            result_receiver,
+            worker: None,
+            open_candidates: BTreeSet::new(),
+            queued_candidates: BTreeSet::new(),
+            retained_candidates: BTreeMap::new(),
+            retained_convergences: BTreeMap::new(),
+            retained_locators: BTreeMap::new(),
+            candidate_deadlines: BTreeMap::new(),
+            attempt_states: BTreeMap::new(),
+            retry_policy: ReferenceProofRetryPolicy {
+                base_ms: 1,
+                max_ms: 2,
+                max_scan_attempts: 1,
+            },
+            max_pending_age_ms: DEFAULT_REFERENCE_FORK_MAX_PENDING_AGE_MS,
+            max_pending: 16,
+        };
+        let mut history = HistoryTracker::new(run_id, 1);
+        let mut raw = JsonlWriter::new(Vec::new());
+        let started = Instant::now();
+        let limit = Duration::from_secs(1);
+        for round in 1..=2 {
+            let inspection = run_limit_inspection("100", true);
+            history.begin_round(round, unix_timestamp_ms(), vec!["asset-a".to_owned()], true);
+            record_validation(
+                &mut history,
+                &mut raw,
+                Some(&mut reference),
+                round,
+                &inspection,
+                || !run_limit_reached(limit, started.elapsed()),
+            )
+            .unwrap();
+            history.complete_round(round, unix_timestamp_ms()).unwrap();
+            if round == 1 {
+                assert_eq!(reference.open_candidates.len(), 1);
+                tokio::time::advance(limit).await;
+            }
+        }
+        let id = reference.open_candidates.first().unwrap().clone();
+        assert_eq!(reference.open_candidates.len(), 1);
+        assert!(!proofs_drained(Some(&reference)));
+        let summary = history.summary(unix_timestamp_ms(), 2, ReportKind::Periodic);
+        assert_eq!(summary.counts.drift, 2);
+        assert!(!summary.soak.pass);
+        assert_eq!(
+            reference
+                .tracker
+                .summary(&summary, unix_timestamp_ms())
+                .counts
+                .candidates,
+            1
+        );
+
+        let inspection = run_limit_inspection("101", false);
+        history.begin_round(3, unix_timestamp_ms(), vec!["asset-a".to_owned()], true);
+        record_validation(
+            &mut history,
+            &mut raw,
+            Some(&mut reference),
+            3,
+            &inspection,
+            || false,
+        )
+        .unwrap();
+        history.complete_round(3, unix_timestamp_ms()).unwrap();
+        assert_eq!(jobs.try_recv().unwrap().candidate.candidate_id, id);
+        assert!(reference.queued_candidates.contains(&id));
+        assert!(!proofs_drained(Some(&reference)));
+        completions
+            .send(ReferenceProofCompletion {
+                candidate_id: id.clone(),
+                result: Ok(ReferenceForkProofAttempt {
+                    result: ReferenceForkProofResult::Verification(
+                        ReferenceForkVerification::Unresolved {
+                            reasons: BTreeSet::from([ReconciliationFailureReason::GateChanged]),
+                        },
+                    ),
+                    file_scan_started: false,
+                }),
+            })
+            .unwrap();
+        reference.drain_results().unwrap();
+        assert!(reference.open_candidates.contains(&id));
+        let retry_at = reference.attempt_states[&id].next_retry_at_ms;
+        reference.queue_ready_retries(retry_at).unwrap();
+        assert_eq!(jobs.try_recv().unwrap().candidate.candidate_id, id);
+        reference
+            .expire_pending_candidates(reference.candidate_deadlines[&id])
+            .unwrap();
+        assert!(proofs_drained(Some(&reference)));
+        reference
+            .queued_candidates
+            .insert("unfinished-io".to_owned());
+        assert!(!proofs_drained(Some(&reference)));
+        reference.queued_candidates.clear();
+        reference.stop_worker().await.unwrap();
+
+        let events = String::from_utf8(raw.into_inner())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<ValidationEvent>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.outcome.verdict == pm_validator::Verdict::Drift)
+                .count(),
+            2
+        );
+        let proof_records = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            proof_records
+                .iter()
+                .filter(|record| record["record_type"] == "reference_fork_candidate")
+                .count(),
+            1
+        );
+        assert!(proof_records.iter().any(|record| record["reason_codes"]
+            == serde_json::json!(["proof_pending_deadline_exceeded"])));
+        assert!(!proof_records.iter().any(|record| record["reason_codes"]
+            == serde_json::json!(["validator_stopped_before_proof_completed"])));
+        drop(reference);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn soft_limit_run_finishes_complete_rounds_with_one_flushed_final() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let path = env::temp_dir().join(format!(
+            "pm-validator-limit-final-{}-{}.jsonl",
+            std::process::id(),
+            unix_timestamp_ms()
+        ));
+        let cli = parse_cli(
+            &[
+                "--assets",
+                "asset-a,asset-b",
+                "--redis-url",
+                &format!("redis://{address}/"),
+                "--clob-url",
+                &format!("http://{address}"),
+                "--output",
+                path.to_str().unwrap(),
+                "--redis-timeout-ms",
+                "1",
+                "--rest-timeout-ms",
+                "1",
+                "--max-run-secs",
+                "1",
+            ],
+            &[],
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(90), run_with_cli(cli))
+            .await
+            .unwrap()
+            .unwrap();
+        let records = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["report_kind"] == "FINAL")
+                .count(),
+            1
+        );
+        let final_record = records.last().unwrap();
+        assert_eq!(final_record["report_kind"], "FINAL");
+        assert_eq!(final_record["latest_round"]["expected_asset_count"], 2);
+        assert_eq!(final_record["latest_round"]["checked_asset_count"], 2);
+        assert_eq!(final_record["latest_round"]["complete"], true);
+        std::fs::remove_file(&path).unwrap();
+
+        let reference_path = path.with_extension("reference.jsonl");
+        let cli = parse_cli(
+            &[
+                "--catalog-source",
+                "crypto-hourly",
+                "--redis-url",
+                &format!("redis://{address}/"),
+                "--clob-url",
+                &format!("http://{address}"),
+                "--output",
+                path.to_str().unwrap(),
+                "--reference-fork-output",
+                reference_path.to_str().unwrap(),
+                "--reference-evidence-dir",
+                env::temp_dir().to_str().unwrap(),
+                "--redis-timeout-ms",
+                "1",
+                "--rest-timeout-ms",
+                "1",
+                "--max-run-secs",
+                "1",
+            ],
+            &[],
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(90), run_with_cli(cli))
+            .await
+            .unwrap()
+            .unwrap();
+        for output in [&path, &reference_path] {
+            let records = std::fs::read_to_string(output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|record| record["report_kind"] == "FINAL")
+                    .count(),
+                1
+            );
+            assert_eq!(records.last().unwrap()["report_kind"], "FINAL");
+            std::fs::remove_file(output).unwrap();
+        }
+    }
+
+    #[test]
+    fn validator_deployment_rolls_soft_runs_without_duplicate_stdout_logs() {
+        for unit in [
+            include_str!("../../../infra/systemd/pm-validator@.service"),
+            include_str!("../../../infra/soak/pm-soak-validator.service"),
+        ] {
+            assert!(unit.lines().any(|line| line == "Restart=always"));
+            assert!(unit.lines().any(|line| line == "StandardOutput=null"));
+            assert!(unit.lines().any(|line| line == "StandardError=journal"));
+        }
+        for config in [
+            include_str!("../../../infra/aws/host/crypto-hourly-validator.env"),
+            include_str!("../../../infra/soak/crypto-hourly-validator.env"),
+            include_str!("../../../infra/systemd/pm-validator.env.example"),
+        ] {
+            assert!(config
+                .lines()
+                .any(|line| line == "PM_VALIDATOR_MAX_RUN_SECS=108000"));
         }
     }
 
