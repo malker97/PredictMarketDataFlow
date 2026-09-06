@@ -289,7 +289,7 @@ pub enum DirtyReason {
         /// Hash computed from the resulting local book.
         actual: String,
     },
-    /// An incremental event moved backward relative to the current engine timestamp.
+    /// An incremental event was older than or incomparable with the current engine timestamp.
     StaleEvent {
         /// Timestamp already installed on the local book.
         current_timestamp: String,
@@ -298,7 +298,7 @@ pub enum DirtyReason {
     },
     /// The market-data connection was lost.
     Disconnected,
-    /// A snapshot was older than the accepted watermark.
+    /// A live snapshot was older than or incomparable with the accepted watermark.
     SnapshotRollback {
         /// Current timestamp or explicit resync epoch used as the watermark.
         current_timestamp: String,
@@ -478,9 +478,9 @@ pub enum ApplyRejection {
         /// State that blocked the update.
         current: SyncStateKind,
     },
-    /// An incremental timestamp moved backward.
+    /// An incremental timestamp was older than or incomparable with the current timestamp.
     StaleEvent,
-    /// A snapshot timestamp moved backward.
+    /// A snapshot timestamp was older than or incomparable with the current timestamp.
     SnapshotRollback,
     /// One event contained incompatible hashes for the same asset.
     ConflictingHashes,
@@ -791,6 +791,9 @@ impl OrderBook {
     }
 
     /// Creates a book and treats the supplied complete snapshot as its initial resync result.
+    ///
+    /// With no prior timestamp floor, bootstrap installation may retain an opaque timestamp.
+    /// Later updates must still prove their order relative to that installed value.
     #[must_use]
     pub fn from_book_snapshot(snapshot: &(impl BookSnapshot + ?Sized)) -> Self {
         let mut book = Self::default();
@@ -805,7 +808,7 @@ impl OrderBook {
         let _ = self.apply_book_snapshot_checked(snapshot);
     }
 
-    /// Applies a live snapshot only while Synced, rejecting rollback or recovery shortcuts.
+    /// Applies a live snapshot only while Synced, rejecting older or unordered timestamps.
     ///
     /// Dirty and Resyncing books require begin_resync followed by complete_resync. A successfully
     /// installed snapshot must still pass the official hash before the state remains Synced.
@@ -821,7 +824,7 @@ impl OrderBook {
             return self.reject_not_synced();
         }
 
-        if self.snapshot_is_older(snapshot.timestamp(), self.timestamp.as_deref()) {
+        if self.timestamp_is_before_or_unordered(snapshot.timestamp(), self.timestamp.as_deref()) {
             let current_timestamp = self.timestamp.clone().unwrap_or_default();
             let reason = DirtyReason::SnapshotRollback {
                 current_timestamp,
@@ -893,7 +896,7 @@ impl OrderBook {
         }
         let prefix_proof_created_at_ms = allow_intra_batch_prefix_proof.then(unix_timestamp_ms);
 
-        if self.snapshot_is_older(&event.timestamp, self.timestamp.as_deref()) {
+        if self.timestamp_is_before_or_unordered(&event.timestamp, self.timestamp.as_deref()) {
             let reason = DirtyReason::StaleEvent {
                 current_timestamp: self.timestamp.clone().unwrap_or_default(),
                 event_timestamp: event.timestamp.clone(),
@@ -1084,7 +1087,7 @@ impl OrderBook {
         }
         let state = self.sync_state.kind();
         if matches!(state, SyncStateKind::Synced | SyncStateKind::Pending)
-            && self.snapshot_is_older(&event.timestamp, self.timestamp.as_deref())
+            && self.timestamp_is_before_or_unordered(&event.timestamp, self.timestamp.as_deref())
         {
             let reason = DirtyReason::StaleEvent {
                 current_timestamp: self.timestamp.clone().unwrap_or_default(),
@@ -1134,8 +1137,10 @@ impl OrderBook {
             .last_trade_event_timestamp
             .as_deref()
             .is_some_and(|current| {
-                compare_timestamps(&event.timestamp, current)
-                    .is_some_and(|ordering| ordering == Ordering::Less)
+                !matches!(
+                    compare_timestamps(&event.timestamp, current),
+                    Some(Ordering::Equal | Ordering::Greater)
+                )
             })
         {
             return false;
@@ -1322,7 +1327,8 @@ impl OrderBook {
     /// Starts a controlled resync from Dirty.
     ///
     /// Synced callers must explicitly mark the book dirty first; a second begin while already
-    /// Resyncing is rejected rather than silently changing the epoch.
+    /// Resyncing is rejected rather than silently changing the epoch. A requested epoch that is
+    /// incomparable with the existing floor remains an explicit bound and cannot be ignored.
     pub fn begin_resync(&mut self, epoch: impl Into<String>) -> Result<(), TransitionError> {
         if !matches!(self.sync_state, SyncState::Dirty { .. }) {
             return Err(TransitionError::BeginResyncRequiresDirty {
@@ -1333,13 +1339,22 @@ impl OrderBook {
         if let Some(timestamp) = self.timestamp.clone() {
             self.advance_resync_watermark(&timestamp);
         }
+        let requested_epoch_is_incomparable = !requested_epoch.is_empty()
+            && self
+                .resync_observed_watermark
+                .as_deref()
+                .is_some_and(|current| compare_timestamps(&requested_epoch, current).is_none());
         if !requested_epoch.is_empty() {
             self.advance_resync_watermark(&requested_epoch);
         }
-        let epoch = self
-            .resync_observed_watermark
-            .clone()
-            .unwrap_or(requested_epoch);
+        // An incomparable requested bound must not disappear inside a numeric/ISO max update.
+        let epoch = if requested_epoch_is_incomparable {
+            requested_epoch
+        } else {
+            self.resync_observed_watermark
+                .clone()
+                .unwrap_or(requested_epoch)
+        };
         self.sync_state = SyncState::Resyncing { epoch };
         Ok(())
     }
@@ -1396,11 +1411,17 @@ impl OrderBook {
 
         let mut candidate = self.clone();
         candidate.clear_ws_session_recovery_evidence();
-        let epoch = candidate
+        let mut epoch = candidate
             .resync_observed_watermark
             .clone()
             .or_else(|| candidate.timestamp.clone())
             .unwrap_or_default();
+        if let SyncState::Resyncing { epoch: requested } = &candidate.sync_state {
+            if !requested.is_empty() && compare_timestamps(requested, &epoch).is_none() {
+                // A fresh session clears incremental proof, not an explicit unordered bound.
+                epoch.clone_from(requested);
+            }
+        }
         candidate.sync_state = SyncState::Resyncing { epoch };
         let outcome = candidate.install_resync_snapshot(snapshot);
         if matches!(candidate.sync_state, SyncState::Synced { .. }) {
@@ -1708,6 +1729,13 @@ impl OrderBook {
         };
         let epoch_relation =
             (!epoch.is_empty()).then(|| compare_timestamps(snapshot.timestamp(), &epoch));
+        // Inspect only pre-existing floors. With no floor, the initial snapshot may still be
+        // retained as a hash-verified diagnostic root even if its timestamp is opaque.
+        let incomparable_existing_floor = self
+            .timestamp
+            .iter()
+            .chain(self.resync_observed_watermark.iter())
+            .any(|floor| compare_timestamps(snapshot.timestamp(), floor).is_none());
         let snapshot_precedes_epoch = epoch_relation == Some(Some(Ordering::Less));
         let rollback_replay_target = snapshot_precedes_epoch
             .then(|| {
@@ -1839,6 +1867,7 @@ impl OrderBook {
             snapshot_matches_observed_hash || verified_equal_cutoff.is_some();
         let epoch_is_incomparable = epoch_relation == Some(None);
         if epoch_is_incomparable
+            || incomparable_existing_floor
             || has_unknown_order
             || (has_non_monotonic_depth_order && !snapshot_strictly_covers_all_depth_events)
             || (self.resync_floor_requires_proof
@@ -2212,10 +2241,13 @@ impl OrderBook {
         }
     }
 
-    fn snapshot_is_older(&self, incoming: &str, current: Option<&str>) -> bool {
-        current
-            .and_then(|current| compare_timestamps(incoming, current))
-            .is_some_and(|ordering| ordering == Ordering::Less)
+    fn timestamp_is_before_or_unordered(&self, incoming: &str, current: Option<&str>) -> bool {
+        current.is_some_and(|current| {
+            !matches!(
+                compare_timestamps(incoming, current),
+                Some(Ordering::Equal | Ordering::Greater)
+            )
+        })
     }
 
     fn buffer_resync_delta(&mut self, event: &PriceChangeEvent) -> ApplyOutcome {
@@ -2301,11 +2333,7 @@ impl OrderBook {
                 true
             }
             Some(current) => {
-                let ordering = if event.timestamp == current.timestamp {
-                    Some(Ordering::Equal)
-                } else {
-                    compare_timestamps(&event.timestamp, &current.timestamp)
-                };
+                let ordering = compare_timestamps(&event.timestamp, &current.timestamp);
                 match ordering {
                     Some(Ordering::Less) => false,
                     Some(Ordering::Equal | Ordering::Greater) => {
@@ -2646,18 +2674,26 @@ fn ws_hash_proof_is_valid_at(entry: &VerifiedWsHashEntry, checked_at_ms: u64) ->
     }
 }
 
-/// Compares numeric millisecond or canonical ISO-8601 exchange timestamps without guessing.
+/// Compares numeric millisecond or UTC ISO-8601 exchange timestamps without guessing.
 ///
-/// Returns `None` when either value is outside those two explicitly supported domains.
+/// Numeric values contain only ASCII digits and must fit in a `u128`. ISO values use
+/// `YYYY-MM-DDTHH:MM:SS[.digits]Z`, with a valid Gregorian date and no leap second. Fractional
+/// precision may vary; absent or trailing zeroes do not change time ordering. Original strings
+/// remain untouched for hashing. Mixed domains, offsets, and unsupported values return `None`.
 #[must_use]
 pub fn compare_timestamps(left: &str, right: &str) -> Option<Ordering> {
-    match (left.parse::<u128>(), right.parse::<u128>()) {
-        (Ok(left), Ok(right)) => Some(left.cmp(&right)),
-        _ if looks_like_canonical_iso8601(left) && looks_like_canonical_iso8601(right) => {
-            Some(left.cmp(right))
-        }
-        _ => None,
+    if left.bytes().all(|byte| byte.is_ascii_digit())
+        && right.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some(left.parse::<u128>().ok()?.cmp(&right.parse::<u128>().ok()?));
     }
+    let (left_seconds, left_fraction) = utc_iso8601_parts(left)?;
+    let (right_seconds, right_fraction) = utc_iso8601_parts(right)?;
+    Some(
+        left_seconds
+            .cmp(right_seconds)
+            .then_with(|| left_fraction.cmp(right_fraction)),
+    )
 }
 
 fn tick_size_fence_is_covered(
@@ -2668,11 +2704,7 @@ fn tick_size_fence_is_covered(
     if fence.order_ambiguous {
         return false;
     }
-    let ordering = if snapshot_timestamp == fence.timestamp {
-        Some(Ordering::Equal)
-    } else {
-        compare_timestamps(snapshot_timestamp, &fence.timestamp)
-    };
+    let ordering = compare_timestamps(snapshot_timestamp, &fence.timestamp);
     match ordering {
         Some(Ordering::Greater) => true,
         Some(Ordering::Equal) => snapshot_tick_size.wire_eq(fence.expected),
@@ -2705,8 +2737,51 @@ fn latest_buffered_last_trade(
     })
 }
 
-fn looks_like_canonical_iso8601(value: &str) -> bool {
-    value.len() >= 20 && value.as_bytes().get(4) == Some(&b'-') && value.contains('T')
+fn utc_iso8601_parts(value: &str) -> Option<(&str, &str)> {
+    let seconds = value.get(..19)?;
+    if !seconds
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b':',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    let year = seconds[..4].parse::<u16>().ok()?;
+    let month = seconds[5..7].parse::<u8>().ok()?;
+    let day = seconds[8..10].parse::<u8>().ok()?;
+    let leap_year =
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0
+        || day > days_in_month
+        || seconds[11..13].parse::<u8>().ok()? > 23
+        || seconds[14..16].parse::<u8>().ok()? > 59
+        || seconds[17..19].parse::<u8>().ok()? > 59
+    {
+        return None;
+    }
+    let suffix = value.get(19..)?.strip_suffix('Z')?;
+    let fraction = if suffix.is_empty() {
+        ""
+    } else {
+        let fraction = suffix.strip_prefix('.')?;
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        fraction.trim_end_matches('0')
+    };
+    Some((seconds, fraction))
 }
 
 fn ordered_levels(levels: &BTreeMap<Price, Size>, order: LevelOrder) -> Vec<BookLevel> {
@@ -2883,6 +2958,260 @@ mod tests {
         bookkeeping_only.counters.rejected_events = 99;
         bookkeeping_only.recovery_token.revision = 99;
         assert!(baseline.reference_replay_equivalent(&bookkeeping_only));
+    }
+
+    #[test]
+    fn timestamp_ordering_validates_numeric_and_utc_iso_domains_without_rounding() {
+        for (earlier, later) in [
+            ("9", "10"),
+            ("2026-07-24T12:00:00Z", "2026-07-24T12:00:00.001Z"),
+            ("2026-07-24T12:00:00.009Z", "2026-07-24T12:00:00.01Z"),
+            (
+                "2026-07-24T12:00:00.1Z",
+                "2026-07-24T12:00:00.100000000000000000001Z",
+            ),
+            ("2026-07-24T12:00:00.999Z", "2026-07-24T12:00:01Z"),
+            ("2000-02-29T23:59:59Z", "2000-03-01T00:00:00Z"),
+            ("2024-02-29T00:00:00Z", "2024-03-01T00:00:00Z"),
+        ] {
+            assert_eq!(compare_timestamps(earlier, later), Some(Ordering::Less));
+            assert_eq!(compare_timestamps(later, earlier), Some(Ordering::Greater));
+        }
+        for (left, right) in [
+            ("000123", "123"),
+            ("2026-07-24T12:00:00Z", "2026-07-24T12:00:00.000Z"),
+            ("2026-07-24T12:00:00.1Z", "2026-07-24T12:00:00.1000Z"),
+            ("2026-07-24T12:00:00.010Z", "2026-07-24T12:00:00.01Z"),
+        ] {
+            assert_eq!(compare_timestamps(left, right), Some(Ordering::Equal));
+            assert_eq!(compare_timestamps(right, left), Some(Ordering::Equal));
+        }
+        for invalid in [
+            "",
+            "+100",
+            "-100",
+            " 100",
+            "100 ",
+            "340282366920938463463374607431768211456",
+            "2026-07-24T12:00:00+00:00",
+            "2026-07-24T12:00:00-04:00",
+            "2026-07-24T12:00:00.Z",
+            "2026-07-24T12:00:00.1.2Z",
+            "2026-07-24T12:00:00.１２Z",
+            "2026-07-24T12:00:00z",
+            "2026-07-24 12:00:00Z",
+            "2026-07-24T12:00:00Zjunk",
+            "2026-02-29T12:00:00Z",
+            "1900-02-29T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+            "2026-00-01T12:00:00Z",
+            "2026-13-01T12:00:00Z",
+            "2026-07-00T12:00:00Z",
+            "2026-07-24T24:00:00Z",
+            "2026-07-24T12:60:00Z",
+            "2026-07-24T12:00:60Z",
+            "2026-💥T12:00:00.00Z",
+        ] {
+            assert_eq!(compare_timestamps(invalid, invalid), None, "{invalid}");
+            assert_eq!(compare_timestamps(invalid, "100"), None, "{invalid}");
+            assert_eq!(
+                compare_timestamps("2026-07-24T12:00:00Z", invalid),
+                None,
+                "{invalid}"
+            );
+        }
+        assert_eq!(compare_timestamps("100", "2026-07-24T12:00:00Z"), None);
+    }
+
+    #[test]
+    fn all_snapshot_paths_reject_older_or_incomparable_iso_and_preserve_wire_hashes() {
+        let initial = signed_snapshot(
+            "2026-07-24T12:00:00.001Z",
+            vec![level("0.3", "10")],
+            vec![level("0.7", "30")],
+        );
+        for mode in ["live", "rest", "fresh_ws"] {
+            for timestamp in [
+                "2026-07-24T12:00:00Z",
+                "2026-07-24T13:00:00+02:00",
+                "2026-07-24T12:00:00.badZ",
+                "1784894400002",
+                "2026-07-24T12:00:00.100000Z",
+            ] {
+                let mut incoming = initial.clone();
+                incoming.timestamp = timestamp.to_owned();
+                incoming.bids = vec![level("0.4", "20")];
+                incoming.hash = generate_orderbook_summary_hash(&incoming).unwrap();
+                let mut book = OrderBook::from_book_snapshot(&initial);
+                let outcome = match mode {
+                    "live" => book.apply_book_snapshot_checked(&incoming),
+                    "rest" => {
+                        book.mark_dirty(DirtyReason::ExternalMark);
+                        book.begin_resync(initial.timestamp.clone()).unwrap();
+                        book.complete_resync(&incoming).unwrap()
+                    }
+                    "fresh_ws" => {
+                        book.mark_dirty(DirtyReason::Disconnected);
+                        book.complete_ws_session_snapshot(&incoming).unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                if timestamp.ends_with(".100000Z") {
+                    assert!(matches!(
+                        outcome,
+                        ApplyOutcome::Applied { verified: true, .. }
+                    ));
+                    assert_eq!(book.timestamp(), Some(timestamp));
+                    assert_eq!(book.calculate_hash().unwrap(), incoming.hash);
+                    let mut normalized = incoming.clone();
+                    normalized.timestamp = "2026-07-24T12:00:00.1Z".to_owned();
+                    assert_ne!(
+                        generate_orderbook_summary_hash(&normalized).unwrap(),
+                        incoming.hash
+                    );
+                } else {
+                    assert!(!book.sync_state().is_synced(), "{mode} {timestamp}");
+                    assert_eq!(book.timestamp(), Some(initial.timestamp.as_str()));
+                    assert_eq!(book.best_bid(), Some(level("0.3", "10")));
+                    assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_delta_tick_and_last_trade_cannot_replace_an_unordered_timestamp_fence() {
+        let initial = signed_snapshot(
+            "2026-07-24T12:00:00.001Z",
+            vec![level("0.3", "10")],
+            vec![level("0.7", "30")],
+        );
+        for timestamp in [
+            "2026-07-24T12:00:00Z",
+            "2026-07-24T12:00:00+00:00",
+            "2026-07-24T12:00:00.badZ",
+            "1784894400002",
+        ] {
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            let mut event = change(timestamp, "0.4", "20", Side::Buy, None);
+            let mut authority = book.clone();
+            apply_unchecked(&mut authority, &event);
+            event.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+            assert_eq!(
+                book.apply_price_change_checked(&event),
+                ApplyOutcome::Rejected {
+                    reason: ApplyRejection::StaleEvent
+                }
+            );
+            assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            assert!(!book.apply_tick_size_change(&TickSizeChangeEvent {
+                asset_id: initial.asset_id.clone(),
+                market: initial.market.clone(),
+                old_tick_size: initial.tick_size,
+                new_tick_size: price("0.001"),
+                timestamp: timestamp.to_owned(),
+            }));
+            assert!(!book.sync_state().is_synced());
+            assert_eq!(book.tick_size(), Some(initial.tick_size));
+            assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            assert!(book.observe_last_trade_price(&last_trade_event("0.6", &initial.timestamp)));
+            let candidates = book.announced_last_trade_candidates.clone();
+            assert!(!book.observe_last_trade_price(&last_trade_event("0.7", timestamp)));
+            assert_eq!(
+                book.last_trade_event_timestamp.as_deref(),
+                Some(initial.timestamp.as_str())
+            );
+            assert_eq!(book.announced_last_trade_candidates, candidates);
+        }
+    }
+
+    #[test]
+    fn explicit_incomparable_epoch_cannot_discard_an_existing_recovery_floor() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        for epoch in ["opaque-epoch", "2026-07-24T12:00:00Z"] {
+            for timestamp in ["200", "2026-07-24T12:00:01Z"] {
+                let mut incoming = initial.clone();
+                incoming.timestamp = timestamp.to_owned();
+                incoming.bids = vec![level("0.4", "20")];
+                incoming.hash = generate_orderbook_summary_hash(&incoming).unwrap();
+                let mut book = OrderBook::from_book_snapshot(&initial);
+                book.mark_dirty(DirtyReason::ExternalMark);
+                book.begin_resync(epoch).unwrap();
+                assert!(
+                    matches!(book.sync_state(), SyncState::Resyncing { epoch: actual } if actual == epoch)
+                );
+                let _ = book.complete_resync(&incoming).unwrap();
+                assert!(!book.sync_state().is_synced(), "{epoch} {timestamp}");
+                assert_eq!(book.timestamp(), Some("100"));
+                assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+
+                let mut book = OrderBook::from_book_snapshot(&initial);
+                book.mark_dirty(DirtyReason::Disconnected);
+                book.begin_resync(epoch).unwrap();
+                let _ = book.complete_ws_session_snapshot(&incoming).unwrap();
+                assert!(
+                    !book.sync_state().is_synced(),
+                    "fresh_ws {epoch} {timestamp}"
+                );
+                assert_eq!(book.timestamp(), Some("100"));
+                assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_initial_root_remains_supported_but_same_string_cannot_prove_coverage() {
+        let timestamp = "2026-02-30T12:00:00Z";
+        let initial = signed_snapshot(
+            timestamp,
+            vec![level("0.3", "10")],
+            vec![level("0.7", "30")],
+        );
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        assert!(book.sync_state().is_synced());
+        assert_eq!(book.timestamp(), Some(timestamp));
+        assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+        assert_eq!(
+            book.apply_book_snapshot_checked(&initial),
+            ApplyOutcome::Rejected {
+                reason: ApplyRejection::SnapshotRollback
+            }
+        );
+
+        let fence = ResyncTickSizeFence {
+            timestamp: timestamp.to_owned(),
+            expected: price("0.001"),
+            order_ambiguous: false,
+        };
+        assert!(!tick_size_fence_is_covered(
+            &fence,
+            timestamp,
+            fence.expected
+        ));
+        let tick = TickSizeChangeEvent {
+            asset_id: initial.asset_id.clone(),
+            market: initial.market.clone(),
+            old_tick_size: initial.tick_size,
+            new_tick_size: fence.expected,
+            timestamp: timestamp.to_owned(),
+        };
+        assert!(!book.apply_tick_size_change(&tick));
+        assert!(!book.apply_tick_size_change(&tick));
+        assert!(
+            book.resync_tick_size_fence
+                .as_ref()
+                .unwrap()
+                .order_ambiguous
+        );
+
+        book.begin_resync(timestamp).unwrap();
+        let _ = book.complete_resync(&initial).unwrap();
+        assert!(!book.sync_state().is_synced());
+        assert_eq!(book.calculate_hash().unwrap(), initial.hash);
     }
 
     #[test]
