@@ -395,8 +395,6 @@ fn run_retention_with_capacity_reader(
     config: &RetentionConfig,
     mut read_capacity: impl FnMut() -> Result<FilesystemCapacity, RetentionError>,
 ) -> Result<RetentionReport, RetentionError> {
-    let before_capacity = read_capacity()?;
-    validate_policy(config, before_capacity)?;
     validate_source(&config.source)?;
     let root = validate_root(&config.root)?;
     validate_root_marker(&root)?;
@@ -415,6 +413,8 @@ fn run_retention_with_capacity_reader(
     }
     reject_symlink_components(&source_root)?;
     let _retention_lock = lock_retention_source(&source_root)?;
+    let before_capacity = read_capacity()?;
+    validate_policy(config, before_capacity)?;
 
     let mut lifecycles = load_lifecycles(&manifests, &config.source)?;
     for lifecycle in lifecycles.values() {
@@ -543,6 +543,15 @@ fn run_retention_with_capacity_reader(
         // byte behind a full digest pass over every candidate; retain both existing SHA guards.
         if !pending_intent {
             validate_closed_directory_digest(closed, &source_root)?;
+        }
+        if config.mode == RetentionMode::Apply && !pending_intent && reason == "disk_pressure" {
+            // Digest validation may take minutes. Another cleanup can satisfy the target while
+            // it runs; refresh before committing a new pressure-only deletion obligation.
+            selection_capacity = read_capacity()?;
+            validate_policy(config, selection_capacity)?;
+            if used_percent(selection_capacity)? <= config.watermarks.low_percent {
+                continue;
+            }
         }
         planned_epochs += 1;
         planned_bytes = planned_bytes.saturating_add(epoch_bytes);
@@ -2555,12 +2564,12 @@ mod tests {
         for initial in [75, 95] {
             let root = TestRoot::new("pressure-stop");
             let epochs = ["one", "two", "three"].map(|run| closed_epoch(root.path(), run));
-            let mut readings = [initial, 72, 70, 70].into_iter();
+            let mut readings = [initial, initial, 72, 72, 70, 70].into_iter();
             let mut calls = 0;
             let report = run_retention_with_capacity_reader(
                 &pressure_config(root.path(), RetentionMode::Apply),
                 || {
-                    if calls == 1 {
+                    if calls == 2 {
                         assert!(!epochs[0].epoch_dir.exists());
                         assert!(epochs[1].epoch_dir.exists());
                     }
@@ -2569,7 +2578,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(calls, 4);
+            assert_eq!(calls, 6);
             assert_eq!(report.deleted_epochs, 2);
             assert_eq!(report.filesystem_used_percent_before, initial as u8);
             assert_eq!(report.filesystem_used_percent, 70);
@@ -2591,6 +2600,54 @@ mod tests {
             .unwrap();
             assert_eq!(intent.reason, "disk_pressure");
         }
+    }
+
+    #[test]
+    fn pressure_recheck_skips_deletion_when_other_cleanup_already_reached_target() {
+        let root = TestRoot::new("pressure-recheck");
+        let epoch = closed_epoch(root.path(), "one");
+        let mut readings = [75, 65, 65].into_iter();
+        let report = run_retention_with_capacity_reader(
+            &pressure_config(root.path(), RetentionMode::Apply),
+            || Ok(capacity(readings.next().unwrap())),
+        )
+        .unwrap();
+        assert_eq!(report.planned_epochs, 0);
+        assert_eq!(report.deleted_epochs, 0);
+        assert_eq!(report.filesystem_used_percent, 65);
+        assert!(report.disk_pressure_target_reached);
+        assert!(epoch.epoch_dir.exists());
+        assert!(!epoch
+            .source_root
+            .join("manifests")
+            .join(intent_manifest_name(1))
+            .exists());
+    }
+
+    #[test]
+    fn pressure_recheck_failure_leaves_the_epoch_without_a_delete_intent() {
+        let root = TestRoot::new("pressure-recheck-error");
+        let epoch = closed_epoch(root.path(), "one");
+        let mut calls = 0;
+        let error = run_retention_with_capacity_reader(
+            &pressure_config(root.path(), RetentionMode::Apply),
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok(capacity(75))
+                } else {
+                    Err(RetentionError::Io("df recheck failed".to_owned()))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("df recheck failed"));
+        assert!(epoch.epoch_dir.exists());
+        assert!(!epoch
+            .source_root
+            .join("manifests")
+            .join(intent_manifest_name(1))
+            .exists());
     }
 
     #[test]
@@ -2708,7 +2765,7 @@ mod tests {
             &pressure_config(root.path(), RetentionMode::Apply),
             || {
                 calls += 1;
-                if calls == 1 {
+                if calls <= 2 {
                     Ok(capacity(90))
                 } else {
                     Err(RetentionError::Io("df failed".to_owned()))
@@ -2982,10 +3039,18 @@ mod tests {
         let lock = File::open(&source_root).unwrap();
         lock.lock().unwrap();
 
+        let mut sampled = false;
         let error =
-            run_retention_with_capacity(&config(root.path(), RetentionMode::DryRun), capacity(20))
-                .unwrap_err();
+            run_retention_with_capacity_reader(&config(root.path(), RetentionMode::DryRun), || {
+                sampled = true;
+                Ok(capacity(20))
+            })
+            .unwrap_err();
         assert!(error.to_string().contains("another retention worker"));
+        assert!(
+            !sampled,
+            "the capacity sample must be taken under the source lock"
+        );
     }
 
     #[test]

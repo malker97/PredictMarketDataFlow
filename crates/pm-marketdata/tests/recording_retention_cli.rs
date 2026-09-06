@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pm_marketdata::{RecordingEpoch, RetentionReport};
@@ -143,6 +144,7 @@ struct TestRoot {
 
 impl TestRoot {
     fn new() -> Self {
+        static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -151,7 +153,11 @@ impl TestRoot {
             .unwrap()
             .join("target")
             .join("retention-cli-tests")
-            .join(format!("{}-{nonce}", std::process::id()));
+            .join(format!(
+                "{}-{nonce}-{}",
+                std::process::id(),
+                NEXT_PATH.fetch_add(1, Ordering::Relaxed),
+            ));
         let path = base.join("evidence");
         let status = base.join("status");
         fs::create_dir_all(&path).unwrap();
