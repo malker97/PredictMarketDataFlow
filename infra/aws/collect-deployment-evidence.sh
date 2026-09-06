@@ -5,11 +5,14 @@ comparison_passes() {
     local requested_asset_id=$1
     jq -e --arg requested_asset_id "$requested_asset_id" '
         .outcome.asset_id == $requested_asset_id and
-        (.outcome.verdict != "DRIFT" and
-         .outcome.verdict != "VIEW_DIRTY" and
-         .outcome.verdict != "UNAVAILABLE") and
-        .outcome.content_comparison != "MISMATCH" and
-        (.outcome.source_errors | length) == 0 and
+        (.outcome.verdict == "EXACT" or
+         .outcome.verdict == "REFERENCE_STALE" or
+         .outcome.verdict == "VIEW_STALE" or
+         .outcome.verdict == "RACE_INCONCLUSIVE") and
+        (.outcome.content_comparison == "EXACT" or
+         .outcome.content_comparison == "REFERENCE_STALE" or
+         .outcome.content_comparison == "NOT_COMPARABLE") and
+        (.outcome.source_errors | type == "array" and length == 0) and
         .rest_book_trusted == true and
         .view_snapshot_trusted == true and
         .outcome.hashes.rest_reported_calculated_match == true and

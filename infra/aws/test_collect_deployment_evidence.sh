@@ -27,6 +27,33 @@ if printf '%s\n' "$bad" | "$script" --validate-comparison asset-1; then
     exit 1
 fi
 
+for field in verdict content_comparison source_errors; do
+    for mutation in \
+        "del(.outcome.$field)" \
+        ".outcome.$field = null" \
+        ".outcome.$field = false" \
+        ".outcome.$field = {}" \
+        ".outcome.$field = 0" \
+        ".outcome.$field = \"UNKNOWN\""; do
+        if jq "$mutation" <<<"$good" | "$script" --validate-comparison asset-1; then
+            echo "comparison gate accepted invalid field: $mutation" >&2
+            exit 1
+        fi
+    done
+done
+for verdict in EXACT REFERENCE_STALE VIEW_STALE RACE_INCONCLUSIVE; do
+    for content in EXACT REFERENCE_STALE NOT_COMPARABLE; do
+        jq --arg verdict "$verdict" --arg content "$content" \
+            '.outcome.verdict = $verdict | .outcome.content_comparison = $content' \
+            <<<"$good" | "$script" --validate-comparison asset-1
+    done
+done
+if jq '.outcome.source_errors = ["transport failure"]' <<<"$good" \
+    | "$script" --validate-comparison asset-1; then
+    echo "comparison gate accepted a source error" >&2
+    exit 1
+fi
+
 "$script" --validate-run-id 123000-42 42 123000
 "$script" --validate-run-id 183000-42 42 123000
 for invalid in \
