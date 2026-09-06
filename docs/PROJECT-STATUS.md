@@ -1,6 +1,23 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。每完成/发现一个任务就更新。最后更新：2026-07-31（里程碑 1 数据层双环境收尾阶段）。
+> 活文档。最后更新：2026-09-06。本地维护通过 Mac/Linux 验收；生产存储恢复与新 24h soak 尚未完成。
+
+## 0. 当前维护状态（2026-09-06）
+
+- 本地代码 `9df4053`，分支 `codex/maintenance-20260906`；十张卡分别提交，见
+  [维护总览](maintenance-20260906.md)。原九项问题、T2.3m range scanner 和 Linux jq 1.6
+  整数兼容问题已修复；未新增依赖。两平台四门禁各 458 tests passed，1 ignored benchmark
+  已独立运行；完整外围脚本、Node、真实 Redis、`39912/34/3822/0` 回放通过。
+- reference-fork schema 5 / manifest 3 必须与新版 Rust/soak consumers 协调发布。
+  Redis view v2、raw/index/journal v1 不变；Dashboard 10ms 快档、500ms cache 保留。
+- **07:38 UTC 只读现场复核**：VM root 100%、validator ENOSPC 重启、Redis bgsave err；
+  AWS root/data 100%、marketdata/validator failed。未执行生产恢复、重启、部署、APT 或历史删除。
+  [T3.4f](tasks/T3.4f-dual-host-storage-recovery.md) 已准备保全步骤，独立维护窗口待回复。
+- **M1 尚未验收**。先恢复存储，再从新 START/RUN/proof/baseline 启动至少 24h strict soak；
+  旧 July 窗口不可续算，0 candidate 不证明 production reconciliation 已通过。
+
+以下 July 的 PID、容量、读数和“正在运行”表述保留为 **2026-07-31 历史快照**，
+不代表当前现场或执行队列；当前状态以本节和维护总览为准。
 
 ## 1. 背景与目标
 从零重构 Polymarket 毫秒级套利的市场数据基础设施。旧系统（AWS Ireland `/data/projects/`，Python runtime + Rust executor + Redis）的根本问题：**没有做到真正的 mirror orderbook**——WS 事件写 Redis 再读回算信号，靠 30s/120s 轮询事后发现漂移，Redis 在热路径上，效率低；hash 从不校验；漂移从不自动修复。详见 `docs/legacy-orderbook-audit.md`（12 条缺陷 D01–D12）与 `docs/marketdata-incident.md`（executor 冻结根因）。

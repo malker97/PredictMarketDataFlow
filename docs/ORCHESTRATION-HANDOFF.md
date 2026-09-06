@@ -2,6 +2,21 @@
 
 本文件让 GPT-5.6 SOL（Codex CLI）作为**调度者+执行者**接手，把里程碑 1 剩余任务跑完。先读 `docs/PROJECT-STATUS.md` 掌握全局，再按本文件的协议执行。
 
+## 当前队列（2026-09-06，覆盖下方 July 历史队列）
+
+本地维护代码 `9df4053`、十张独立卡已完成。Mac/Linux 四门禁、458 tests、外围脚本、
+真实 Redis 和固定回放通过，见 `docs/maintenance-20260906.md`。T2.3m 已实现，
+reference-fork schema 5 / manifest 3 要求匹配的 validator/soak helpers。
+
+1. 在约定的独立窗口执行 T3.4f 存储恢复：VM root 满且 validator 重启循环；AWS root/data
+   满且 marketdata/validator failed。用户尚未回复恢复窗口开始时间，不得推断已允许停止或迁移。
+2. 存储/挂载/Redis/catalog 恢复后，按完整 release/rollback 协议做 VM canary，再同步 AWS。
+3. 新 release 使用空输出、新 START/RUN/proof/baseline，完成至少 86,400 秒 strict soak、
+   rollover/retention 与真实 reconciliation 验收；不要把旧 18.58 GB validation 继续作为活跃窗口。
+
+下方 July 身份仅用于溯源，执行前必须刷新。旧 REVIEW、旧发布 PASS 和本地测试都不构成
+当前 M1 完成证据。本轮未执行生产恢复、部署、APT/reboot 或历史 evidence 删除。
+
 ## 你的角色
 你既写代码也自我调度。按任务卡逐个推进，每个任务：读卡 → 实现 → 本机验收 → 单任务一 commit → 更新卡的「结果记录」。**溯源链就是 `docs/tasks/T*.md` + 每任务一条 commit。**
 
@@ -30,7 +45,7 @@
 ## 高价值工作循环（已被反复验证）
 **冒烟 → 发现真实协议问题 → 最小修复 → 回归**。本机对实盘跑几分钟 daemon（`PM_MD_SOURCE=crypto-hourly ./target/release/pm-marketdata`，SIGTERM 停），或用 `crates/pm-orderbook/examples/analyze_hash_failures.rs` 回放 `data/recordings/*.jsonl`，能抓到单测永远造不出的生产事实（分页超限、空 last_trade、batch hash 语义、墓碑键都是这么抓到的）。每次修复都用 analyze 工具做**前后数字对比**写进卡。
 
-## 剩余任务队列（按序）
+## 历史任务队列（2026-07-31，仅供溯源）
 已完成：T1.1d `1ce34ed`、兼容性 follow-up T1.1e `f40d6db`、T1.3c `3a25978`、
 T3.1b `b339808`、T1.3d `2992422`、T3.1c `b7c38f3`、T2.1c `e132e2a`、
 T2.4d `9e24e09`、T3.5 `870857f`、T1.3f `1ee7a6a`、T3.1d `10de209`、T2.3c `4b0dfbe`、
