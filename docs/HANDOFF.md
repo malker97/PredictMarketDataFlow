@@ -1,4 +1,15 @@
-# 当前交接 — 2026-09-08 10:39 UTC
+# 当前交接 — 2026-09-08 12:00 UTC
+
+**VM8ab18cf canary 新增历史硬失败，AWS最终发布与正式24h起跑停止推进。** 11:59:38Z完整观察213round/5964checks，DRIFT1、candidate1/UNRESOLVED1、max连续Dirty2，latest25/28。两机进程、binary身份和Redis正常；这不是合格窗口，也不能继续等待变成合格窗口。
+
+- VM候选1与AWS新增候选7在同一资产、同一timestamp1788868592001记录到bid0.39的size30/40差异，WS/REST各自可信但hash不同。两者`reference_locator_reason=reference_evidence_missing`、producer/root均null；随后获得新鲜EXACT convergence后立即以`producer_locator_unavailable`进入UNRESOLVED，scan_attempts/worker_completions均0。分别在11:59:11.829Z/11:58:06.668Z终止，**不是12h超时**，恢复后的EXACT不能代替原始证明。
+- AWS旧候选1仍PENDING/awaiting_retired_evidence；当前累计2候选、1pending、1unresolved、0reconciled。跨主机相同差异提供调查线索，不能据此直接证明上游归因。
+- 两机完整固定raw/reference前缀、SHA/inode及事件journal已只读保存在`successor-rollout/monitor/20260908T115859Z/`，见`FAILURE.md`。VM root/data41/61%、AWS52/70%，既有75%→70%清理正常，没有新清理失败。
+- heartbeat `polymarket-24h`已更新为每小时观察剩余AWS proof及既有30h自然收尾，**撤销旧的canary通过即自动推广阶段**；当前失败run不执行seal/deploy/bind。额外定位缺口需修复、重新验证并另建新正式24h。当前正式24h仍NOT_STARTED。
+
+以下10:39状态是新失败发生前的历史记录。
+
+# 发布阶段记录 — 2026-09-08 10:39 UTC
 
 **代码修复和验证完成，正式24h尚未启动。** 最新源码/VM release为8ab18cf，AWS仍为4d1ec60，最终AWS发布等待VM canary内容门槛。不要将此状态写成双机最终发布或24h通过。
 
