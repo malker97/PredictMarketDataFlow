@@ -216,6 +216,9 @@ pub struct ValidationInspection {
     pub view_reference_producer_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_reference_root_causal_seq: Option<u64>,
+    /// Non-authoritative explanation when the same-read reference locator is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_locator_reason: Option<String>,
     pub view_top: Option<ViewTopDocument>,
     pub view_snapshot: Option<ViewSnapshotDocument>,
     pub rest_book: Option<OrderBookResponse>,
@@ -522,6 +525,9 @@ pub struct ReferenceForkReconciliation {
     pub reason_codes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<ReferenceForkProof>,
+    /// Observability only. It never supplies authority to a reconciliation proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<Value>,
 }
 
 /// Candidate counts used only by the independent v2 acceptance projection.

@@ -1477,8 +1477,8 @@ try:
                 and view_top.get("last_verified_hash") != rest_book.get("hash")
                 and inspection.get("view_snapshot_trusted") is True
                 and inspection.get("rest_book_trusted") is True
-                and "view_reference_producer_instance_id" in inspection
-                and "view_reference_root_causal_seq" in inspection
+                and ("view_reference_producer_instance_id" in inspection)
+                == ("view_reference_root_causal_seq" in inspection)
                 and inspection.get("view_reference_producer_instance_id")
                 == reference_producer_instance_id
                 and inspection.get("view_reference_root_causal_seq")

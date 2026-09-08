@@ -507,6 +507,7 @@ impl ReferenceForkTracker {
             status,
             reason_codes,
             proof,
+            diagnostic: None,
         };
         self.apply_reconciliation(&reconciliation)?;
         self.next_record_sequence = record_sequence;
@@ -2059,6 +2060,44 @@ mod tests {
         assert_expired_proof_rejected(
             expired_reference_fork_proof(),
             vec!["independent_upstream_reference_fork_proof".to_owned()],
+        );
+    }
+
+    #[test]
+    fn absent_locator_candidate_roundtrips_its_actual_serialized_inspection_shape() {
+        let mut inspection = drift_inspection(2_000);
+        inspection.view_reference_producer_instance_id = None;
+        inspection.view_reference_root_causal_seq = None;
+        inspection.reference_locator_reason = Some("reference_evidence_missing".to_owned());
+        let event = validation_event(&inspection);
+        let candidate = ReferenceForkTracker::new(RUN_ID, 1_000)
+            .observe_validation(&event, &inspection, 2_001)
+            .unwrap()
+            .unwrap();
+        let serialized = serde_json::to_value(&candidate).unwrap();
+        for field in [
+            "reference_producer_instance_id",
+            "reference_root_causal_seq",
+        ] {
+            assert!(serialized.as_object().unwrap().contains_key(field));
+            assert!(serialized[field].is_null());
+        }
+        for field in [
+            "view_reference_producer_instance_id",
+            "view_reference_root_causal_seq",
+        ] {
+            assert!(!serialized["inspection"]
+                .as_object()
+                .unwrap()
+                .contains_key(field));
+        }
+        assert_eq!(
+            serialized["inspection"]["reference_locator_reason"],
+            "reference_evidence_missing"
+        );
+        assert_eq!(
+            serde_json::from_value::<ReferenceForkCandidate>(serialized).unwrap(),
+            candidate
         );
     }
 

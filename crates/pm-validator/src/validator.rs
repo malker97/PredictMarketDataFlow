@@ -67,6 +67,7 @@ struct InspectionSources {
     view_top: Option<ViewTopDocument>,
     view_snapshot: Option<ViewSnapshotDocument>,
     view_reference_evidence: Option<ReferenceEvidenceDocument>,
+    reference_evidence_decode_failed: bool,
     rest_book: Option<OrderBookResponse>,
 }
 
@@ -136,6 +137,12 @@ where
         let (view_result, rest_result) =
             tokio::join!(self.redis.read_view(asset_id), self.rest.get_book(asset_id));
         let checked_at_ms = fixed_checked_at_ms.unwrap_or_else(unix_timestamp_ms);
+        let reference_evidence = view_result
+            .as_ref()
+            .ok()
+            .and_then(|view| view.reference_evidence_json.as_deref())
+            .map(serde_json::from_str)
+            .transpose();
         let inspection = InspectionSources {
             view_top: view_result
                 .as_ref()
@@ -147,11 +154,8 @@ where
                 .ok()
                 .and_then(|view| view.snapshot_json.as_deref())
                 .and_then(|json| serde_json::from_str(json).ok()),
-            view_reference_evidence: view_result
-                .as_ref()
-                .ok()
-                .and_then(|view| view.reference_evidence_json.as_deref())
-                .and_then(|json| serde_json::from_str(json).ok()),
+            reference_evidence_decode_failed: reference_evidence.is_err(),
+            view_reference_evidence: reference_evidence.ok().flatten(),
             rest_book: rest_result.as_ref().ok().cloned(),
         };
         let rest_book_trusted = rest_result
@@ -755,9 +759,16 @@ fn finish_inspection(
     rest_book_trusted: bool,
     sources: &InspectionSources,
 ) -> ValidationInspection {
-    let reference_locator = view_snapshot_trusted
-        .then(|| trusted_reference_producer(sources))
-        .flatten();
+    let reference_locator = if view_snapshot_trusted {
+        trusted_reference_producer(sources)
+    } else {
+        Err("view_snapshot_untrusted")
+    };
+    let reference_locator_reason = reference_locator
+        .as_ref()
+        .err()
+        .map(|reason| (*reason).to_owned());
+    let reference_locator = reference_locator.ok();
     ValidationInspection {
         outcome: finish(outcome, verdict, elapsed),
         view_snapshot_trusted,
@@ -766,33 +777,72 @@ fn finish_inspection(
             .as_ref()
             .map(|(producer, _)| producer.clone()),
         view_reference_root_causal_seq: reference_locator.map(|(_, root)| root),
+        reference_locator_reason,
         view_top: sources.view_top.clone(),
         view_snapshot: sources.view_snapshot.clone(),
         rest_book: sources.rest_book.clone(),
     }
 }
 
-fn trusted_reference_producer(sources: &InspectionSources) -> Option<(String, u64)> {
-    let top = sources.view_top.as_ref()?;
-    let snapshot = sources.view_snapshot.as_ref()?;
-    let evidence = sources.view_reference_evidence.as_ref()?;
-    let root_causal_seq = evidence.lineage.root_causal_seq?;
-    (evidence.schema_version == 1
-        && !evidence.producer_instance_id.is_empty()
-        && evidence.asset_id == top.asset_id
-        && evidence.asset_id == snapshot.asset_id
-        && evidence.condition_id == top.condition_id
-        && evidence.condition_id == snapshot.condition_id
-        && evidence.view_version == top.view_version
-        && evidence.view_version == snapshot.view_version
-        && top.timestamp.as_deref() == Some(evidence.timestamp.as_str())
-        && snapshot.timestamp == evidence.timestamp
-        && top.last_verified_hash.as_deref() == Some(evidence.last_verified_hash.as_str())
-        && snapshot.last_verified_hash == evidence.last_verified_hash
-        && top.published_at_ms == evidence.published_at_ms
-        && snapshot.published_at_ms == evidence.published_at_ms
-        && root_causal_seq > 0)
-        .then(|| (evidence.producer_instance_id.clone(), root_causal_seq))
+fn trusted_reference_producer(sources: &InspectionSources) -> Result<(String, u64), &'static str> {
+    let top = sources.view_top.as_ref().ok_or("view_top_missing")?;
+    let snapshot = sources
+        .view_snapshot
+        .as_ref()
+        .ok_or("view_snapshot_missing")?;
+    if sources.reference_evidence_decode_failed {
+        return Err("reference_evidence_decode_failed");
+    }
+    let evidence = sources
+        .view_reference_evidence
+        .as_ref()
+        .ok_or("reference_evidence_missing")?;
+    let root = evidence
+        .lineage
+        .root_causal_seq
+        .filter(|root| *root > 0)
+        .ok_or("reference_root_missing_or_invalid")?;
+    for (valid, reason) in [
+        (evidence.schema_version == 1, "reference_schema_unsupported"),
+        (
+            !evidence.producer_instance_id.is_empty(),
+            "reference_producer_missing",
+        ),
+        (
+            evidence.asset_id == top.asset_id && evidence.asset_id == snapshot.asset_id,
+            "reference_asset_mismatch",
+        ),
+        (
+            evidence.condition_id == top.condition_id
+                && evidence.condition_id == snapshot.condition_id,
+            "reference_condition_mismatch",
+        ),
+        (
+            evidence.view_version == top.view_version
+                && evidence.view_version == snapshot.view_version,
+            "reference_view_version_mismatch",
+        ),
+        (
+            top.timestamp.as_deref() == Some(evidence.timestamp.as_str())
+                && snapshot.timestamp == evidence.timestamp,
+            "reference_timestamp_mismatch",
+        ),
+        (
+            top.last_verified_hash.as_deref() == Some(evidence.last_verified_hash.as_str())
+                && snapshot.last_verified_hash == evidence.last_verified_hash,
+            "reference_hash_mismatch",
+        ),
+        (
+            top.published_at_ms == evidence.published_at_ms
+                && snapshot.published_at_ms == evidence.published_at_ms,
+            "reference_publication_mismatch",
+        ),
+    ] {
+        if !valid {
+            return Err(reason);
+        }
+    }
+    Ok((evidence.producer_instance_id.clone(), root))
 }
 
 fn rest_book_is_trusted(book: &OrderBookResponse, asset_id: &str, checked_at_ms: u64) -> bool {

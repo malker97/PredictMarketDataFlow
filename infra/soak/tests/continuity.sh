@@ -628,6 +628,54 @@ grep -q 'effective_drift=0' "$VERDICT_FILE"
 grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
 
 
+# Several diagnostic PENDING records remain nonterminal and cannot supply proof authority.
+python3 - "$REFERENCE_FILE" <<'PYPROGRESS'
+import copy, json, sys
+path = sys.argv[1]
+with open(path) as source:
+    rows = [json.loads(line) for line in source]
+candidate, terminal, summary = rows
+pending = []
+for index, reason in enumerate(("convergence_retained", "gate_time_invalid"), 2):
+    record = copy.deepcopy(terminal)
+    record.pop("proof")
+    record.update(status="PENDING", reason_codes=[reason],
+                  decided_at_ms=candidate["created_at_ms"] + index,
+                  reconciliation_id=candidate["run_id"] + ":reference-fork-reconciliation:" + str(index),
+                  diagnostic={"stage": "worker_failure", "detail": {"file_scan_started": False}})
+    pending.append(record)
+terminal["reconciliation_id"] = candidate["run_id"] + ":reference-fork-reconciliation:4"
+with open(path, "w") as output:
+    for record in [candidate, *pending, terminal, summary]:
+        output.write(json.dumps(record) + "\n")
+PYPROGRESS
+run_verdict
+grep -q '^RESULT: PASS-SO-FAR' "$VERDICT_FILE"
+grep -q 'candidates=1.*reconciled=1' "$VERDICT_FILE"
+PROGRESS_REFERENCE_FILE="$TEST_TMP/progress-reference.jsonl"
+cp "$REFERENCE_FILE" "$PROGRESS_REFERENCE_FILE"
+python3 - "$REFERENCE_FILE" <<'PYPROGRESS'
+import json, sys
+path = sys.argv[1]
+with open(path) as source:
+    rows = [json.loads(line) for line in source]
+pending = dict(rows[1])
+pending["reconciliation_id"] += "-after-terminal"
+pending["decided_at_ms"] = rows[-2]["decided_at_ms"] + 1
+rows.insert(-1, pending)
+with open(path, "w") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PYPROGRESS
+run_verdict
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+grep -q 'reference_fork_jsonl_malformed_or_unknown_record' "$VERDICT_FILE"
+jq -c 'if .status == "PENDING" then .proof = {} else . end' \
+    "$PROGRESS_REFERENCE_FILE" > "$REFERENCE_FILE"
+run_verdict
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+write_reconciled_reference_fork_fixture
+
 # Range schema must never infer omitted coordinates or silently accept the v4 prefix contract.
 RANGE_BASE_REFERENCE_FILE="$TEST_TMP/range-base-reference.jsonl"
 cp "$REFERENCE_FILE" "$RANGE_BASE_REFERENCE_FILE"
@@ -1238,6 +1286,20 @@ assert_lacks_reason reference_fork_jsonl_malformed_or_unknown_record
 assert_lacks_reason reference_fork_acceptance_v2_invalid_or_unbound
 
 INVALID_LOCATOR_FILE="$TEST_TMP/invalid-locator.jsonl"
+# Rust's actual candidate serializer emits top-level null but omits both None inspection fields.
+# report.rs verifies that serialization/roundtrip; consume that wire shape, including PENDING.
+OMITTED_INSPECTION_LOCATOR_FILE="$TEST_TMP/omitted-inspection-locator.jsonl"
+for source_file in "$NULL_LOCATOR_PENDING_FILE" "$NULL_LOCATOR_UNRESOLVED_FILE"; do
+    jq -c 'if .record_type == "reference_fork_candidate" then
+             del(.inspection.view_reference_producer_instance_id,
+                 .inspection.view_reference_root_causal_seq)
+           else . end' "$source_file" > "$OMITTED_INSPECTION_LOCATOR_FILE"
+    run_verdict SOAK_REFERENCE_FORK_FILE="$OMITTED_INSPECTION_LOCATOR_FILE"
+    grep -q 'candidates=1' "$VERDICT_FILE"
+    assert_has_reason reference_fork_acceptance_v2_failed
+    assert_lacks_reason reference_fork_jsonl_malformed_or_unknown_record
+    assert_lacks_reason reference_fork_acceptance_v2_invalid_or_unbound
+done
 for mutation in \
     'del(.reference_producer_instance_id)' \
     'del(.reference_root_causal_seq)' \
@@ -1249,6 +1311,15 @@ for mutation in \
     '.reference_producer_instance_id = "producer-a" | .inspection.view_reference_producer_instance_id = "producer-a" | .reference_root_causal_seq = true | .inspection.view_reference_root_causal_seq = true'; do
     jq -c "if .record_type == \"reference_fork_candidate\" then $mutation else . end" \
         "$NULL_LOCATOR_UNRESOLVED_FILE" > "$INVALID_LOCATOR_FILE"
+    run_verdict SOAK_REFERENCE_FORK_FILE="$INVALID_LOCATOR_FILE"
+    assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+done
+
+for mutation in \
+    '.inspection.view_reference_producer_instance_id = null' \
+    '.inspection.view_reference_root_causal_seq = null'; do
+    jq -c "if .record_type == \"reference_fork_candidate\" then $mutation else . end" \
+        "$OMITTED_INSPECTION_LOCATOR_FILE" > "$INVALID_LOCATOR_FILE"
     run_verdict SOAK_REFERENCE_FORK_FILE="$INVALID_LOCATOR_FILE"
     assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
 done

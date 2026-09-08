@@ -88,6 +88,14 @@ const DEFAULT_REFERENCE_FORK_RETRY_MAX_MS: u64 = 60_000;
 const DEFAULT_REFERENCE_FORK_MAX_PENDING_AGE_MS: u64 = 12 * 60 * 60 * 1_000;
 const DEFAULT_REFERENCE_FORK_MAX_SCAN_ATTEMPTS: u64 = 1;
 const REFERENCE_PROOF_RETRY_TICK_MS: u64 = 250;
+const MAX_REFERENCE_PROGRESS_RECORDS: u8 = 32;
+
+#[derive(Debug, Default)]
+struct ReferenceDiagnosticState {
+    records: u8,
+    worker_completions: u32,
+    last_by_stage: BTreeMap<&'static str, serde_json::Value>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReferenceProofRetryPolicy {
@@ -178,6 +186,7 @@ struct ReferenceForkRuntime {
     retained_locators: BTreeMap<String, (String, u64)>,
     candidate_deadlines: BTreeMap<String, u64>,
     attempt_states: BTreeMap<String, ReferenceProofAttemptState>,
+    diagnostics: BTreeMap<String, ReferenceDiagnosticState>,
     retry_policy: ReferenceProofRetryPolicy,
     max_pending_age_ms: u64,
     max_pending: usize,
@@ -379,6 +388,7 @@ impl ReferenceForkRuntime {
             retained_locators: BTreeMap::new(),
             candidate_deadlines: BTreeMap::new(),
             attempt_states: BTreeMap::new(),
+            diagnostics: BTreeMap::new(),
             retry_policy: config.retry_policy,
             max_pending_age_ms: config.max_pending_age_ms,
             max_pending: config.max_pending,
@@ -450,13 +460,43 @@ impl ReferenceForkRuntime {
             let had_convergence = self
                 .retained_convergences
                 .contains_key(&candidate.candidate_id);
-            let Some(_) = retain_first_convergence(
+            let mut rejection = None;
+            let Some(convergence) = retain_first_convergence(
                 &mut self.retained_convergences,
                 &candidate.candidate_id,
-                || reference_fork_convergence(&candidate, event, inspection),
+                || match reference_fork_convergence(&candidate, event, inspection) {
+                    Ok(convergence) => Some(convergence),
+                    Err(reason) => {
+                        rejection = Some(reason);
+                        None
+                    }
+                },
             ) else {
+                self.write_progress(
+                    &candidate.candidate_id,
+                    "convergence_admission",
+                    vec![rejection.unwrap_or("convergence_unavailable").to_owned()],
+                    serde_json::json!({"event_id":event.event_id, "round":event.round,
+                        "verdict":inspection.outcome.verdict,
+                        "content_comparison":inspection.outcome.content_comparison,
+                        "view_timestamp":inspection.outcome.view_timestamp,
+                        "view_version":inspection.outcome.view_version}),
+                )?;
                 continue;
             };
+            if !had_convergence {
+                self.write_progress(
+                    &candidate.candidate_id,
+                    "convergence_admission",
+                    vec!["convergence_retained".to_owned()],
+                    serde_json::json!({"event_id":convergence.validation_event_id,
+                        "sequence":convergence.validation_sequence,
+                        "round":convergence.validation_round,
+                        "checked_at_ms":convergence.checked_at_ms,
+                        "view_version":convergence.view_version,
+                        "rest_book":convergence.rest_book}),
+                )?;
+            }
             self.retained_candidates
                 .entry(candidate.candidate_id.clone())
                 .or_insert(candidate.clone());
@@ -526,10 +566,23 @@ impl ReferenceForkRuntime {
                 expected_root_causal_seq,
             }) {
                 Ok(()) => {
-                    self.queued_candidates.insert(candidate_id);
+                    self.queued_candidates.insert(candidate_id.clone());
+                    self.write_progress(
+                        &candidate_id,
+                        "queue",
+                        vec!["proof_job_queued".to_owned()],
+                        serde_json::json!({"convergence_event_id":self.retained_convergences
+                            .get(&candidate_id).map(|value| &value.validation_event_id)}),
+                    )?;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     // Keep the immutable job Pending. The independent retry tick will try again.
+                    self.write_progress(
+                        &candidate_id,
+                        "queue",
+                        vec!["proof_queue_full".to_owned()],
+                        serde_json::json!({}),
+                    )?;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     worker_closed.push(candidate_id);
@@ -571,6 +624,46 @@ impl ReferenceForkRuntime {
                 now_ms,
             ) {
                 continue;
+            }
+            let diagnostic = self
+                .diagnostics
+                .entry(completion.candidate_id.clone())
+                .or_default();
+            diagnostic.worker_completions = diagnostic.worker_completions.saturating_add(1);
+            let failure = match &completion.result {
+                Ok(attempt) => match &attempt.result {
+                    ReferenceForkProofResult::Verification(
+                        ReferenceForkVerification::Unresolved { reasons },
+                    ) => Some((
+                        reasons
+                            .iter()
+                            .map(|reason| reason.code().to_owned())
+                            .collect(),
+                        serde_json::json!({"file_scan_started":attempt.file_scan_started,
+                            "failure_kind":"verification"}),
+                    )),
+                    ReferenceForkProofResult::Unresolved(error) => Some((
+                        vec![error.code.code().to_owned()],
+                        serde_json::json!({"file_scan_started":attempt.file_scan_started,
+                            "failure_kind":"runtime", "stage":error.stage,
+                            "detail":error.detail.chars().take(1024).collect::<String>()}),
+                    )),
+                    ReferenceForkProofResult::Verification(
+                        ReferenceForkVerification::Reconciled(_),
+                    ) => None,
+                },
+                Err(error) => Some((
+                    vec!["invalid_proof_job".to_owned()],
+                    serde_json::json!({"failure_kind":"job", "detail":error.chars().take(1024).collect::<String>()}),
+                )),
+            };
+            if let Some((reasons, diagnostic)) = failure {
+                self.write_progress(
+                    &completion.candidate_id,
+                    "worker_failure",
+                    reasons,
+                    diagnostic,
+                )?;
             }
             match completion.result {
                 Ok(attempt) => match attempt.result {
@@ -695,13 +788,29 @@ impl ReferenceForkRuntime {
         reason_codes: Vec<String>,
         proof: Option<pm_validator::ReferenceForkProof>,
     ) -> Result<(), Box<dyn Error>> {
-        let reconciliation = self.tracker.record_reconciliation(
+        let mut reconciliation = self.tracker.record_reconciliation(
             candidate_id,
             unix_timestamp_ms(),
             status,
             reason_codes,
             proof,
         )?;
+        let attempt = self.attempt_states.get(candidate_id);
+        let progress = self.diagnostics.get(candidate_id);
+        reconciliation.diagnostic = Some(serde_json::json!({
+            "stage":"terminal",
+            "last_reason":attempt.and_then(|value| value.last_reason.as_deref()),
+            "retry_failures":attempt.map_or(0, |value| value.retry_failures),
+            "scan_attempts":attempt.map_or(0, |value| value.scan_attempts),
+            "worker_completions":progress.map_or(0, |value| value.worker_completions),
+            "convergence_event_id":self.retained_convergences.get(candidate_id)
+                .map(|value| &value.validation_event_id),
+            "queued_or_in_flight":self.queued_candidates.contains(candidate_id),
+            "deadline_ms":self.candidate_deadlines.get(candidate_id),
+            "last_progress_reasons":progress.map(|value| &value.last_by_stage),
+            "progress_records":progress.map_or(0, |value| value.records),
+            "progress_record_limit_reached":progress.is_some_and(|value| value.records >= MAX_REFERENCE_PROGRESS_RECORDS),
+        }));
         self.writer.write_record(&reconciliation)?;
         self.open_candidates.remove(candidate_id);
         self.queued_candidates.remove(candidate_id);
@@ -710,6 +819,39 @@ impl ReferenceForkRuntime {
         self.retained_locators.remove(candidate_id);
         self.candidate_deadlines.remove(candidate_id);
         self.attempt_states.remove(candidate_id);
+        self.diagnostics.remove(candidate_id);
+        Ok(())
+    }
+
+    fn write_progress(
+        &mut self,
+        candidate_id: &str,
+        stage: &'static str,
+        reasons: Vec<String>,
+        detail: serde_json::Value,
+    ) -> Result<(), Box<dyn Error>> {
+        let state = self.diagnostics.entry(candidate_id.to_owned()).or_default();
+        let fingerprint = serde_json::json!({"reason_codes":reasons,
+            "failure_kind":detail.get("failure_kind"), "failure_stage":detail.get("stage"),
+            "file_scan_started":detail.get("file_scan_started")});
+        if state.last_by_stage.get(stage) == Some(&fingerprint) {
+            return Ok(());
+        }
+        state.last_by_stage.insert(stage, fingerprint);
+        if state.records >= MAX_REFERENCE_PROGRESS_RECORDS {
+            return Ok(());
+        }
+        state.records += 1;
+        let mut record = self.tracker.record_reconciliation(
+            candidate_id,
+            unix_timestamp_ms(),
+            ReferenceForkStatus::Pending,
+            reasons,
+            None,
+        )?;
+        record.diagnostic = Some(serde_json::json!({"stage":stage, "detail":detail,
+            "worker_completions":state.worker_completions}));
+        self.writer.write_record(&record)?;
         Ok(())
     }
 
@@ -773,26 +915,45 @@ fn reference_fork_convergence(
     candidate: &ReferenceForkCandidate,
     event: &ValidationEvent,
     inspection: &ValidationInspection,
-) -> Option<ReferenceForkConvergence> {
+) -> Result<ReferenceForkConvergence, &'static str> {
     if event.record_type != "validation"
         || event.run_id != candidate.run_id
         || event.event_id.is_empty()
         || event.sequence <= candidate.original_sequence
         || event.round <= candidate.original_round
         || event.outcome != inspection.outcome
-        || inspection.outcome.verdict != pm_validator::Verdict::Exact
+    {
+        return Err("convergence_event_binding_invalid");
+    }
+    if inspection.outcome.verdict != pm_validator::Verdict::Exact
         || inspection.outcome.content_comparison != pm_validator::ContentComparison::Exact
-        || !inspection.view_snapshot_trusted
-        || !inspection.rest_book_trusted
-        || inspection.outcome.asset_id != candidate.asset_id
+    {
+        return Err("convergence_not_fresh_exact");
+    }
+    if !inspection.view_snapshot_trusted || !inspection.rest_book_trusted {
+        return Err("convergence_sources_untrusted");
+    }
+    if inspection.outcome.asset_id != candidate.asset_id
         || inspection.outcome.hashes.all_three_match != Some(true)
     {
-        return None;
+        return Err("convergence_asset_or_hash_mismatch");
     }
-    let top = inspection.view_top.as_ref()?;
-    let snapshot = inspection.view_snapshot.as_ref()?;
-    let rest = inspection.rest_book.as_ref()?;
-    let timestamp = top.timestamp.as_deref()?;
+    let top = inspection
+        .view_top
+        .as_ref()
+        .ok_or("convergence_top_missing")?;
+    let snapshot = inspection
+        .view_snapshot
+        .as_ref()
+        .ok_or("convergence_snapshot_missing")?;
+    let rest = inspection
+        .rest_book
+        .as_ref()
+        .ok_or("convergence_rest_missing")?;
+    let timestamp = top
+        .timestamp
+        .as_deref()
+        .ok_or("convergence_timestamp_missing")?;
     if top.asset_id != candidate.asset_id
         || snapshot.asset_id != candidate.asset_id
         || rest.asset_id != candidate.asset_id
@@ -803,17 +964,23 @@ fn reference_fork_convergence(
         || timestamp != rest.timestamp
         || top.last_verified_hash.as_deref() != Some(snapshot.last_verified_hash.as_str())
         || snapshot.last_verified_hash != rest.hash
-        || compare_decimal_timestamps(timestamp, &candidate.exchange_timestamp)
-            != Some(std::cmp::Ordering::Greater)
     {
-        return None;
+        return Err("convergence_document_binding_mismatch");
     }
-    Some(ReferenceForkConvergence {
+    if compare_decimal_timestamps(timestamp, &candidate.exchange_timestamp)
+        != Some(std::cmp::Ordering::Greater)
+    {
+        return Err("convergence_timestamp_not_higher");
+    }
+    Ok(ReferenceForkConvergence {
         validation_event_id: event.event_id.clone(),
         validation_sequence: event.sequence,
         validation_round: event.round,
         checked_at_ms: inspection.outcome.checked_at_ms,
-        view_version: inspection.outcome.view_version?,
+        view_version: inspection
+            .outcome
+            .view_version
+            .ok_or("convergence_view_version_missing")?,
         rest_book: rest.clone(),
     })
 }
@@ -1699,6 +1866,42 @@ mod tests {
     }
 
     #[test]
+    fn convergence_diagnostics_preserve_existing_admission_guards() {
+        let mut history = HistoryTracker::new("diagnostic-test", 1);
+        let observation = run_limit_inspection("100", true);
+        let event = history.record(1, observation.outcome.clone());
+        let candidate = ReferenceForkTracker::new("diagnostic-test", 1)
+            .observe_validation(&event, &observation, unix_timestamp_ms())
+            .unwrap()
+            .unwrap();
+        let mut inspection = run_limit_inspection("101", false);
+        // A later observation does not replace the locator frozen with the candidate.
+        inspection.view_reference_producer_instance_id = None;
+        inspection.view_reference_root_causal_seq = None;
+        let mut event = history.record(2, inspection.outcome.clone());
+        assert!(reference_fork_convergence(&candidate, &event, &inspection).is_ok());
+        inspection.outcome.verdict = pm_validator::Verdict::ViewStale;
+        event.outcome = inspection.outcome.clone();
+        assert_eq!(
+            reference_fork_convergence(&candidate, &event, &inspection).unwrap_err(),
+            "convergence_not_fresh_exact"
+        );
+        inspection.outcome.verdict = pm_validator::Verdict::Exact;
+        event.outcome = inspection.outcome.clone();
+        inspection.view_snapshot.as_mut().unwrap().condition_id = "wrong-condition".to_owned();
+        assert_eq!(
+            reference_fork_convergence(&candidate, &event, &inspection).unwrap_err(),
+            "convergence_document_binding_mismatch"
+        );
+        inspection.view_snapshot.as_mut().unwrap().condition_id = "condition-a".to_owned();
+        inspection.rest_book_trusted = false;
+        assert_eq!(
+            reference_fork_convergence(&candidate, &event, &inspection).unwrap_err(),
+            "convergence_sources_untrusted"
+        );
+    }
+
+    #[test]
     fn soft_run_limit_defaults_overrides_and_boundaries() {
         assert!(parse_cli(&["--asset", "asset-a"], &[])
             .unwrap()
@@ -1771,6 +1974,7 @@ mod tests {
             retained_locators: BTreeMap::new(),
             candidate_deadlines: BTreeMap::new(),
             attempt_states: BTreeMap::new(),
+            diagnostics: BTreeMap::new(),
             retry_policy: ReferenceProofRetryPolicy {
                 base_ms: 1,
                 max_ms: 2,
@@ -1831,6 +2035,19 @@ mod tests {
         assert_eq!(jobs.try_recv().unwrap().candidate.candidate_id, id);
         assert!(reference.queued_candidates.contains(&id));
         assert!(!proofs_drained(Some(&reference)));
+        let before_stage_changes = reference.diagnostics[&id].records;
+        for (index, stage) in ["GateFirst", "GateFirst", "AssetFirst"].iter().enumerate() {
+            reference
+                .write_progress(
+                    &id,
+                    "worker_failure",
+                    vec!["redis_read_failed".to_owned()],
+                    serde_json::json!({"failure_kind":"runtime", "stage":stage,
+                    "file_scan_started":false, "detail":index}),
+                )
+                .unwrap();
+        }
+        assert_eq!(reference.diagnostics[&id].records, before_stage_changes + 2);
         completions
             .send(ReferenceProofCompletion {
                 candidate_id: id.clone(),
@@ -1846,9 +2063,48 @@ mod tests {
             .unwrap();
         reference.drain_results().unwrap();
         assert!(reference.open_candidates.contains(&id));
+        let first_failure_records = reference.diagnostics[&id].records;
+        for reason in [
+            ReconciliationFailureReason::GateChanged,
+            ReconciliationFailureReason::GateStale,
+        ] {
+            completions
+                .send(ReferenceProofCompletion {
+                    candidate_id: id.clone(),
+                    result: Ok(ReferenceForkProofAttempt {
+                        result: ReferenceForkProofResult::Verification(
+                            ReferenceForkVerification::Unresolved {
+                                reasons: BTreeSet::from([reason]),
+                            },
+                        ),
+                        file_scan_started: false,
+                    }),
+                })
+                .unwrap();
+            reference.drain_results().unwrap();
+        }
+        assert_eq!(
+            reference.diagnostics[&id].records,
+            first_failure_records + 1
+        );
+        assert_eq!(reference.diagnostics[&id].worker_completions, 3);
         let retry_at = reference.attempt_states[&id].next_retry_at_ms;
         reference.queue_ready_retries(retry_at).unwrap();
         assert_eq!(jobs.try_recv().unwrap().candidate.candidate_id, id);
+        for index in 0..100 {
+            reference
+                .write_progress(
+                    &id,
+                    "convergence_admission",
+                    vec![format!("test_reason_{}", index % 2)],
+                    serde_json::json!({}),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            reference.diagnostics[&id].records,
+            MAX_REFERENCE_PROGRESS_RECORDS
+        );
         reference
             .expire_pending_candidates(reference.candidate_deadlines[&id])
             .unwrap();
@@ -1887,6 +2143,33 @@ mod tests {
         );
         assert!(proof_records.iter().any(|record| record["reason_codes"]
             == serde_json::json!(["proof_pending_deadline_exceeded"])));
+        let deadline = proof_records
+            .iter()
+            .find(|record| {
+                record["reason_codes"] == serde_json::json!(["proof_pending_deadline_exceeded"])
+            })
+            .unwrap();
+        assert_eq!(deadline["diagnostic"]["last_reason"], "gate_stale");
+        assert_eq!(deadline["diagnostic"]["worker_completions"], 3);
+        assert_eq!(
+            deadline["diagnostic"]["progress_record_limit_reached"],
+            true
+        );
+        assert_eq!(
+            deadline["diagnostic"]["convergence_event_id"],
+            format!("{run_id}:3")
+        );
+        assert_eq!(
+            proof_records
+                .iter()
+                .filter(
+                    |record| record["record_type"] == "reference_fork_reconciliation"
+                        && record["status"] == "PENDING"
+                )
+                .count(),
+            usize::from(MAX_REFERENCE_PROGRESS_RECORDS)
+        );
+        assert!(reference.diagnostics.is_empty());
         assert!(!proof_records.iter().any(|record| record["reason_codes"]
             == serde_json::json!(["validator_stopped_before_proof_completed"])));
         drop(reference);

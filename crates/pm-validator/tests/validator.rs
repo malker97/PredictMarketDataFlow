@@ -396,6 +396,7 @@ async fn atomic_view_reference_locator_is_exposed_only_when_bound_to_the_trusted
         Some("producer-a")
     );
     assert_eq!(inspection.view_reference_root_causal_seq, Some(17));
+    assert_eq!(inspection.reference_locator_reason, None);
 
     let mut raced = synced_view(&book, 10_050);
     attach_reference_evidence(&mut raced, &book, 10_050, "producer-b", 23);
@@ -414,6 +415,10 @@ async fn atomic_view_reference_locator_is_exposed_only_when_bound_to_the_trusted
     assert_eq!(inspection.outcome.verdict, Verdict::Exact);
     assert_eq!(inspection.view_reference_producer_instance_id, None);
     assert_eq!(inspection.view_reference_root_causal_seq, None);
+    assert_eq!(
+        inspection.reference_locator_reason.as_deref(),
+        Some("reference_view_version_mismatch")
+    );
 
     let mut malformed = synced_view(&book, 10_050);
     malformed.reference_evidence_json = Some("{".to_owned());
@@ -423,6 +428,79 @@ async fn atomic_view_reference_locator_is_exposed_only_when_bound_to_the_trusted
     assert_eq!(inspection.outcome.verdict, Verdict::Exact);
     assert_eq!(inspection.view_reference_producer_instance_id, None);
     assert_eq!(inspection.view_reference_root_causal_seq, None);
+    assert_eq!(
+        inspection.reference_locator_reason.as_deref(),
+        Some("reference_evidence_decode_failed")
+    );
+}
+
+#[tokio::test]
+async fn locator_diagnostics_distinguish_missing_and_binding_failures_without_changing_verdict() {
+    let book = signed_book(10_000, "9");
+    let missing = validator(Ok(synced_view(&book, 10_050)), Ok(book.clone()), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(
+        missing.reference_locator_reason.as_deref(),
+        Some("reference_evidence_missing")
+    );
+    for (field, value, reason) in [
+        (
+            "producer_instance_id",
+            json!(""),
+            "reference_producer_missing",
+        ),
+        ("schema_version", json!(2), "reference_schema_unsupported"),
+        ("asset_id", json!("wrong"), "reference_asset_mismatch"),
+        (
+            "condition_id",
+            json!("wrong"),
+            "reference_condition_mismatch",
+        ),
+        ("timestamp", json!("1"), "reference_timestamp_mismatch"),
+        (
+            "last_verified_hash",
+            json!("wrong"),
+            "reference_hash_mismatch",
+        ),
+        (
+            "published_at_ms",
+            json!(1),
+            "reference_publication_mismatch",
+        ),
+        (
+            "lineage.root_causal_seq",
+            json!(null),
+            "reference_root_missing_or_invalid",
+        ),
+    ] {
+        let mut view = synced_view(&book, 10_050);
+        attach_reference_evidence(&mut view, &book, 10_050, "producer-a", 17);
+        let mut evidence: Value =
+            serde_json::from_str(view.reference_evidence_json.as_ref().unwrap()).unwrap();
+        if field == "lineage.root_causal_seq" {
+            evidence["lineage"]["root_causal_seq"] = value;
+        } else {
+            evidence[field] = value;
+        }
+        view.reference_evidence_json = Some(evidence.to_string());
+        let inspected = validator(Ok(view), Ok(book.clone()), 1_000, 200)
+            .inspect_asset_at(ASSET, 10_100)
+            .await;
+        assert_eq!(
+            inspected.reference_locator_reason.as_deref(),
+            Some(reason),
+            "{field}"
+        );
+        let mut expected = missing.outcome.clone();
+        expected.elapsed_ms = inspected.outcome.elapsed_ms;
+        assert_eq!(
+            inspected.outcome, expected,
+            "diagnostic must not change {field} verdict/hash"
+        );
+        assert_eq!(inspected.view_reference_producer_instance_id, None);
+        assert_eq!(inspected.view_reference_root_causal_seq, None);
+    }
 }
 
 #[tokio::test]
