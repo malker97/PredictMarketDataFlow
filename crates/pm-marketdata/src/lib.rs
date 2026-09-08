@@ -36,8 +36,9 @@ pub use observability::{
 pub use recording_retention::{
     run_retention, run_retention_with_capacity, validate_retention_status_path, write_status_file,
     DiskWatermarkState, DiskWatermarks, EpochClosedManifest, EpochFileKind, EpochFileManifest,
-    EpochStartedManifest, FilesystemCapacity, RecordingEpoch, RetentionConfig, RetentionError,
-    RetentionMode, RetentionReport, RECORDING_EPOCH_SCHEMA_VERSION,
+    EpochStartedManifest, FilesystemCapacity, RecordingEpoch, RecordingWriterReport,
+    RetentionConfig, RetentionError, RetentionMode, RetentionReport,
+    RECORDING_EPOCH_SCHEMA_VERSION,
 };
 pub use redis::{
     asset_lifecycle_key, asset_reference_evidence_key, asset_snapshot_key, asset_top_key,

@@ -12,11 +12,11 @@ use pm_marketdata::{
     run_periodic_metrics_summary, AsyncJsonlRecorder, BackoffPolicy, BookSet, ClobRestClient,
     ConnectionHealth, DaemonConfig, DiscoveryHealth, DiscoveryRunner, DiscoveryUpdate, GammaClient,
     MarketSource, MarketWsClient, MetricsRegistry, NoopLatencyObserver, NoopRecordingHook,
-    RecordingEpoch, RedisEnqueueResult, RedisMaterializedViewClient, RedisPublisher,
-    RedisPublisherHandle, RedisPublisherReport, ReferenceJournalHandle, RestAuditRecoveryChannels,
-    RestAuditReport, RestAuditWorker, RestRequestPacer, ResyncRunReport, ResyncWorker, RunnerError,
-    RuntimeHealthSnapshot, TargetRefreshReport, TargetRefreshWorker, TungsteniteTransport,
-    WsCommand, WsRunError, WsTargetSnapshotClient,
+    RecordingEpoch, RecordingWriterReport, RedisEnqueueResult, RedisMaterializedViewClient,
+    RedisPublisher, RedisPublisherHandle, RedisPublisherReport, ReferenceJournalHandle,
+    RestAuditRecoveryChannels, RestAuditReport, RestAuditWorker, RestRequestPacer, ResyncRunReport,
+    ResyncWorker, RunnerError, RuntimeHealthSnapshot, TargetRefreshReport, TargetRefreshWorker,
+    TungsteniteTransport, WsCommand, WsRunError, WsTargetSnapshotClient,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -274,7 +274,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         &producer_instance_id,
     )?;
     let recording_path = recording_epoch.recording_path();
-    let (recorder, recorder_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+    let (recorder, recorder_writer) = AsyncJsonlRecorder::create_epoch(
         &recording_path,
         config.recording_queue_capacity,
         config.recording_rotation_bytes,
@@ -282,7 +282,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     )
     .await?;
     let reference_journal_path = recording_epoch.reference_journal_path();
-    let (reference_journal, reference_journal_writer) = match ReferenceJournalHandle::create(
+    let (reference_journal, reference_journal_writer) = match ReferenceJournalHandle::create_epoch(
         &reference_journal_path,
         config.recording_queue_capacity,
         recorder.status(),
@@ -690,12 +690,14 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     // 7. The publisher has completed every evidence-dependent archive; close and flush the causal
     // journal only now.
     let mut evidence_flush_succeeded = true;
+    let mut journal_report = None;
+    let mut raw_report = None;
     if let Err(error) = reference_journal.shutdown().await {
         evidence_flush_succeeded = false;
         errors.push(format!("reference journal shutdown failed: {error}"));
     }
     match reference_journal_writer.await {
-        Ok(Ok(())) => {}
+        Ok(Ok(report)) => journal_report = Some(report),
         Ok(Err(error)) => {
             evidence_flush_succeeded = false;
             errors.push(format!(
@@ -711,7 +713,7 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
     // 8. Every raw recorder clone is now gone; await its writer and final flush.
     drop(recorder);
     match recorder_writer.await {
-        Ok(Ok(())) => {}
+        Ok(Ok(report)) => raw_report = Some(report),
         Ok(Err(error)) => {
             evidence_flush_succeeded = false;
             errors.push(format!(
@@ -724,7 +726,10 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
         }
     }
     if evidence_flush_succeeded {
-        match recording_epoch.close() {
+        match recording_epoch.close_with_writer_reports(
+            raw_report.expect("successful raw writer supplied a report"),
+            journal_report.expect("successful journal writer supplied a report"),
+        ) {
             Ok(closed) => tracing::info!(
                 component = "recorder",
                 source = config.source.as_str(),
@@ -757,9 +762,9 @@ async fn run_daemon(config: DaemonConfig) -> Result<(), BoxError> {
 
 async fn fail_after_evidence_setup<T>(
     journal: ReferenceJournalHandle,
-    journal_writer: JoinHandle<io::Result<()>>,
+    journal_writer: JoinHandle<io::Result<RecordingWriterReport>>,
     recorder: AsyncJsonlRecorder,
-    recorder_writer: JoinHandle<io::Result<()>>,
+    recorder_writer: JoinHandle<io::Result<RecordingWriterReport>>,
     primary_error: String,
 ) -> Result<T, BoxError> {
     let mut messages = vec![primary_error];
@@ -767,7 +772,7 @@ async fn fail_after_evidence_setup<T>(
         messages.push(format!("reference journal shutdown also failed: {error}"));
     }
     match journal_writer.await {
-        Ok(Ok(())) => {}
+        Ok(Ok(_)) => {}
         Ok(Err(error)) => messages.push(format!(
             "reference journal final write or flush also failed: {error}"
         )),
@@ -775,7 +780,7 @@ async fn fail_after_evidence_setup<T>(
     }
     drop(recorder);
     match recorder_writer.await {
-        Ok(Ok(())) => {}
+        Ok(Ok(_)) => {}
         Ok(Err(error)) => {
             messages.push(format!(
                 "recorder final write or flush also failed: {error}"
@@ -788,12 +793,12 @@ async fn fail_after_evidence_setup<T>(
 
 async fn fail_after_recorder_setup<T>(
     recorder: AsyncJsonlRecorder,
-    writer: JoinHandle<io::Result<()>>,
+    writer: JoinHandle<io::Result<RecordingWriterReport>>,
     primary_error: String,
 ) -> Result<T, BoxError> {
     drop(recorder);
     let message = match writer.await {
-        Ok(Ok(())) => primary_error,
+        Ok(Ok(_)) => primary_error,
         Ok(Err(error)) => {
             format!("{primary_error}; recorder final write or flush also failed: {error}")
         }

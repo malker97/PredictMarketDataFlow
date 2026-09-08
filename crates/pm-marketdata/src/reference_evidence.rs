@@ -12,9 +12,11 @@ use std::sync::Arc;
 use pm_orderbook::{DirtyReason, OrderBook, SyncState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
+
+use crate::recording_retention::{RecordingFileWriter, RecordingWriterReport};
 
 /// Schema version of the raw-record sidecar and causal journal.
 pub const REFERENCE_EVIDENCE_SCHEMA_VERSION: u8 = 1;
@@ -532,21 +534,37 @@ impl ReferenceJournalHandle {
         path: impl AsRef<Path>,
         capacity: usize,
         raw: RawRecordingStatus,
-    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
+        Self::open(path.as_ref(), capacity, raw, false).await
+    }
+
+    /// Creates a new epoch journal exclusively and returns durable incremental digest evidence.
+    pub async fn create_epoch(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        raw: RawRecordingStatus,
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
+        Self::open(path.as_ref(), capacity, raw, true).await
+    }
+
+    async fn open(
+        path: &Path,
+        capacity: usize,
+        raw: RawRecordingStatus,
+        create_new: bool,
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
         if capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "reference journal capacity must be greater than zero",
             ));
         }
-        let path = path.as_ref().to_path_buf();
-        ensure_jsonl_append_boundary(&path).await?;
-        ensure_run_id_unused(&path, raw.run_id()).await?;
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await?;
+        let path = path.to_path_buf();
+        if !create_new {
+            ensure_jsonl_append_boundary(&path).await?;
+            ensure_run_id_unused(&path, raw.run_id()).await?;
+        }
+        let file = RecordingFileWriter::open(&path, create_new).await?;
         let status = Arc::new(ReferenceJournalStatusInner {
             run_id: raw.run_id().to_owned(),
             path,
@@ -568,13 +586,14 @@ impl ReferenceJournalHandle {
                     let record = *record;
                     let encoded = serde_json::to_vec(&record)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                    file.write_all(&encoded).await?;
-                    file.write_all(b"\n").await?;
+                    file.write_jsonl(&encoded).await?;
                     persisted_status
                         .persisted_causal_seq
                         .store(record.causal_seq, Ordering::Release);
                 }
-                file.flush().await
+                let mut report = RecordingWriterReport::default();
+                file.finish(&mut report).await?;
+                Ok(report)
             }
             .await;
             writer_status.writer_alive.store(false, Ordering::Release);

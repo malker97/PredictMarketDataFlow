@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -22,6 +22,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 use crate::discovery::{BackoffPolicy, SubscriptionDiff};
 use crate::metrics::MetricsHandle;
+use crate::recording_retention::{RecordingFileWriter, RecordingWriterReport};
 use crate::reference_evidence::{
     ensure_jsonl_append_boundary, ensure_run_id_unused, new_evidence_run_id, RawIngressGuard,
     RawRecordingReceipt, RawRecordingStatus, REFERENCE_EVIDENCE_SCHEMA_VERSION,
@@ -110,7 +111,7 @@ impl AsyncJsonlRecorder {
     pub async fn create(
         path: impl AsRef<Path>,
         capacity: usize,
-    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
         Self::create_rotating(path, capacity, DEFAULT_RECORDING_ROTATION_BYTES).await
     }
 
@@ -123,7 +124,7 @@ impl AsyncJsonlRecorder {
         path: impl AsRef<Path>,
         capacity: usize,
         max_segment_bytes: u64,
-    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
         let run_id = new_evidence_run_id()?;
         Self::create_rotating_with_run_id(path, capacity, max_segment_bytes, run_id).await
     }
@@ -134,7 +135,42 @@ impl AsyncJsonlRecorder {
         capacity: usize,
         max_segment_bytes: u64,
         run_id: impl Into<String>,
-    ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
+        Self::open_rotating(
+            path.as_ref(),
+            capacity,
+            max_segment_bytes,
+            run_id.into(),
+            false,
+        )
+        .await
+    }
+
+    /// Creates an epoch's raw and index files exclusively, retaining their incremental SHA-256.
+    /// Existing files are rejected instead of adopting an unhashed prefix.
+    pub async fn create_epoch(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        max_segment_bytes: u64,
+        run_id: impl Into<String>,
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
+        Self::open_rotating(
+            path.as_ref(),
+            capacity,
+            max_segment_bytes,
+            run_id.into(),
+            true,
+        )
+        .await
+    }
+
+    async fn open_rotating(
+        path: &Path,
+        capacity: usize,
+        max_segment_bytes: u64,
+        run_id: String,
+        create_new: bool,
+    ) -> io::Result<(Self, JoinHandle<io::Result<RecordingWriterReport>>)> {
         if capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -148,28 +184,37 @@ impl AsyncJsonlRecorder {
             ));
         }
 
-        let base_path = path.as_ref().to_path_buf();
+        let base_path = path.to_path_buf();
         let index_path = recording_index_path(&base_path)?;
-        let run_id = run_id.into();
         if run_id.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "JSONL recorder run_id must not be empty",
             ));
         }
-        let (mut segment, segment_path) = latest_recording_segment(&base_path).await?;
-        ensure_jsonl_append_boundary(&segment_path).await?;
-        ensure_jsonl_append_boundary(&index_path).await?;
-        ensure_run_id_unused(&index_path, &run_id).await?;
-        let mut file = open_recording_segment(&segment_path).await?;
-        let mut segment_bytes = file.metadata().await?.len();
-        let mut segment_line = recording_segment_line_count(&segment_path).await?;
-        let mut index_file = open_recording_segment(&index_path).await?;
+        let (mut segment, segment_path) = if create_new {
+            (0, base_path.clone())
+        } else {
+            let latest = latest_recording_segment(&base_path).await?;
+            ensure_jsonl_append_boundary(&latest.1).await?;
+            ensure_jsonl_append_boundary(&index_path).await?;
+            ensure_run_id_unused(&index_path, &run_id).await?;
+            latest
+        };
+        let mut file = RecordingFileWriter::open(&segment_path, create_new).await?;
+        let mut segment_bytes = file.bytes();
+        let mut segment_line = if create_new {
+            0
+        } else {
+            recording_segment_line_count(&segment_path).await?
+        };
+        let mut index_file = RecordingFileWriter::open(&index_path, create_new).await?;
         let status = RawRecordingStatus::new(run_id, base_path.clone(), index_path);
         let writer_status = status.clone();
         let (sender, mut receiver) = mpsc::channel::<QueuedRecording>(capacity);
         let writer = tokio::spawn(async move {
             let result = async {
+                let mut report = RecordingWriterReport::default();
                 while let Some(queued) = receiver.recv().await {
                     let encoded = serde_json::to_vec(&queued.line)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -179,16 +224,21 @@ impl AsyncJsonlRecorder {
                     if segment_bytes > 0
                         && segment_bytes.saturating_add(line_bytes) > max_segment_bytes
                     {
-                        file.flush().await?;
+                        file.finish(&mut report).await?;
                         index_file.flush().await?;
-                        segment = segment.saturating_add(1);
+                        segment = segment
+                            .checked_add(1)
+                            .ok_or_else(|| io::Error::other("raw segment number overflowed"))?;
                         let next_path = recording_segment_path(&base_path, segment)?;
-                        file = open_recording_segment(&next_path).await?;
-                        segment_bytes = file.metadata().await?.len();
-                        segment_line = recording_segment_line_count(&next_path).await?;
+                        file = RecordingFileWriter::open(&next_path, create_new).await?;
+                        segment_bytes = file.bytes();
+                        segment_line = if create_new {
+                            0
+                        } else {
+                            recording_segment_line_count(&next_path).await?
+                        };
                     }
-                    file.write_all(&encoded).await?;
-                    file.write_all(b"\n").await?;
+                    file.write_jsonl(&encoded).await?;
                     segment_bytes = segment_bytes.saturating_add(line_bytes);
                     segment_line = segment_line.saturating_add(1);
 
@@ -204,12 +254,12 @@ impl AsyncJsonlRecorder {
                     };
                     let index = serde_json::to_vec(&index)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                    index_file.write_all(&index).await?;
-                    index_file.write_all(b"\n").await?;
+                    index_file.write_jsonl(&index).await?;
                     writer_status.record_persisted(queued.receipt.raw_record_id);
                 }
-                file.flush().await?;
-                index_file.flush().await
+                file.finish(&mut report).await?;
+                index_file.finish(&mut report).await?;
+                Ok(report)
             }
             .await;
             writer_status.mark_writer_stopped();
@@ -271,14 +321,6 @@ async fn latest_recording_segment(base_path: &Path) -> io::Result<(u64, PathBuf)
         }
     }
     Ok((segment, recording_segment_path(base_path, segment)?))
-}
-
-async fn open_recording_segment(path: &Path) -> io::Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
 }
 
 async fn recording_segment_line_count(path: &Path) -> io::Result<u64> {

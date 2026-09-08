@@ -18,12 +18,128 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 
 /// On-disk schema shared by epoch lifecycle and retention decision records.
 pub const RECORDING_EPOCH_SCHEMA_VERSION: u8 = 1;
 
 const LAYOUT_DIRECTORY: &str = ".pm-recording-v1";
 const ROOT_MARKER: &str = ".pm-recording-root-v1.json";
+
+/// Opaque completion evidence returned only after every writer file flushed and synced.
+/// Reopened streams deliberately have no incremental evidence: their prefix requires a full read.
+#[derive(Debug, Default)]
+pub struct RecordingWriterReport {
+    files: Option<Vec<FinishedRecordingFile>>,
+}
+
+#[derive(Debug)]
+struct FinishedRecordingFile {
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+    metadata: fs::Metadata,
+}
+
+/// One existing asynchronous writer's file, with a digest only for exclusive create-new streams.
+pub(crate) struct RecordingFileWriter {
+    file: tokio::fs::File,
+    path: PathBuf,
+    digest: Option<Sha256>,
+    bytes: u64,
+}
+
+impl RecordingFileWriter {
+    pub(crate) async fn open(path: &Path, create_new: bool) -> io::Result<Self> {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.append(true);
+        if create_new {
+            options.create_new(true);
+        } else {
+            options.create(true);
+        }
+        let file = options.open(path).await?;
+        let bytes = file.metadata().await?.len();
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            digest: create_new.then(Sha256::new),
+            bytes,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) async fn write_jsonl(&mut self, encoded: &[u8]) -> io::Result<()> {
+        self.file.write_all(encoded).await?;
+        self.file.write_all(b"\n").await?;
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(encoded.len()).map_err(io::Error::other)?)
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or_else(|| io::Error::other("recording byte count overflowed"))?;
+        if let Some(digest) = &mut self.digest {
+            digest.update(encoded);
+            digest.update(b"\n");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush(&mut self) -> io::Result<()> {
+        self.file.flush().await
+    }
+
+    pub(crate) async fn finish(mut self, report: &mut RecordingWriterReport) -> io::Result<()> {
+        self.file.flush().await?;
+        self.file.sync_all().await?;
+        if let Some(digest) = self.digest {
+            let metadata = self.file.metadata().await?;
+            let path_metadata = tokio::fs::symlink_metadata(&self.path).await?;
+            if !metadata.is_file()
+                || metadata.len() != self.bytes
+                || !same_recording_file(&metadata, &path_metadata)
+            {
+                return Err(io::Error::other(
+                    "recording file changed before writer completion",
+                ));
+            }
+            report
+                .files
+                .get_or_insert_with(Vec::new)
+                .push(FinishedRecordingFile {
+                    path: self.path,
+                    bytes: self.bytes,
+                    sha256: hex::encode(digest.finalize()),
+                    metadata,
+                });
+        }
+        Ok(())
+    }
+}
+
+fn same_recording_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.is_file() && right.is_file() && same_recording_metadata(left, right)
+}
+
+fn same_recording_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        same_file_identity(left, right)
+            && left.len() == right.len()
+            && left.mtime() == right.mtime()
+            && left.mtime_nsec() == right.mtime_nsec()
+            && left.ctime() == right.ctime()
+            && left.ctime_nsec() == right.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        false // No trustworthy identity witness: keep the legacy full-read path on these hosts.
+    }
+}
 
 /// One file captured by a closed epoch manifest.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -119,6 +235,7 @@ pub struct RecordingEpoch {
     source_root: PathBuf,
     epoch_dir: PathBuf,
     started: EpochStartedManifest,
+    directory_identity: fs::Metadata,
     start_lease: Mutex<Option<File>>,
 }
 
@@ -167,11 +284,14 @@ impl RecordingEpoch {
             return Err(path_error(&epoch_dir, error));
         }
         sync_directory(&epochs)?;
+        let directory_identity =
+            fs::symlink_metadata(&epoch_dir).map_err(|error| path_error(&epoch_dir, error))?;
         Ok(Self {
             root,
             source_root,
             epoch_dir,
             started,
+            directory_identity,
             start_lease: Mutex::new(Some(start_lease)),
         })
     }
@@ -200,6 +320,45 @@ impl RecordingEpoch {
 
     /// Finalizes a clean epoch after the raw and journal writers have both flushed successfully.
     pub fn close(&self) -> Result<EpochClosedManifest, RetentionError> {
+        self.close_impl(None)
+    }
+
+    /// Closes an exclusively created epoch using the writers' durable digests, without rereading
+    /// all data. Reopened/legacy writer reports retain the full-read seal path. Reports are opaque
+    /// and consumed; they cannot be reused as an unchecked on-disk digest cache.
+    pub fn close_with_writer_reports(
+        &self,
+        raw: RecordingWriterReport,
+        journal: RecordingWriterReport,
+    ) -> Result<EpochClosedManifest, RetentionError> {
+        let (Some(raw), Some(journal)) = (raw.files, journal.files) else {
+            return self.close();
+        };
+        let mut files = BTreeMap::new();
+        for file in raw.into_iter().chain(journal) {
+            if file.path.parent() != Some(self.epoch_dir.as_path())
+                || files.insert(file.path.clone(), file).is_some()
+            {
+                return Err(RetentionError::Safety(
+                    "writer completion has a duplicate or foreign epoch path".to_owned(),
+                ));
+            }
+        }
+        reject_symlink_components(&self.epoch_dir)?;
+        let directory = fs::symlink_metadata(&self.epoch_dir)
+            .map_err(|error| path_error(&self.epoch_dir, error))?;
+        if !directory.is_dir() || !same_file_identity(&directory, &self.directory_identity) {
+            return Err(RetentionError::Safety(
+                "epoch directory identity changed".to_owned(),
+            ));
+        }
+        self.close_impl(Some(files))
+    }
+
+    fn close_impl(
+        &self,
+        completed: Option<BTreeMap<PathBuf, FinishedRecordingFile>>,
+    ) -> Result<EpochClosedManifest, RetentionError> {
         let path = self
             .source_root
             .join("manifests")
@@ -218,7 +377,7 @@ impl RecordingEpoch {
             self.release_start_lease()?;
             return Ok(existing);
         }
-        let files = seal_closed_epoch_files(&self.epoch_dir, &self.started.source)?;
+        let files = seal_closed_epoch_files(&self.epoch_dir, &self.started.source, completed)?;
         let total_bytes = sum_file_bytes(&files)?;
         let closed = EpochClosedManifest {
             schema_version: RECORDING_EPOCH_SCHEMA_VERSION,
@@ -1681,14 +1840,15 @@ fn inspect_closed_epoch_files(
     epoch_dir: &Path,
     source: &str,
 ) -> Result<Vec<EpochFileManifest>, RetentionError> {
-    inspect_epoch_files(epoch_dir, source, false)
+    inspect_epoch_files(epoch_dir, source, false, None)
 }
 
 fn seal_closed_epoch_files(
     epoch_dir: &Path,
     source: &str,
+    completed: Option<BTreeMap<PathBuf, FinishedRecordingFile>>,
 ) -> Result<Vec<EpochFileManifest>, RetentionError> {
-    let files = inspect_epoch_files(epoch_dir, source, true)?;
+    let files = inspect_epoch_files(epoch_dir, source, true, completed)?;
     sync_directory(epoch_dir)?;
     sync_directory(
         epoch_dir
@@ -1702,6 +1862,7 @@ fn inspect_epoch_files(
     epoch_dir: &Path,
     source: &str,
     seal: bool,
+    mut completed: Option<BTreeMap<PathBuf, FinishedRecordingFile>>,
 ) -> Result<Vec<EpochFileManifest>, RetentionError> {
     let directory_before =
         fs::symlink_metadata(epoch_dir).map_err(|error| path_error(epoch_dir, error))?;
@@ -1714,6 +1875,7 @@ fn inspect_epoch_files(
     let mut raw = BTreeMap::<u64, EpochFileManifest>::new();
     let mut index = None;
     let mut journal = None;
+    let mut sealed_witnesses = Vec::new();
     for entry in fs::read_dir(epoch_dir).map_err(|error| path_error(epoch_dir, error))? {
         let entry = entry.map_err(|error| path_error(epoch_dir, error))?;
         let file_type = entry
@@ -1730,7 +1892,16 @@ fn inspect_epoch_files(
         })?;
         let (kind, segment) = classify_epoch_file_name(&name, source)
             .ok_or_else(|| RetentionError::Safety(format!("unknown epoch file {name:?}")))?;
-        let manifest = inspect_epoch_file(&entry.path(), name, kind, segment, seal)?;
+        let manifest = if let Some(completed) = &mut completed {
+            let finished = completed.remove(&entry.path()).ok_or_else(|| {
+                RetentionError::Safety(format!("epoch file has no writer completion: {name:?}"))
+            })?;
+            let (manifest, witness) = seal_finished_epoch_file(finished, name, kind, segment)?;
+            sealed_witnesses.push((entry.path(), witness));
+            manifest
+        } else {
+            inspect_epoch_file(&entry.path(), name, kind, segment, seal)?
+        };
         match kind {
             EpochFileKind::RawSegment => {
                 let segment = segment.expect("raw segment has a number");
@@ -1745,6 +1916,11 @@ fn inspect_epoch_files(
                 insert_once(&mut journal, manifest, "reference journal")?
             }
         }
+    }
+    if completed.as_ref().is_some_and(|files| !files.is_empty()) {
+        return Err(RetentionError::Safety(
+            "completed epoch file is missing".to_owned(),
+        ));
     }
     if raw.is_empty() || index.is_none() || journal.is_none() {
         return Err(RetentionError::Safety(
@@ -1763,13 +1939,83 @@ fn inspect_epoch_files(
     files.push(journal.expect("checked journal"));
     let directory_after =
         fs::symlink_metadata(epoch_dir).map_err(|error| path_error(epoch_dir, error))?;
-    if !same_file_identity(&directory_before, &directory_after) {
+    if !same_file_identity(&directory_before, &directory_after)
+        || (completed.is_some() && !same_recording_metadata(&directory_before, &directory_after))
+    {
         return Err(RetentionError::Safety(format!(
             "epoch directory changed while it was inspected: {}",
             epoch_dir.display()
         )));
     }
+    for (path, witness) in sealed_witnesses {
+        let current = fs::symlink_metadata(&path).map_err(|error| path_error(&path, error))?;
+        if !same_recording_file(&witness, &current) {
+            return Err(RetentionError::Safety(format!(
+                "completed epoch file changed while sealing: {}",
+                path.display()
+            )));
+        }
+    }
     Ok(files)
+}
+
+fn seal_finished_epoch_file(
+    finished: FinishedRecordingFile,
+    relative_path: String,
+    kind: EpochFileKind,
+    segment: Option<u64>,
+) -> Result<(EpochFileManifest, fs::Metadata), RetentionError> {
+    let path = &finished.path;
+    let path_before = fs::symlink_metadata(path).map_err(|error| path_error(path, error))?;
+    if !same_recording_file(&finished.metadata, &path_before) {
+        return Err(RetentionError::Safety(format!(
+            "epoch file changed after writer completion: {}",
+            path.display()
+        )));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| path_error(path, error))?;
+    let opened = file.metadata().map_err(|error| path_error(path, error))?;
+    if !same_recording_file(&finished.metadata, &opened) || opened.len() != finished.bytes {
+        return Err(RetentionError::Safety(format!(
+            "completed file changed while opening: {}",
+            path.display()
+        )));
+    }
+    set_immutable_shared_permissions(&file).map_err(|error| path_error(path, error))?;
+    file.sync_all().map_err(|error| path_error(path, error))?;
+    let after = file.metadata().map_err(|error| path_error(path, error))?;
+    let path_after = fs::symlink_metadata(path).map_err(|error| path_error(path, error))?;
+    // chmod changes ctime itself; data length/mtime must remain unchanged and the final path must
+    // still identify this exact opened object, including its new ctime.
+    if !same_file_identity(&opened, &after)
+        || opened.len() != after.len()
+        || opened.modified().ok() != after.modified().ok()
+        || !same_recording_file(&after, &path_after)
+    {
+        return Err(RetentionError::Safety(format!(
+            "completed file changed during seal: {}",
+            path.display()
+        )));
+    }
+    Ok((
+        EpochFileManifest {
+            kind,
+            relative_path,
+            segment,
+            bytes: finished.bytes,
+            sha256: finished.sha256,
+        },
+        after,
+    ))
 }
 
 fn inspect_epoch_file(
@@ -2557,6 +2803,241 @@ mod tests {
         write_epoch_files(&epoch, 1);
         epoch.close().unwrap();
         epoch
+    }
+
+    async fn write_completed_epoch(
+        epoch: &RecordingEpoch,
+    ) -> (RecordingWriterReport, RecordingWriterReport) {
+        use crate::{
+            AsyncJsonlRecorder, RecordingHook, ReferenceBookState, ReferenceDisposition,
+            ReferenceJournalHandle, ReferenceJournalRecord, ReferenceMutationSource,
+        };
+        use pm_core::types::recording::{RecordingKind, RecordingLine};
+        let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_epoch(
+            epoch.recording_path(),
+            64,
+            100,
+            &epoch.started.run_id,
+        )
+        .await
+        .unwrap();
+        let (journal, journal_writer) = ReferenceJournalHandle::create_epoch(
+            epoch.reference_journal_path(),
+            64,
+            recorder.status(),
+        )
+        .await
+        .unwrap();
+        let state = ReferenceBookState::capture(&pm_orderbook::OrderBook::default());
+        for sequence in 1..=8 {
+            recorder
+                .try_record(RecordingLine::new(
+                    sequence,
+                    RecordingKind::WsEvent,
+                    serde_json::json!({"sequence":sequence, "payload":"x".repeat(128)}),
+                ))
+                .unwrap();
+            journal
+                .try_record(ReferenceJournalRecord {
+                    schema_version: 1,
+                    run_id: epoch.started.run_id.clone(),
+                    causal_seq: sequence,
+                    asset_id: "asset".into(),
+                    condition_id: "market".into(),
+                    source: ReferenceMutationSource::WsContinuityBarrier,
+                    disposition: ReferenceDisposition::Barrier,
+                    connection_generation: Some(1),
+                    context: None,
+                    before: state.clone(),
+                    after: state.clone(),
+                    barrier_reason: Some("test".into()),
+                })
+                .unwrap();
+        }
+        journal.shutdown().await.unwrap();
+        let journal = journal_writer.await.unwrap().unwrap();
+        drop(recorder);
+        (raw_writer.await.unwrap().unwrap(), journal)
+    }
+
+    #[tokio::test]
+    async fn writer_digests_match_independent_multisegment_index_and_journal_hashes() {
+        let root = TestRoot::new("writer-digests");
+        let epoch = RecordingEpoch::begin(root.path(), "crypto-hourly", "new-run").unwrap();
+        let (raw, journal) = write_completed_epoch(&epoch).await;
+        let closed = epoch.close_with_writer_reports(raw, journal).unwrap();
+        assert_eq!(closed.schema_version, 1);
+        assert_eq!(closed.files.len(), 10);
+        let mut total = 0;
+        for file in &closed.files {
+            let bytes = fs::read(epoch.epoch_dir.join(&file.relative_path)).unwrap();
+            assert_eq!(file.sha256, hex::encode(Sha256::digest(&bytes)));
+            assert_eq!(file.bytes, bytes.len() as u64);
+            total += file.bytes;
+        }
+        assert_eq!(closed.total_bytes, total);
+        assert_eq!(
+            epoch.close().unwrap(),
+            closed,
+            "independent full-read seal agrees"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writer_completion_rejects_mutation_replacement_and_inventory_changes() {
+        use std::os::unix::fs::symlink;
+        for alteration in [
+            "same-size",
+            "replace",
+            "extra",
+            "extra-segment",
+            "missing",
+            "gap",
+            "symlink",
+            "directory",
+        ] {
+            let root = TestRoot::new(alteration);
+            let epoch = RecordingEpoch::begin(root.path(), "crypto-hourly", "new-run").unwrap();
+            let (raw, journal) = write_completed_epoch(&epoch).await;
+            let path = epoch.recording_path();
+            match alteration {
+                "same-size" => {
+                    let old = fs::metadata(&path).unwrap();
+                    let file = OpenOptions::new().write(true).open(&path).unwrap();
+                    (&file).write_all(b"[").unwrap();
+                    file.sync_all().unwrap();
+                    // Even restoring mtime cannot restore the kernel ctime witness.
+                    file.set_times(fs::FileTimes::new().set_modified(old.modified().unwrap()))
+                        .unwrap();
+                }
+                "replace" => {
+                    let bytes = fs::read(&path).unwrap();
+                    fs::rename(&path, root.path().join("original")).unwrap();
+                    fs::write(&path, bytes).unwrap();
+                }
+                "extra" => fs::write(epoch.epoch_dir.join("unknown.jsonl"), b"{}\n").unwrap(),
+                "extra-segment" => {
+                    fs::write(epoch.epoch_dir.join("crypto-hourly.jsonl.000008"), b"{}\n").unwrap()
+                }
+                "missing" => fs::remove_file(epoch.reference_journal_path()).unwrap(),
+                "gap" => {
+                    fs::remove_file(path.with_file_name("crypto-hourly.jsonl.000003")).unwrap()
+                }
+                "symlink" => {
+                    fs::rename(&path, root.path().join("original")).unwrap();
+                    symlink(root.path().join("original"), &path).unwrap();
+                }
+                "directory" => {
+                    fs::rename(&epoch.epoch_dir, root.path().join("original-directory")).unwrap();
+                    fs::create_dir(&epoch.epoch_dir).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                epoch.close_with_writer_reports(raw, journal).is_err(),
+                "{alteration}"
+            );
+            assert!(!epoch
+                .source_root
+                .join("manifests")
+                .join(close_manifest_name(epoch.started.epoch))
+                .exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_reopen_hashes_complete_prefix_and_new_files_require_exclusive_creation() {
+        use crate::{AsyncJsonlRecorder, RecordingHook, ReferenceJournalHandle};
+        use pm_core::types::recording::{RecordingKind, RecordingLine};
+        let root = TestRoot::new("legacy-prefix");
+        let epoch = RecordingEpoch::begin(root.path(), "crypto-hourly", "new-run").unwrap();
+        write_epoch_files(&epoch, 2);
+        assert!(
+            AsyncJsonlRecorder::create_epoch(epoch.recording_path(), 8, 4096, "new-run")
+                .await
+                .is_err()
+        );
+        let (mut raw, writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+            epoch.recording_path(),
+            8,
+            4096,
+            "new-run",
+        )
+        .await
+        .unwrap();
+        assert!(ReferenceJournalHandle::create_epoch(
+            epoch.reference_journal_path(),
+            8,
+            raw.status()
+        )
+        .await
+        .is_err());
+        let (journal, journal_writer) =
+            ReferenceJournalHandle::create(epoch.reference_journal_path(), 8, raw.status())
+                .await
+                .unwrap();
+        raw.try_record(RecordingLine::new(
+            1,
+            RecordingKind::WsEvent,
+            serde_json::json!({"suffix":true}),
+        ))
+        .unwrap();
+        journal.shutdown().await.unwrap();
+        let journal = journal_writer.await.unwrap().unwrap();
+        drop(raw);
+        let raw = writer.await.unwrap().unwrap();
+        assert!(raw.files.is_none());
+        assert!(journal.files.is_none());
+        let closed = epoch.close_with_writer_reports(raw, journal).unwrap();
+        for file in &closed.files {
+            let bytes = fs::read(epoch.epoch_dir.join(&file.relative_path)).unwrap();
+            assert_eq!(file.sha256, hex::encode(Sha256::digest(&bytes)));
+        }
+        assert!(fs::read_to_string(
+            epoch
+                .recording_path()
+                .with_file_name("crypto-hourly.jsonl.000001")
+        )
+        .unwrap()
+        .starts_with("{\"segment\":1}\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writer_write_flush_and_sync_failures_never_produce_completion_or_close() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        for stage in ["write", "flush", "sync"] {
+            let root = TestRoot::new(stage);
+            let epoch = RecordingEpoch::begin(root.path(), "crypto-hourly", "new-run").unwrap();
+            let mut file = RecordingFileWriter::open(&epoch.recording_path(), true)
+                .await
+                .unwrap();
+            let mut report = RecordingWriterReport::default();
+            if stage == "sync" {
+                let (socket, _peer) = UnixStream::pair().unwrap();
+                let fd: OwnedFd = socket.into();
+                file.file = tokio::fs::File::from_std(File::from(fd));
+                assert!(file.finish(&mut report).await.is_err());
+            } else {
+                // Real OS write failure: the asynchronous File owns a read-only descriptor.
+                file.file = tokio::fs::File::from_std(File::open(epoch.recording_path()).unwrap());
+                if stage == "write" {
+                    assert!(file.write_jsonl(b"{}").await.is_err());
+                } else {
+                    // tokio queues this write; finish.flush must surface the deferred EBADF.
+                    file.file.write_all(b"{}\n").await.unwrap();
+                    assert!(file.finish(&mut report).await.is_err());
+                }
+            }
+            assert!(report.files.is_none());
+            assert!(!epoch
+                .source_root
+                .join("manifests")
+                .join(close_manifest_name(epoch.started.epoch))
+                .exists());
+        }
     }
 
     #[test]

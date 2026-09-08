@@ -1319,16 +1319,12 @@ async fn stalled_send_shutdown_flushes_raw_and_journal_and_closes_epoch() {
     tokio::fs::create_dir(&root).await.unwrap();
     let root = root.canonicalize().unwrap();
     let epoch = pm_marketdata::RecordingEpoch::begin(&root, "crypto-hourly", &run_id).unwrap();
-    let (recorder, raw_writer) = pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
-        epoch.recording_path(),
-        16,
-        4096,
-        run_id,
-    )
-    .await
-    .unwrap();
+    let (recorder, raw_writer) =
+        pm_marketdata::AsyncJsonlRecorder::create_epoch(epoch.recording_path(), 16, 4096, run_id)
+            .await
+            .unwrap();
     let (journal, journal_writer) =
-        ReferenceJournalHandle::create(epoch.reference_journal_path(), 16, recorder.status())
+        ReferenceJournalHandle::create_epoch(epoch.reference_journal_path(), 16, recorder.status())
             .await
             .unwrap();
     let (transport, incoming, mut observed) =
@@ -1377,7 +1373,7 @@ async fn stalled_send_shutdown_flushes_raw_and_journal_and_closes_epoch() {
 
     // The same ordering as daemon shutdown: stop mutation producers, flush journal, then raw.
     journal.shutdown().await.unwrap();
-    journal_writer.await.unwrap().unwrap();
+    let journal_report = journal_writer.await.unwrap().unwrap();
     let checkpoint = journal.checkpoint();
     assert!(checkpoint.accepted_causal_seq > 0);
     assert_eq!(
@@ -1385,8 +1381,10 @@ async fn stalled_send_shutdown_flushes_raw_and_journal_and_closes_epoch() {
         checkpoint.persisted_causal_seq
     );
     drop(recorder);
-    raw_writer.await.unwrap().unwrap();
-    let closed = epoch.close().unwrap();
+    let raw_report = raw_writer.await.unwrap().unwrap();
+    let closed = epoch
+        .close_with_writer_reports(raw_report, journal_report)
+        .unwrap();
     assert_eq!(closed.files.len(), 3);
     let raw = tokio::fs::read_to_string(epoch.recording_path())
         .await
