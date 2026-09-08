@@ -2,7 +2,13 @@
 
 本文件让 GPT-5.6 SOL（Codex CLI）作为**调度者+执行者**接手，把里程碑 1 剩余任务跑完。先读 `docs/PROJECT-STATUS.md` 掌握全局，再按本文件的协议执行。
 
-## 当前队列（2026-09-06 最终部署记录）
+## 当前队列（2026-09-08 修复复测）
+
+先读`docs/HANDOFF.md`与`data/maintenance-20260908/execution-state.json`。4d1ec60已部署双机，但新VM正式窗口因断线后旧snapshot恢复停滞失败，AWS未通过canary严格coverage。不得续等宣称PASS或沿用旧自动任务（旧heartbeat已删除，新heartbeat尚未建立）。当前在真实REST seed S>断线前floor Z、缓存新session delta Y>S的exact-hash复现上研究恢复边界；只有验证具体修复后再部署并起新完整24h。T2.3s“普通Synced旧snapshot例外”假说已被因果journal否定，未实施，不应继续该方向。
+
+以下旧队列仅供历史溯源。
+
+## 历史队列（2026-09-06 最终部署记录）
 
 用户已授权的75%滚动清理与双机部署完成，应用release41aa691，collector工具200dde3。
 当前服务身份、run、容量和证据以`docs/HANDOFF.md`为准；不再等待旧窗口问题。

@@ -1,3 +1,15 @@
+# 当前修复状态 — 2026-09-08（进行中）
+
+应用已在两机部署 `4d1ec60`，并完成Mac/Linux 491测试、真实Redis及回放。**修复复测仍未通过，不能宣称24h合格。**
+
+- VM新正式run `1788852241742-1221662`（07:24:01Z）已因4资产snapshot_rollback连续Dirty>=12轮失败，原样保留。MD1220361 / invocation42c4d39538ce4fb7992a37b1bdac1b22，仍运行用于复现。
+- AWS新程序MD1148725 / invocation191ce0943b664672b91dbddfa4ed34aa；run1788852396527-1149000为未绑定warmup，latest16/24等quiet跨timestamp差异阻止strict门槛，未起正式24h。
+- 正在调查确切主WS断线后新generation首批dump落后旧floor；`live-recovery-repro/CAUSE.json`已证实不是普通Synced旧snapshot。勿用无关D03例外修复，也不放宽floor/候选/证明/验收。
+- 主分支 `codex/maintenance-20260908`。运行/修复进度入口 `data/maintenance-20260908/execution-state.json`、`NEW-WINDOWS.json`、`monitor/latest.json`、`live-recovery-repro/`与[T3.5l](tasks/T3.5l-recovery-contract-dual-host-rollout.md)。
+- 两机旧失败validator run档案已用原生PIN保护；75%清理保持--apply，Redis未重启。当前没有新Codex heartbeat，不能假定已安排自动续跑。旧polymarket-24h已删除。
+
+以下2026-09-06内容是历史部署快照，不代表当前状态。
+
 # Polymarket maintenance handoff — 2026-09-06
 
 ## 当前结果
