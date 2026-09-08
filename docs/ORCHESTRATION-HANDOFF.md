@@ -4,7 +4,7 @@
 
 ## 当前队列（2026-09-08 修复复测）
 
-最新以HANDOFF/T3.5n为准：8ab18cf代码已验证、VM干净canary仍等strict末轮覆盖，AWS最终升级和新24h尚未完成。已生效heartbeat polymarket-24h每15min继续，禁止创建重复任务。下段描述的是此前4d/aacc失败及当时尚无heartbeat的历史阶段。
+最新以HANDOFF/T3.5o为准：VM8ab18cf canary已失败，两机当前3个candidate均UNRESOLVED；正式24h尚未启动。已取到VM复合恢复后的reference Barrier原始证据，并确认旧root被替换后缺少归档入口的代码路径。用户再次授权无问题即可启用；修复/验证后直接新建完整窗口，禁止重复问许可或重置失败取得PASS。现有heartbeat polymarket-24h每小时只读观察自然收尾，禁止创建重复任务。下段描述的是此前4d/aacc失败及当时尚无heartbeat的历史阶段。
 
 
 先读`docs/HANDOFF.md`与`data/maintenance-20260908/execution-state.json`。4d1ec60已部署双机，但新VM正式窗口因断线后旧snapshot恢复停滞失败，AWS未通过canary严格coverage。不得续等宣称PASS或沿用旧自动任务（旧heartbeat已删除，新heartbeat尚未建立）。当前在真实REST seed S>断线前floor Z、缓存新session delta Y>S的exact-hash复现上研究恢复边界；只有验证具体修复后再部署并起新完整24h。T2.3s“普通Synced旧snapshot例外”假说已被因果journal否定，未实施，不应继续该方向。

@@ -1,4 +1,10 @@
-# 当前交接 — 2026-09-08 19:13 UTC
+# 当前交接 — 2026-09-08 21:02 UTC
+
+**用户再次授权满足条件即可直接启用；当前条件仍不满足。** 20:57最新核验：VM1candidate/1UNRESOLVED，AWS2candidate/2UNRESOLVED，成功proof0；末轮VM18/24、AWS21/24。AWS原候选1在20:51:37.279Z以`proof_pending_deadline_exceeded`终止，最后原因为`awaiting_retired_evidence`，722次worker完成/重试、扫描0。
+
+本次已实际取得VM原始raw/index/journal：1092095/raw575523的REST种子timestamp1788868561003，经缓存WS恢复后的实际末态为1788868561005，因此记录`rest_resync_not_self_contained` Barrier。到目标1093877/1093879（raw576487/576488）的完整区间没有新VerifiedRoot；这解释该次Synced发布仍缺locator，不能归因于短暂checkpoint延迟。另确认单个live lineage被Root/Barrier替换后，旧root没有后续catalog退休归档入口；AWS该失败尚未定位首次替换的精确causal序号，不夸大为完整proof。
+
+真实证据及读取范围见`data/maintenance-20260908/locator-followup-20260908/producer-event/README.md`，下一步修复范围见[T3.5o](tasks/T3.5o-formal-window-readiness.md)。21:01原生RuntimeMax核对：VM/AWS当前MD只剩19.14/16.39h，不能直接绑定出新的86400s窗口。修复验收后需受控关闭旧失败run并开启新MD/validator；无需重复请求已有部署授权。以下11:59–19:13记录保留为历史。
 
 **VM8ab18cf canary 新增历史硬失败，AWS最终发布与正式24h起跑停止推进。** 11:59:38Z完整观察213round/5964checks，DRIFT1、candidate1/UNRESOLVED1、max连续Dirty2，latest25/28。两机进程、binary身份和Redis正常；这不是合格窗口，也不能继续等待变成合格窗口。
 

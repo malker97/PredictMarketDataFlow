@@ -1,10 +1,10 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。最后更新：2026-09-08。8ab18cf修复已验证并部署VM，canary末轮内容覆盖待齐；AWS最终升级和新24h由已生效heartbeat继续。
+> 活文档。最后更新：2026-09-08 21:02 UTC。当前canary已失败，正式24h未启动；新增证明链缺口已取到真实录制，不能等待旧失败转PASS。见HANDOFF和T3.5o。
 
 ## 0. 当前维护状态（2026-09-08）
 
-**最新：8ab18cf已验证并部署VM，498项测试/真实Redis/回放通过；干净canary38round、latest21/28，正式24h尚未开始。AWS仍4d1ec60。polymarket-24h每15min自动续验/执行，详见HANDOFF和T3.5n；以下4d故障为历史记录。**
+**最新：VM8ab18cf、AWS4d1ec60当前3个候选均UNRESOLVED（2个缺原始locator，AWS另1个经过722次预检后12h超时，扫描0）。正式24h起跑条件未满足；20:57末轮内容覆盖VM18/24、AWS21/24。498项测试通过不能替代实盘严格验收。每小时heartbeat仅观察失败证据/自然收尾；用户已授权修复验收后直接启动，无需重复确认。详见HANDOFF、T3.5n和[T3.5o](tasks/T3.5o-formal-window-readiness.md)。以下为历史记录。**
 
 
 见[当前交接](HANDOFF.md)、[维护记录](maintenance-20260908.md)与[T3.5l](tasks/T3.5l-recovery-contract-dual-host-rollout.md)。491项Mac/Linux测试、真实Redis与回放通过，修复已部署；VM新run1788852241742-1221662却在真实WS断线后出现持续Dirty，**该窗口未通过**。AWS新程序保持未绑定warmup，跨时间戳quiet差异尚无严格内容覆盖。保留全部失败validator证据与75%自动清理，不放宽门槛、不能用等待消除历史失败；正研究已录制的新session可验证恢复路径。
