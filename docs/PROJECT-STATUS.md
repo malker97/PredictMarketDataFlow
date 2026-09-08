@@ -1,8 +1,11 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。最后更新：2026-09-08。4d1ec60已双机部署，但新VM严格窗口失败；AWS仍未绑定canary，继续恢复链路修复。
+> 活文档。最后更新：2026-09-08。8ab18cf修复已验证并部署VM，canary末轮内容覆盖待齐；AWS最终升级和新24h由已生效heartbeat继续。
 
 ## 0. 当前维护状态（2026-09-08）
+
+**最新：8ab18cf已验证并部署VM，498项测试/真实Redis/回放通过；干净canary38round、latest21/28，正式24h尚未开始。AWS仍4d1ec60。polymarket-24h每15min自动续验/执行，详见HANDOFF和T3.5n；以下4d故障为历史记录。**
+
 
 见[当前交接](HANDOFF.md)、[维护记录](maintenance-20260908.md)与[T3.5l](tasks/T3.5l-recovery-contract-dual-host-rollout.md)。491项Mac/Linux测试、真实Redis与回放通过，修复已部署；VM新run1788852241742-1221662却在真实WS断线后出现持续Dirty，**该窗口未通过**。AWS新程序保持未绑定warmup，跨时间戳quiet差异尚无严格内容覆盖。保留全部失败validator证据与75%自动清理，不放宽门槛、不能用等待消除历史失败；正研究已录制的新session可验证恢复路径。
 

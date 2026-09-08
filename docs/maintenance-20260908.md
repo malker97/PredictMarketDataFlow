@@ -30,3 +30,7 @@ Mac和隔离Linux各四Cargo门禁通过，491 passed/0 failed/1既有ignored。
 ## 09:16Z 第二次发布复测
 
 T2.3s aacc69f与T3.4k 540dec7已合并；494项Mac/Linux测试、真实Redis及双回放均通过。VM已发布aacc69f，但canary又暴露不同的live Pending跨timestamp结算缺陷（不是transport gap）。AWS尚未随之发布。继续T2.3t真实3δ验证；本次不以多次重启/最新恢复冲掉历史失败，也尚未建立新24h自动任务。详见T3.5m与当前HANDOFF。
+
+## 最新结果与待完成项
+
+T2.3t（8ab18cf）已通过498项Mac/Linux测试、真实Redis、完整manifest3 fixture和两个录制回放，修复真实live Pending跨timestamp提前结算。VM已部署，干净canary38round但latest21/28未满足strict门槛；AWS仍4d，正式24h尚未启动。已建立polymarket-24h heartbeat每15min继续授权执行，达到门槛后自动完成AWS/新窗口，并保留所有旧失败。当前状态与后续义务以HANDOFF/T3.5n/STATUS.json为准。

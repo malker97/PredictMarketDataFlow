@@ -1,12 +1,15 @@
-# 当前修复状态 — 2026-09-08（继续修复，未启动合格24h）
+# 当前交接 — 2026-09-08 10:39 UTC
 
-当前主分支源码aacc69f（T2.3s有限transport-gap恢复+T3.4k退出日志），Mac/Linux494测试、真实Redis、外围与回放通过。**VM新canary再次失败；没有宣称24h通过，也没有新Codex heartbeat。**
+**代码修复和验证完成，正式24h尚未启动。** 最新源码/VM release为8ab18cf，AWS仍为4d1ec60，最终AWS发布等待VM canary内容门槛。不要将此状态写成双机最终发布或24h通过。
 
-- VM运行aacc69f：MD1226001 / invf854029803da4df09816a5e4c867ae6a；validator1226719 / run1788858330249-1226719是未绑定warmup。21–23轮两资产hash_mismatch连续Dirty导致历史门槛失败。
-- AWS仍运行4d1ec60：MD1148725 / inv191ce0943b664672b91dbddfa4ed34aa；validator1149000 / run1788852396527-1149000未绑定。未通过VM canary前没有继续发布。
-- 最新RCA是同session三δ跨1ms边界导致Pending提前结算、恢复queue缺第二δ；不是已修transport-gap问题。真实输入+原生复现在`data/maintenance-20260908/followup-rollout/second-recovery-repro/`。T2.3t在独立clone做小事务式verified Pending successor，严格新Y完整H2才commit，不改旧S/raw/hash或放宽恢复/证明门槛。
-- 上一4d正式VM失败run1788852241742-1221662已FINAL归档并PIN（路径见T3.5m）；旧20260906失败run两机也有PIN。75%清理保持--apply，Redis从未重启。
-- 进度来源：`data/maintenance-20260908/execution-state.json`、[T3.5m](tasks/T3.5m-bounded-gap-dual-host-rollout.md)、[维护记录](maintenance-20260908.md)。旧heartbeat已删除，当前不能假定已经安排续跑。只有具体修复验证及新canary通过后才起新严格窗口。
+- VM：MD1228539 / inve7da7971fe1c4608b2c757f27c38ecdb（10:10:08Z）；validator1228845 / inv807877e7707744138be6ebc8bca3b0d2，未绑定canary run1788862391329-1228845（10:13:11Z）。有界观察38round/1064checks，DRIFT/UNAVAILABLE/candidate/sourceerror0、最大连续Dirty2，末轮21/28 content-resolved，REVIEW_TIMEOUT，**没有历史硬失败**。
+- AWS：MD1148725 / inv191ce0943b664672b91dbddfa4ed34aa；validator1149000 / run1788852396527-1149000未绑定旧版本canary。旧run已有DRIFT/pending，须原样归档，不得拼入下一窗口。
+- 498项Mac/Linux Rust、四Cargo门禁、真实Redis1项、完整manifest3 fixture通过；固定回放39912/34/3822/0。真实三δ原始反例从2成功/2失败/2拒绝修复为4成功/0失败/0拒绝，无输入/时间戳改写。外围68文件不变，11项原PASS来源已核对。
+- 最终待发布包为`successor-rollout/polymarket-20260908T100636Z-8ab18cf.tar.gz`，SHA88f5650fecd431229c0be543602fa7227807c754b47dd07e62d4c9d565c9bc53。release目录、70payload及四binary SHA见`release-package.json`。
+- Codex heartbeat **polymarket-24h已重新创建并生效，每15分钟**，绑定本任务，完整执行说明见`successor-rollout/heartbeat-prompt.txt`。在canary严格通过后继续已授权AWS部署、分别创建真实新START/RUN/proof/baseline与native timers；其后再实际跑满86400秒。无变化不通知，有新失败/起跑/proof/完成再通知。不能把旧失败等成PASS或用零candidate替代真实proof覆盖。
+- 三类旧失败validator档案均保留并PIN：原20260906双机、4d新VM正式run、aacc VMcanary。75%自动清理--apply继续，活动/近期录制按现有policy保护；Redis未重启，未APT/reboot/交易/daily-temperature。
+
+工作入口：[T3.5n](tasks/T3.5n-verified-pending-successor-rollout.md)、[维护记录](maintenance-20260908.md)、`data/maintenance-20260908/execution-state.json`、`successor-rollout/STATUS.json`、`successor-rollout/monitor/latest.json`。小时probe仅诊断，不能替代完整native验收。
 
 以下2026-09-06内容是历史部署快照，不代表当前状态。
 
