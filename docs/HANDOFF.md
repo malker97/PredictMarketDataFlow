@@ -1,4 +1,4 @@
-# 当前交接 — 2026-09-08 12:00 UTC
+# 当前交接 — 2026-09-08 19:13 UTC
 
 **VM8ab18cf canary 新增历史硬失败，AWS最终发布与正式24h起跑停止推进。** 11:59:38Z完整观察213round/5964checks，DRIFT1、candidate1/UNRESOLVED1、max连续Dirty2，latest25/28。两机进程、binary身份和Redis正常；这不是合格窗口，也不能继续等待变成合格窗口。
 
@@ -6,6 +6,7 @@
 - AWS旧候选1仍PENDING/awaiting_retired_evidence；当前累计2候选、1pending、1unresolved、0reconciled。跨主机相同差异提供调查线索，不能据此直接证明上游归因。
 - 两机完整固定raw/reference前缀、SHA/inode及事件journal已只读保存在`successor-rollout/monitor/20260908T115859Z/`，见`FAILURE.md`。VM root/data41/61%、AWS52/70%，既有75%→70%清理正常，没有新清理失败。
 - heartbeat `polymarket-24h`已更新为每小时观察剩余AWS proof及既有30h自然收尾，**撤销旧的canary通过即自动推广阶段**；当前失败run不执行seal/deploy/bind。额外定位缺口需修复、重新验证并另建新正式24h。当前正式24h仍NOT_STARTED。
+- 19:13Z只读复核确认AWS在18:55:06Z触发75%自动归档池清理，75%→63%，删除1组已封存历史epoch14（24文件、23586835735B）。其最后写入为2026-08-14，9月6日封存；原`incomplete`性质保留在删除回执中，不伪称正常closed。当前活动/近期录制仍受保护，原失败run的PIN/SEALED仍在，MD/validator身份未变。回执与原生journal在`successor-rollout/monitor/20260908T191128Z/aws-archive-prune-capture.json`。这是存储回收结果，不能替代数据验收；reference候选状态未变。
 
 以下10:39状态是新失败发生前的历史记录。
 
