@@ -498,6 +498,15 @@ impl fmt::Display for TransportError {
 
 impl Error for TransportError {}
 
+// Peer/transport text is untrusted. Keep compact logs bounded and avoid logging URLs.
+fn bounded_diagnostic_text(text: &str) -> String {
+    if text.contains("://") {
+        "[text containing URL omitted]".to_owned()
+    } else {
+        text.chars().take(256).collect()
+    }
+}
+
 /// Injectable async transport boundary used by [`MarketWsClient`].
 ///
 /// Tests implement this trait with in-memory queues. All subscription, routing, backoff, dirty,
@@ -585,7 +594,18 @@ impl WsTransport for TungsteniteTransport {
                 Some(Ok(Message::Binary(bytes))) => Ok(Some(InboundMessage::Binary(bytes))),
                 Some(Ok(Message::Ping(payload))) => Ok(Some(InboundMessage::Ping(payload))),
                 Some(Ok(Message::Pong(payload))) => Ok(Some(InboundMessage::Pong(payload))),
-                Some(Ok(Message::Close(_))) => Ok(Some(InboundMessage::Close)),
+                Some(Ok(Message::Close(frame))) => {
+                    tracing::info!(
+                        component = "market_ws",
+                        source = "clob_market",
+                        connection_role = "main",
+                        event_type = "peer_close_frame",
+                        close_code = ?frame.as_ref().map(|frame| u16::from(frame.code)),
+                        close_reason = ?frame.as_ref().map(|frame| bounded_diagnostic_text(&frame.reason)),
+                        "main market WebSocket received a peer Close frame"
+                    );
+                    Ok(Some(InboundMessage::Close))
+                }
                 Some(Ok(Message::Frame(frame))) => {
                     Ok(Some(InboundMessage::Other(format!("{frame:?}"))))
                 }
@@ -896,6 +916,7 @@ where
                 )))
             });
             if let Err(error) = connection {
+                let connection_generation = self.connection_generation();
                 let delay = {
                     let _ingress = self.recording.begin_ingress();
                     let delay = self
@@ -908,8 +929,11 @@ where
                 tracing::warn!(
                     component = "market_ws",
                     source = "clob_market",
+                    connection_role = "main",
+                    connection_generation,
                     event_type = "connect_failed",
-                    error = %error,
+                    cause = "connect",
+                    error = ?bounded_diagnostic_text(&error.to_string()),
                     retry_after_ms = delay.as_millis(),
                     "market WebSocket connect failed"
                 );
@@ -927,7 +951,11 @@ where
                 self.protocol.books().asset_ids(),
                 self.config.subscription,
             )?;
-            if let Err(error) = self.send(OutboundMessage::Text(subscription)).await {
+            if self
+                .send(OutboundMessage::Text(subscription), "initial_subscription")
+                .await
+                .is_err()
+            {
                 let delay = {
                     let _ingress = self.recording.begin_ingress();
                     let delay = self
@@ -937,14 +965,6 @@ where
                     self.flush_resync_requests();
                     delay
                 };
-                tracing::warn!(
-                    component = "market_ws",
-                    source = "clob_market",
-                    event_type = "initial_subscription_failed",
-                    error = %error,
-                    retry_after_ms = delay.as_millis(),
-                    "market WebSocket initial subscription send failed"
-                );
                 if self.wait_for_retry(delay, commands).await? == RetryWait::Shutdown {
                     return Ok(());
                 }
@@ -1015,7 +1035,10 @@ where
                     tracing::warn!(
                         component = "market_ws",
                         source = "clob_market",
+                        connection_role = "main",
+                        connection_generation = self.connection_generation(),
                         event_type = "inbound_timeout",
+                        cause = "receive_deadline",
                         timeout_ms = self.config.inbound_timeout.as_millis(),
                         "market WebSocket received no valid inbound activity before its deadline"
                     );
@@ -1040,12 +1063,15 @@ where
                                 return Ok(ConnectedExit::Disconnected);
                             }
                             if self.protocol.books().is_empty() {
-                                let _ = self.send(OutboundMessage::Close).await;
+                                let _ = self.send(OutboundMessage::Close, "no_subscriptions_close").await;
+                                self.log_connection_exit("no_subscriptions");
                                 return Ok(ConnectedExit::NoSubscriptions);
                             }
                         }
-                        Some(WsCommand::Shutdown) | None => {
-                            let _ = self.send(OutboundMessage::Close).await;
+                        command @ (Some(WsCommand::Shutdown) | None) => {
+                            let cause = if command.is_some() { "shutdown_command" } else { "command_channel_closed" };
+                            let _ = self.send(OutboundMessage::Close, cause).await;
+                            self.log_connection_exit(cause);
                             return Ok(ConnectedExit::Shutdown);
                         }
                     }
@@ -1057,13 +1083,19 @@ where
                                 return Ok(ConnectedExit::Disconnected);
                             }
                         }
-                        Ok(None) => return Ok(ConnectedExit::Disconnected),
+                        Ok(None) => {
+                            self.log_connection_exit("eof");
+                            return Ok(ConnectedExit::Disconnected);
+                        }
                         Err(error) => {
                             tracing::warn!(
                                 component = "market_ws",
                                 source = "clob_market",
+                                connection_role = "main",
+                                connection_generation = self.connection_generation(),
                                 event_type = "receive_failed",
-                                error = %error,
+                                cause = "receive_error",
+                                error = ?bounded_diagnostic_text(&error.to_string()),
                                 "market WebSocket receive failed"
                             );
                             return Ok(ConnectedExit::Disconnected);
@@ -1071,14 +1103,7 @@ where
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if let Err(error) = self.send(OutboundMessage::Text("PING".to_owned())).await {
-                        tracing::warn!(
-                            component = "market_ws",
-                            source = "clob_market",
-                            event_type = "heartbeat_send_failed",
-                            error = %error,
-                            "market WebSocket heartbeat send failed"
-                        );
+                    if self.send(OutboundMessage::Text("PING".to_owned()), "heartbeat_ping").await.is_err() {
                         return Ok(ConnectedExit::Disconnected);
                     }
                 }
@@ -1093,7 +1118,48 @@ where
         }
     }
 
-    async fn send(&mut self, message: OutboundMessage) -> Result<(), TransportError> {
+    fn connection_generation(&self) -> u64 {
+        self.protocol
+            .shared_connection_state()
+            .snapshot()
+            .generation
+    }
+
+    fn log_connection_exit(&self, cause: &'static str) {
+        tracing::info!(
+            component = "market_ws",
+            source = "clob_market",
+            connection_role = "main",
+            connection_generation = self.connection_generation(),
+            event_type = "connection_exit",
+            cause,
+            "main market WebSocket driver is leaving the connection"
+        );
+    }
+
+    fn log_send_failure(&self, cause: &'static str, error: &impl fmt::Display) {
+        let event_type = match cause {
+            "initial_subscription" => "initial_subscription_failed",
+            "heartbeat_ping" => "heartbeat_send_failed",
+            _ => "send_failed",
+        };
+        tracing::warn!(
+            component = "market_ws",
+            source = "clob_market",
+            connection_role = "main",
+            connection_generation = self.connection_generation(),
+            event_type,
+            cause,
+            error = ?bounded_diagnostic_text(&error.to_string()),
+            "main market WebSocket outbound operation failed"
+        );
+    }
+
+    async fn send(
+        &mut self,
+        message: OutboundMessage,
+        cause: &'static str,
+    ) -> Result<(), TransportError> {
         let closing = matches!(message, OutboundMessage::Close);
         let duration = if closing {
             self.config.close_timeout
@@ -1109,7 +1175,11 @@ where
             inbound.min(operation_deadline)
         });
         match timeout_at(deadline, self.transport.send(message)).await {
-            Ok(result) => result,
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.log_send_failure(cause, &error);
+                Err(error)
+            }
             Err(_) => {
                 let event_type =
                     if inbound_deadline.is_some_and(|inbound| inbound <= operation_deadline) {
@@ -1122,7 +1192,10 @@ where
                 tracing::warn!(
                     component = "market_ws",
                     source = "clob_market",
+                    connection_role = "main",
+                    connection_generation = self.connection_generation(),
                     event_type,
+                    cause,
                     "market WebSocket send exceeded its deadline"
                 );
                 Err(TransportError::new(event_type))
@@ -1140,8 +1213,12 @@ where
                 update.removed_assets,
                 self.config.subscription,
             )
-            .map_err(|error| TransportError::new(error.to_string()))?;
-            self.send(OutboundMessage::Text(message)).await?;
+            .map_err(|error| {
+                self.log_send_failure("unsubscribe_message", &error);
+                TransportError::new(error.to_string())
+            })?;
+            self.send(OutboundMessage::Text(message), "unsubscribe_update")
+                .await?;
             let _ingress = self.recording.begin_ingress();
             self.protocol.on_subscription_update_success();
         }
@@ -1151,8 +1228,12 @@ where
                 update.added_assets,
                 self.config.subscription,
             )
-            .map_err(|error| TransportError::new(error.to_string()))?;
-            self.send(OutboundMessage::Text(message)).await?;
+            .map_err(|error| {
+                self.log_send_failure("subscribe_message", &error);
+                TransportError::new(error.to_string())
+            })?;
+            self.send(OutboundMessage::Text(message), "subscribe_update")
+                .await?;
             let _ingress = self.recording.begin_ingress();
             self.protocol.on_subscription_update_success();
         }
@@ -1172,7 +1253,7 @@ where
                         self.last_valid_inbound = Some(tokio::time::Instant::now());
                         let _ = self.protocol.handle_control(ControlMessage::Ping);
                         if self
-                            .send(OutboundMessage::Text("PONG".to_owned()))
+                            .send(OutboundMessage::Text("PONG".to_owned()), "text_pong")
                             .await
                             .is_err()
                         {
@@ -1202,14 +1283,20 @@ where
             InboundMessage::Ping(payload) => {
                 self.last_valid_inbound = Some(tokio::time::Instant::now());
                 let _ = self.protocol.handle_control(ControlMessage::Ping);
-                Ok(self.send(OutboundMessage::Pong(payload)).await.is_err())
+                Ok(self
+                    .send(OutboundMessage::Pong(payload), "control_pong")
+                    .await
+                    .is_err())
             }
             InboundMessage::Pong(_) => {
                 self.last_valid_inbound = Some(tokio::time::Instant::now());
                 let _ = self.protocol.handle_control(ControlMessage::Pong);
                 Ok(false)
             }
-            InboundMessage::Close => Ok(true),
+            InboundMessage::Close => {
+                self.log_connection_exit("peer_close");
+                Ok(true)
+            }
             InboundMessage::Other(label) => {
                 let _ingress = self.recording.begin_ingress();
                 let _ = self.protocol.handle_unsupported_transport_message(&label);
