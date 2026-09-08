@@ -877,7 +877,8 @@ async fn disconnect_invalidates_buffered_proof_before_rest_worker_recovery() {
     let books_guard = books.read();
     let book = books_guard.get(asset_id).expect("book must remain mapped");
     assert_eq!(book.sync_state().kind(), SyncStateKind::Dirty);
-    assert_eq!(book.resync_buffered_delta_count(), 1);
+    assert_eq!(book.resync_buffered_delta_count(), 0,
+        "a transport disconnect now discards the unusable old-generation queue, retaining its watermark");
     assert_eq!(book.resync_observed_watermark(), Some("1001"));
 }
 

@@ -130,6 +130,8 @@ struct ReferenceEvidenceStore {
     next_causal_seq: u64,
     global_invalidation_epoch: u64,
     lineages: BTreeMap<String, ReferenceLineageDescriptor>,
+    // None generation denotes a known disconnected stream awaiting its next subscription.
+    transport_replay_stream: Option<(Option<u64>, String, u64)>,
 }
 
 /// Cloneable, synchronized access to the one live [`BookSet`] shared by WS and REST resync.
@@ -629,6 +631,123 @@ impl BookSet {
         affected
     }
 
+    fn current_raw_stream(&self) -> Option<(String, u64)> {
+        let checkpoint = self.reference_evidence.journal.as_ref()?.checkpoint();
+        (checkpoint.writer_alive && checkpoint.raw.writer_alive)
+            .then_some((checkpoint.raw.run_id, checkpoint.raw.gap_epoch))
+    }
+
+    pub(crate) fn invalidate_transport_gap_replay(&mut self) {
+        for book in self.books.values_mut() {
+            if book.has_transport_gap_replay() {
+                book.invalidate_resync_replay_proof();
+            }
+        }
+    }
+
+    /// Authorizes only a successful subscription; an unexpected generation/raw gap revokes any
+    /// waiting finite-gap recovery before the new stream can append more evidence.
+    pub(crate) fn subscribe_transport_replay(&mut self, generation: u64) {
+        let current = self.current_raw_stream();
+        let previous_matches = self
+            .reference_evidence
+            .transport_replay_stream
+            .as_ref()
+            .is_some_and(|(previous, run, gap)| {
+                previous.is_none_or(|previous| previous == generation)
+                    && current.as_ref() == Some(&(run.clone(), *gap))
+            });
+        if !previous_matches {
+            self.invalidate_transport_gap_replay();
+        }
+        self.reference_evidence.transport_replay_stream =
+            current.map(|(run, gap)| (Some(generation), run, gap));
+    }
+
+    pub(crate) fn validate_transport_replay_stream(&mut self, generation: u64) -> bool {
+        let current = self.current_raw_stream();
+        let valid = self
+            .reference_evidence
+            .transport_replay_stream
+            .as_ref()
+            .is_some_and(|(owner, run, gap)| {
+                *owner == Some(generation) && current.as_ref() == Some(&(run.clone(), *gap))
+            });
+        if !valid {
+            self.invalidate_transport_gap_replay();
+        }
+        valid
+    }
+
+    pub(crate) fn validate_transport_replay_frame(
+        &mut self,
+        generation: Option<u64>,
+        receipt: Option<&crate::RawRecordingReceipt>,
+    ) {
+        let valid = generation
+            .is_some_and(|generation| self.validate_transport_replay_stream(generation))
+            && self
+                .reference_evidence
+                .transport_replay_stream
+                .as_ref()
+                .is_some_and(|(_, run, gap)| {
+                    receipt.is_some_and(|raw| {
+                        raw.raw_record_id > 0 && raw.run_id == *run && raw.gap_epoch == *gap
+                    })
+                });
+        if !valid {
+            self.invalidate_transport_gap_replay();
+        }
+    }
+
+    /// A main-WS disconnect freezes the old stream's frontier and clears its queue. Recording
+    /// failures or unowned streams use the existing hard fence instead of this finite domain.
+    pub(crate) fn mark_transport_disconnected_with_reference(
+        &mut self,
+        generation: u64,
+    ) -> Vec<String> {
+        let current = self.current_raw_stream();
+        let trusted_stream = self
+            .reference_evidence
+            .transport_replay_stream
+            .as_ref()
+            .is_some_and(|(owner, run, gap)| {
+                owner.is_none_or(|owner| owner == generation)
+                    && current.as_ref() == Some(&(run.clone(), *gap))
+            });
+        let mut transitions = Vec::new();
+        for (asset, book) in &mut self.books {
+            let before = ReferenceBookState::capture(book);
+            if !trusted_stream {
+                book.invalidate_resync_replay_proof();
+            }
+            book.mark_transport_disconnected();
+            transitions.push((asset.clone(), before, ReferenceBookState::capture(book)));
+        }
+        self.reference_evidence.transport_replay_stream = if trusted_stream {
+            self.current_raw_stream().map(|(run, gap)| (None, run, gap))
+        } else {
+            None
+        };
+        if !transitions.is_empty() {
+            self.bump_reference_global_invalidation_epoch();
+        }
+        let assets = transitions
+            .iter()
+            .map(|(asset, _, _)| asset.clone())
+            .collect();
+        for (asset, before, after) in transitions {
+            self.record_reference_barrier(
+                &asset,
+                ReferenceMutationSource::WsContinuityBarrier,
+                before,
+                after,
+                "main_ws_disconnected",
+            );
+        }
+        assets
+    }
+
     /// Invalidates replay coverage and marks every configured book dirty.
     pub fn mark_all_dirty_after_continuity_gap(&mut self, reason: DirtyReason) -> Vec<String> {
         let mut affected = Vec::with_capacity(self.books.len());
@@ -860,6 +979,8 @@ impl BookSet {
                 );
             }
             next.reference_evidence.journal = Some(journal.clone());
+            next.reference_evidence.transport_replay_stream =
+                self.reference_evidence.transport_replay_stream.clone();
             next.reference_evidence.next_causal_seq = self.reference_evidence.next_causal_seq;
             next.reference_evidence.global_invalidation_epoch =
                 self.reference_evidence.global_invalidation_epoch;
@@ -892,5 +1013,198 @@ impl BookSet {
             },
             retired_reference_assets,
         ))
+    }
+}
+
+#[cfg(test)]
+mod transport_replay_tests {
+    use super::*;
+    use crate::{AsyncJsonlRecorder, RecordingHook};
+    use pm_core::types::{
+        events::PriceChangeEvent,
+        recording::{RecordingKind, RecordingLine},
+        rest::OrderBookResponse,
+    };
+    use pm_orderbook::generate_orderbook_summary_hash;
+
+    #[tokio::test]
+    async fn finite_gap_queue_requires_subscribed_generation_and_unchanged_raw_stream() {
+        let root = std::env::temp_dir().join(format!(
+            "pm-transport-owner-{}",
+            crate::new_evidence_run_id().unwrap()
+        ));
+        tokio::fs::create_dir(&root).await.unwrap();
+        let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+            root.join("raw.jsonl"),
+            1,
+            4096,
+            "owner-test",
+        )
+        .await
+        .unwrap();
+        let (journal, journal_writer) =
+            ReferenceJournalHandle::create(root.join("journal.jsonl"), 128, recorder.status())
+                .await
+                .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../pm-orderbook/tests/fixtures/transport-gap-rest-delta.json"
+        ))
+        .unwrap();
+        let seed: OrderBookResponse = serde_json::from_value(rows[0]["seed"].clone()).unwrap();
+        let delta: PriceChangeEvent = serde_json::from_value(rows[0]["delta"].clone()).unwrap();
+        let mut initial = seed.clone();
+        initial.timestamp = rows[0]["gap_floor"].as_str().unwrap().into();
+        initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+        let mut baseline = BookSet::default();
+        baseline.books.insert(
+            initial.asset_id.clone(),
+            OrderBook::from_book_snapshot(&initial),
+        );
+        baseline.install_reference_journal(journal.clone());
+        baseline.subscribe_transport_replay(1);
+        let receipt = recorder
+            .try_record_with_receipt(RecordingLine::new(
+                1,
+                RecordingKind::WsEvent,
+                rows[0]["delta"].clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        for recording_failure in [false, true] {
+            let mut protocol = crate::MarketWsProtocol::new(
+                baseline.clone(),
+                crate::BackoffPolicy::default(),
+                std::time::Duration::from_secs(30),
+            );
+            protocol.on_connected(std::time::Duration::ZERO);
+            protocol.on_subscribe_success(std::time::Duration::ZERO);
+            protocol.on_disconnected(std::time::Duration::from_secs(1));
+            protocol.on_connected(std::time::Duration::from_secs(2));
+            protocol.on_disconnected(std::time::Duration::from_secs(3)); // Initial subscribe failed.
+            protocol.on_connected(std::time::Duration::from_secs(4));
+            protocol.on_subscribe_success(std::time::Duration::from_secs(4));
+            protocol.handle_recorded_json_value(rows[0]["delta"].clone(), Some(receipt.clone()));
+            assert!(protocol
+                .books()
+                .get(&initial.asset_id)
+                .unwrap()
+                .has_transport_gap_replay());
+            if recording_failure {
+                protocol.record_recording_failure();
+            }
+            let mut books = protocol.books_mut();
+            let book = books.get_mut(&initial.asset_id).unwrap();
+            book.begin_resync(delta.timestamp.clone()).unwrap();
+            let outcome = book.complete_resync(&seed).unwrap();
+            assert_eq!(
+                matches!(
+                    outcome,
+                    pm_orderbook::ApplyOutcome::Applied { verified: true, .. }
+                ),
+                !recording_failure
+            );
+        }
+        for mode in [
+            "valid",
+            "connect_failure_then_subscribe",
+            "wrong_generation",
+            "unsubscribed",
+            "missing_receipt",
+            "wrong_run",
+            "wrong_gap",
+            "recording_failure",
+            "unannounced_generation",
+            "raw_gap_before_rest_commit",
+        ] {
+            let mut books = baseline.clone();
+            let global_before = books.reference_global_invalidation_epoch();
+            books.mark_transport_disconnected_with_reference(1);
+            assert!(
+                books.reference_global_invalidation_epoch() > global_before,
+                "disconnect invalidates the global proof gate"
+            );
+            assert!(books
+                .get(&initial.asset_id)
+                .unwrap()
+                .has_transport_gap_replay());
+            if mode == "connect_failure_then_subscribe" {
+                books.mark_transport_disconnected_with_reference(2);
+                assert!(books
+                    .get(&initial.asset_id)
+                    .unwrap()
+                    .has_transport_gap_replay());
+            }
+            if mode != "unsubscribed" {
+                books.subscribe_transport_replay(3);
+            }
+            let mut frame = receipt.clone();
+            if mode == "wrong_run" {
+                frame.run_id = "other-run".into();
+            }
+            if mode == "wrong_gap" {
+                frame.gap_epoch += 1;
+            }
+            let generation = if mode == "wrong_generation" { 4 } else { 3 };
+            books.validate_transport_replay_frame(
+                Some(generation),
+                (mode != "missing_receipt").then_some(&frame),
+            );
+            if mode == "recording_failure" {
+                books.invalidate_transport_gap_replay();
+            }
+            if mode == "unannounced_generation" {
+                books.subscribe_transport_replay(4);
+            }
+            let book = books.get_mut(&initial.asset_id).unwrap();
+            let _ = book.apply_price_change_checked(&delta);
+            book.begin_resync(delta.timestamp.clone()).unwrap();
+            let token_before = book.recovery_token();
+            if mode == "raw_gap_before_rest_commit" {
+                // This current-thread runtime has not yielded since enqueueing receipt above.
+                assert!(recorder
+                    .try_record(RecordingLine::new(
+                        2,
+                        RecordingKind::WsEvent,
+                        serde_json::json!({})
+                    ))
+                    .is_err());
+                assert!(!books.validate_transport_replay_stream(3));
+                assert_ne!(
+                    books.get(&initial.asset_id).unwrap().recovery_token(),
+                    token_before,
+                    "the existing REST CAS must reject the authority revoked during I/O"
+                );
+            }
+            let book = books.get_mut(&initial.asset_id).unwrap();
+            let outcome = book.complete_resync(&seed).unwrap();
+            if matches!(mode, "valid" | "connect_failure_then_subscribe") {
+                assert!(matches!(
+                    outcome,
+                    pm_orderbook::ApplyOutcome::Applied { verified: true, .. }
+                ));
+                assert_eq!(
+                    book.calculate_hash().unwrap(),
+                    rows[0]["expected_hash"].as_str().unwrap()
+                );
+            } else {
+                assert!(!book.sync_state().is_synced(), "{mode}");
+                book.mark_transport_disconnected();
+                assert!(
+                    !book.has_transport_gap_replay(),
+                    "hard failure must survive later disconnect: {mode}"
+                );
+            }
+        }
+        // A pure recording failure never changes a healthy book's public synchronization state.
+        let before = baseline.get(&initial.asset_id).unwrap().clone();
+        baseline.invalidate_transport_gap_replay();
+        assert_eq!(baseline.get(&initial.asset_id), Some(&before));
+        journal.shutdown().await.unwrap();
+        journal_writer.await.unwrap().unwrap();
+        drop(baseline);
+        drop(journal);
+        drop(recorder);
+        raw_writer.await.unwrap().unwrap();
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }

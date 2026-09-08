@@ -1503,6 +1503,9 @@ where
             };
         }
         let mut books = self.books.write();
+        // Raw recording can fail during REST I/O before another WS frame observes its gap epoch.
+        // Revoke only the finite-gap exception before the unchanged recovery-token CAS below.
+        books.validate_transport_replay_stream(connection_generation);
         let Some(book) = books.get_mut(&request.asset_id) else {
             return CompleteAttempt::MissingAsset;
         };

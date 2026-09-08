@@ -994,7 +994,12 @@ impl MarketWsProtocol {
     pub fn on_subscribe_success(&mut self, now: Duration) {
         self.increment_counter(Counter::WsSubscriptionSuccesses);
         self.connection.on_subscribe_success(now);
-        self.connection_state.on_subscribe_success();
+        let session = self.connection_state.on_subscribe_success();
+        if session.permits_recovery() {
+            self.books
+                .write()
+                .subscribe_transport_replay(session.generation);
+        }
     }
 
     /// Records a successful dynamic subscription message.
@@ -1010,15 +1015,12 @@ impl MarketWsProtocol {
     /// Records a connect failure or disconnect, dirties every affected book, and returns retry.
     pub fn on_disconnected(&mut self, now: Duration) -> Duration {
         self.increment_counter(Counter::WsDisconnects);
+        let previous_generation = self.connection_state.snapshot().generation;
         let connection_generation = self.connection_state.on_disconnected().generation;
         self.fresh_session_snapshot_assets.clear();
         let (affected, resync_requests) = {
             let mut books = self.books.write();
-            let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
-                DirtyReason::Disconnected,
-                ReferenceMutationSource::WsContinuityBarrier,
-                "main_ws_disconnected",
-            );
+            let affected = books.mark_transport_disconnected_with_reference(previous_generation);
             let requests = capture_resync_requests(
                 &books,
                 &affected,
@@ -1054,10 +1056,14 @@ impl MarketWsProtocol {
     /// Accounts for a recording hook failure without changing connection state.
     pub fn record_recording_failure(&mut self) {
         self.increment_counter(Counter::WsRecordingFailures);
-        self.books.write().record_reference_barriers_for_all(
-            ReferenceMutationSource::WsContinuityBarrier,
-            "raw_recording_gap",
-        );
+        {
+            let mut books = self.books.write();
+            books.invalidate_transport_gap_replay();
+            books.record_reference_barriers_for_all(
+                ReferenceMutationSource::WsContinuityBarrier,
+                "raw_recording_gap",
+            );
+        }
         if let Some(publisher) = &self.redis_publisher {
             let _ = publisher.request_full_resync();
         }
@@ -1144,6 +1150,11 @@ impl MarketWsProtocol {
         receipt: Option<RawRecordingReceipt>,
     ) -> FrameReport {
         self.increment_counter(Counter::WsJsonFrames);
+        let session = self.connection_state.snapshot();
+        self.books.write().validate_transport_replay_frame(
+            session.permits_recovery().then_some(session.generation),
+            receipt.as_ref(),
+        );
         self.next_reference_frame_ordinal = self.next_reference_frame_ordinal.saturating_add(1);
         self.active_reference_frame = Some(ActiveReferenceFrame {
             raw: receipt,

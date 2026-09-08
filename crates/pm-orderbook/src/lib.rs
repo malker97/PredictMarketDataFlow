@@ -692,6 +692,7 @@ pub struct OrderBook {
     resync_observed_hash: Option<String>,
     resync_floor_requires_proof: bool,
     resync_replay_proof_invalidated: bool,
+    transport_gap_floor: Option<String>,
     resync_tick_size_fence: Option<ResyncTickSizeFence>,
     last_event_hash: Option<String>,
     provisional_ws_prefixes: VecDeque<ProvisionalWsPrefix>,
@@ -723,6 +724,7 @@ impl Default for OrderBook {
             resync_observed_hash: None,
             resync_floor_requires_proof: false,
             resync_replay_proof_invalidated: false,
+            transport_gap_floor: None,
             resync_tick_size_fence: None,
             last_event_hash: None,
             provisional_ws_prefixes: VecDeque::new(),
@@ -779,6 +781,7 @@ impl OrderBook {
             && self.resync_observed_hash == other.resync_observed_hash
             && self.resync_floor_requires_proof == other.resync_floor_requires_proof
             && self.resync_replay_proof_invalidated == other.resync_replay_proof_invalidated
+            && self.transport_gap_floor == other.transport_gap_floor
             && self.resync_tick_size_fence == other.resync_tick_size_fence
             && self.last_event_hash == other.last_event_hash
             && self.provisional_ws_prefixes == other.provisional_ws_prefixes
@@ -1243,6 +1246,10 @@ impl OrderBook {
     /// Re-marking an already Dirty book preserves the original reason and start time, so metrics
     /// measure one continuous unsafe interval and root-cause evidence is not overwritten.
     pub fn mark_dirty(&mut self, reason: DirtyReason) {
+        self.mark_dirty_inner(reason, true);
+    }
+
+    fn mark_dirty_inner(&mut self, reason: DirtyReason, invalidate_disconnect: bool) {
         let starts_new_incarnation = matches!(
             self.sync_state,
             SyncState::Synced { .. } | SyncState::Pending { .. }
@@ -1255,7 +1262,7 @@ impl OrderBook {
             self.provisional_ws_prefixes.clear();
             self.bump_recovery_revision();
         }
-        if matches!(&reason, DirtyReason::Disconnected) {
+        if invalidate_disconnect && matches!(&reason, DirtyReason::Disconnected) {
             self.invalidate_resync_replay_proof();
         }
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
@@ -1307,6 +1314,83 @@ impl OrderBook {
         }
     }
 
+    /// Captures only a known transport gap, with a fixed pre-gap frontier. The caller must clear
+    /// old-session ownership and authorize all later buffered input for one subscribed session.
+    /// Existing hard invalidation is never converted into this finite exception.
+    pub fn mark_transport_disconnected(&mut self) {
+        let mut frontier: Option<String> = None;
+        let mut ordered = true;
+        let state_floor = match &self.sync_state {
+            SyncState::Pending { timestamp, .. } => Some(timestamp),
+            SyncState::Resyncing { epoch } if !epoch.is_empty() => Some(epoch),
+            _ => None,
+        };
+        for floor in self
+            .timestamp
+            .iter()
+            .chain(self.resync_observed_watermark.iter())
+            .chain(self.transport_gap_floor.iter())
+            .chain(state_floor)
+        {
+            match frontier.as_deref().map_or_else(
+                || compare_timestamps(floor, floor),
+                |current| compare_timestamps(floor, current),
+            ) {
+                Some(Ordering::Greater) | Some(Ordering::Equal) if frontier.is_none() => {
+                    frontier = Some(floor.clone())
+                }
+                Some(Ordering::Greater) => frontier = Some(floor.clone()),
+                Some(Ordering::Equal | Ordering::Less) => {}
+                None => ordered = false,
+            }
+        }
+        let verified_floor = match (&self.sync_state, self.timestamp.as_deref()) {
+            (SyncState::Synced { last_verified_hash }, Some(timestamp))
+                if self.calculate_hash().as_deref() == Ok(last_verified_hash.as_str()) =>
+            {
+                Some((timestamp.to_owned(), last_verified_hash.clone()))
+            }
+            _ => None,
+        };
+        let finite = !self.resync_replay_proof_invalidated
+            && ordered
+            && frontier.is_some()
+            && self.resync_tick_size_fence.is_none()
+            && self.resync_depth_order_is_valid()
+            && (!self.sync_state.is_synced() || verified_floor.is_some());
+        self.resync_events.clear();
+        self.provisional_ws_prefixes.clear();
+        self.verified_ws_hash_chain.clear();
+        self.transport_gap_floor = finite.then_some(frontier).flatten();
+        self.resync_replay_proof_invalidated |= !finite;
+        self.mark_dirty_inner(DirtyReason::Disconnected, false);
+        if let Some((timestamp, hash)) = verified_floor {
+            self.observe_resync_depth_fence(&timestamp, Some(&hash));
+        }
+        self.bump_recovery_revision();
+    }
+
+    /// Whether a known transport gap still permits bounded replay after a covering snapshot.
+    #[must_use]
+    pub fn has_transport_gap_replay(&self) -> bool {
+        self.transport_gap_floor.is_some() && !self.resync_replay_proof_invalidated
+    }
+
+    fn resync_depth_order_is_valid(&self) -> bool {
+        let mut previous: Option<&str> = None;
+        self.resync_events.iter().all(|event| {
+            let BufferedResyncEvent::PriceChange(event) = event else {
+                return true;
+            };
+            let valid = matches!(
+                compare_timestamps(&event.timestamp, previous.unwrap_or(&event.timestamp)),
+                Some(Ordering::Equal | Ordering::Greater)
+            );
+            previous = Some(&event.timestamp);
+            valid
+        })
+    }
+
     /// Invalidates proof that the current recovery queue continuously covers an older snapshot.
     ///
     /// Transport/session gaps and unparseable targeted frames must call this even if the book is
@@ -1314,9 +1398,11 @@ impl OrderBook {
     /// snapshot can clear the invalidation fence.
     pub fn invalidate_resync_replay_proof(&mut self) {
         let changed = !self.resync_replay_proof_invalidated
+            || self.transport_gap_floor.is_some()
             || !self.provisional_ws_prefixes.is_empty()
             || !self.verified_ws_hash_chain.is_empty();
         self.resync_replay_proof_invalidated = true;
+        self.transport_gap_floor = None;
         self.provisional_ws_prefixes.clear();
         self.verified_ws_hash_chain.clear();
         if changed {
@@ -1737,6 +1823,9 @@ impl OrderBook {
             .chain(self.resync_observed_watermark.iter())
             .any(|floor| compare_timestamps(snapshot.timestamp(), floor).is_none());
         let snapshot_precedes_epoch = epoch_relation == Some(Some(Ordering::Less));
+        let covers_transport_gap = self.transport_gap_floor.as_deref().is_none_or(|floor| {
+            compare_timestamps(snapshot.timestamp(), floor) == Some(Ordering::Greater)
+        });
         let rollback_replay_target = snapshot_precedes_epoch
             .then(|| {
                 let watermark = self.resync_observed_watermark.as_deref()?;
@@ -1759,7 +1848,7 @@ impl OrderBook {
                 Some((watermark.to_owned(), expected_hash.to_owned()))
             })
             .flatten();
-        if snapshot_precedes_epoch && rollback_replay_target.is_none() {
+        if snapshot_precedes_epoch && (!covers_transport_gap || rollback_replay_target.is_none()) {
             let reason = DirtyReason::SnapshotRollback {
                 current_timestamp: epoch,
                 snapshot_timestamp: snapshot.timestamp().to_owned(),
@@ -1991,11 +2080,13 @@ impl OrderBook {
     }
 
     fn clear_ws_session_recovery_evidence(&mut self) {
-        let changed = !self.resync_events.is_empty()
+        let changed = self.transport_gap_floor.is_some()
+            || !self.resync_events.is_empty()
             || self.resync_observed_hash.is_some()
             || self.resync_floor_requires_proof
             || self.resync_replay_proof_invalidated
             || self.resync_tick_size_fence.is_some();
+        self.transport_gap_floor = None;
         self.resync_events.clear();
         self.resync_observed_hash = None;
         self.resync_floor_requires_proof = false;
@@ -2007,11 +2098,13 @@ impl OrderBook {
     }
 
     fn clear_completed_recovery_evidence(&mut self) {
-        let changed = self.resync_observed_watermark.is_some()
+        let changed = self.transport_gap_floor.is_some()
+            || self.resync_observed_watermark.is_some()
             || self.resync_observed_hash.is_some()
             || self.resync_floor_requires_proof
             || self.resync_replay_proof_invalidated
             || self.resync_tick_size_fence.is_some();
+        self.transport_gap_floor = None;
         self.resync_observed_watermark = None;
         self.resync_observed_hash = None;
         self.resync_floor_requires_proof = false;
@@ -2042,6 +2135,9 @@ impl OrderBook {
             self.resync_floor_requires_proof,
         );
         self.resync_replay_proof_invalidated |= candidate.resync_replay_proof_invalidated;
+        if self.resync_replay_proof_invalidated {
+            self.transport_gap_floor = None;
+        }
         if let Some(candidate_watermark) = candidate.resync_observed_watermark.as_deref() {
             let replace = match self.resync_observed_watermark.as_deref() {
                 None => true,
@@ -2258,6 +2354,22 @@ impl OrderBook {
                 unreachable!("buffer_resync_delta requires Dirty or Resyncing")
             }
         };
+        if self.has_transport_gap_replay() {
+            let previous = self
+                .resync_events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    BufferedResyncEvent::PriceChange(event) => Some(event.timestamp.as_str()),
+                    _ => None,
+                });
+            if !matches!(
+                compare_timestamps(&event.timestamp, previous.unwrap_or(&event.timestamp)),
+                Some(Ordering::Equal | Ordering::Greater)
+            ) {
+                self.invalidate_resync_replay_proof();
+            }
+        }
         self.observe_resync_depth_event(event);
         if epoch.as_deref().is_some_and(|epoch| {
             !epoch.is_empty()
@@ -2276,6 +2388,7 @@ impl OrderBook {
             let retained_last_trade = latest_buffered_last_trade(&self.resync_events);
             self.resync_events.clear();
             self.resync_replay_proof_invalidated = true;
+            self.transport_gap_floor = None;
             if let Some(event) = retained_last_trade {
                 self.resync_events
                     .push_back(BufferedResyncEvent::LastTradePrice(event));
@@ -2306,6 +2419,7 @@ impl OrderBook {
                 .unwrap_or_else(|| self.timestamp.clone().unwrap_or_default());
             self.resync_events.clear();
             self.resync_replay_proof_invalidated = true;
+            self.transport_gap_floor = None;
             self.resync_events
                 .push_back(BufferedResyncEvent::LastTradePrice(event.clone()));
             self.bump_recovery_revision();
@@ -2322,6 +2436,9 @@ impl OrderBook {
     }
 
     fn observe_resync_tick_size(&mut self, event: &TickSizeChangeEvent) -> bool {
+        if self.has_transport_gap_replay() {
+            self.invalidate_resync_replay_proof();
+        }
         let before = self.resync_tick_size_fence.clone();
         let applied = match self.resync_tick_size_fence.as_mut() {
             None => {
@@ -4479,6 +4596,173 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn captured_transport_gap_replay_is_independent_of_resync_start_timing() {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/transport-gap-rest-delta.json"
+        ))
+        .unwrap();
+        for row in rows {
+            let seed: OrderBookResponse = serde_json::from_value(row["seed"].clone()).unwrap();
+            let delta: PriceChangeEvent = serde_json::from_value(row["delta"].clone()).unwrap();
+            let expected = row["expected_hash"].as_str().unwrap();
+            let floor = row["gap_floor"].as_str().unwrap();
+            assert_eq!(generate_orderbook_summary_hash(&seed).unwrap(), seed.hash);
+            // Exact captured seed/delta; only the pre-gap contents are a retimed model at observed Z.
+            let mut initial = seed.clone();
+            initial.timestamp = floor.to_owned();
+            initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
+            for begin_before_delta in [true, false] {
+                let mut book = OrderBook::from_book_snapshot(&initial);
+                book.mark_transport_disconnected();
+                assert!(book.has_transport_gap_replay());
+                if begin_before_delta {
+                    book.begin_resync(floor).unwrap();
+                }
+                let _ = book.apply_price_change_checked(&delta);
+                if !begin_before_delta {
+                    book.begin_resync(delta.timestamp.clone()).unwrap();
+                }
+                assert_eq!(
+                    book.timestamp(),
+                    Some(floor),
+                    "buffering must not publish the candidate"
+                );
+                assert!(matches!(
+                    book.complete_resync(&seed).unwrap(),
+                    ApplyOutcome::Applied { verified: true, .. }
+                ));
+                assert_eq!(book.timestamp(), Some(delta.timestamp.as_str()));
+                assert_eq!(book.calculate_hash().unwrap(), expected);
+                assert!(!book.has_transport_gap_replay());
+                assert!(
+                    !OrderBook::from_book_snapshot(&seed).reference_replay_equivalent(&book),
+                    "compound replay must not become a single-snapshot reference root"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transport_gap_requires_strict_coverage_complete_queue_and_retains_hard_failures() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let seed = signed_snapshot("110", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut authority = OrderBook::from_book_snapshot(&seed);
+        let mut delta = change("120", "0.4", "11", Side::Buy, None);
+        apply_unchecked(&mut authority, &delta);
+        delta.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        for mode in [
+            "hard_before",
+            "hard_after",
+            "equal_gap",
+            "below_gap",
+            "incomparable",
+            "missing_delta",
+            "bad_hash",
+            "unordered",
+            "overflow",
+            "tick",
+        ] {
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            if mode == "hard_before" {
+                book.invalidate_resync_replay_proof();
+            }
+            book.mark_transport_disconnected();
+            let _ = book.apply_price_change_checked(&delta);
+            let mut candidate = seed.clone();
+            match mode {
+                "hard_after" => book.invalidate_resync_replay_proof(),
+                "equal_gap" => candidate.timestamp = "100".into(),
+                "below_gap" => candidate.timestamp = "99".into(),
+                "incomparable" => candidate.timestamp = "opaque".into(),
+                "missing_delta" => book.resync_events.clear(),
+                "bad_hash" => {}
+                "unordered" => {
+                    let mut older = delta.clone();
+                    older.timestamp = "119".into();
+                    let _ = book.apply_price_change_checked(&older);
+                }
+                "overflow" => {
+                    for _ in 0..RESYNC_DELTA_BUFFER_CAPACITY {
+                        let _ = book.apply_price_change_checked(&delta);
+                    }
+                }
+                "tick" => {
+                    let _ = book.apply_tick_size_change(&TickSizeChangeEvent {
+                        asset_id: initial.asset_id.clone(),
+                        market: initial.market.clone(),
+                        old_tick_size: initial.tick_size,
+                        new_tick_size: price("0.001"),
+                        timestamp: "120".into(),
+                    });
+                }
+                _ => {}
+            }
+            candidate.hash = generate_orderbook_summary_hash(&candidate).unwrap();
+            if mode == "bad_hash" {
+                candidate.hash = "bad".into();
+            }
+            book.begin_resync("120").unwrap();
+            assert!(
+                !matches!(
+                    book.complete_resync(&candidate).unwrap(),
+                    ApplyOutcome::Applied { verified: true, .. }
+                ),
+                "{mode}"
+            );
+            assert!(!book.sync_state().is_synced(), "{mode}");
+            assert_eq!(book.timestamp(), Some("100"), "{mode}");
+            if matches!(
+                mode,
+                "hard_before" | "hard_after" | "unordered" | "overflow" | "tick"
+            ) {
+                book.mark_transport_disconnected();
+                assert!(
+                    !book.has_transport_gap_replay(),
+                    "hard fault downgraded: {mode}"
+                );
+            }
+        }
+        for same_hash in [true, false] {
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            book.mark_transport_disconnected();
+            book.begin_resync("100").unwrap();
+            let mut snapshot = initial.clone();
+            if !same_hash {
+                snapshot.bids = vec![level("0.3", "99")];
+                snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+            }
+            let outcome = book.complete_resync(&snapshot).unwrap();
+            assert_eq!(
+                matches!(outcome, ApplyOutcome::Applied { verified: true, .. }),
+                same_hash,
+                "the existing equal-floor hash proof remains authoritative without any new delta"
+            );
+        }
+        let mut pending = OrderBook::from_book_snapshot(&initial);
+        let mut unverified = delta.clone();
+        unverified.price_changes[0].hash = Some("unsettled-batch".into());
+        let _ = pending.apply_price_change_checked(&unverified);
+        pending.mark_transport_disconnected();
+        assert_eq!(
+            pending.transport_gap_floor.as_deref(),
+            Some("120"),
+            "Pending frontier may exceed last verified timestamp"
+        );
+        assert_eq!(pending.resync_buffered_delta_count(), 0);
+        let mut retained = OrderBook::from_book_snapshot(&initial);
+        retained.mark_dirty(DirtyReason::ExternalMark);
+        let _ = retained.apply_price_change_checked(&delta);
+        retained.begin_resync("130").unwrap();
+        retained.mark_transport_disconnected();
+        assert_eq!(retained.transport_gap_floor.as_deref(), Some("130"));
+        assert_eq!(
+            retained.resync_buffered_delta_count(),
+            0,
+            "old generation queue is never reused"
+        );
     }
 
     #[test]
