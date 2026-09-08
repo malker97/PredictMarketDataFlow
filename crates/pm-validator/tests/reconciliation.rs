@@ -688,6 +688,171 @@ fn independently_replays_upstream_fork_and_higher_exact_convergence() {
 }
 
 #[test]
+fn retired_proof_replays_ws_book_mutation_with_inherited_metadata() {
+    let mut input = fixture(false);
+    let mut payload = serde_json::to_value(&input.convergence.rest_book).unwrap();
+    payload["event_type"] = serde_json::json!("book");
+    for field in [
+        "min_order_size",
+        "tick_size",
+        "neg_risk",
+        "last_trade_price",
+    ] {
+        payload.as_object_mut().unwrap().remove(field);
+    }
+    let isolated = OrderBook::from_book_snapshot(
+        &serde_json::from_value::<pm_core::types::events::BookEvent>(payload.clone()).unwrap(),
+    );
+    assert!(
+        isolated.verified_view().is_err(),
+        "metadata cannot be invented by a new root"
+    );
+    let (index, raw) = raw_line(3, 1_900_000, RecordingKind::WsEvent, payload.clone());
+    input.scan.raw_index[2] = index;
+    input.scan.raw_records[2] = raw;
+    input.scan.journal[2].source = ReferenceMutationSource::WsBook;
+    for asset in [&mut input.asset_first, &mut input.asset_second] {
+        asset
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .verified_ws_hash_chain
+            .clear();
+    }
+    let result = verify_reference_fork(&input);
+    let ReferenceForkVerification::Reconciled(proof) = result else {
+        panic!(
+            "complete retired proof must replay ordinary WS book from its prior state: {result:?}"
+        );
+    };
+    assert_eq!(proof.root_causal_seq, 1);
+    assert_eq!(proof.convergence_causal_seq, 3);
+
+    let mut missing_chain = fixture(false);
+    for asset in [
+        &mut missing_chain.asset_first,
+        &mut missing_chain.asset_second,
+    ] {
+        asset
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .verified_ws_hash_chain
+            .clear();
+    }
+    assert_unresolved(
+        &missing_chain,
+        ReconciliationFailureReason::ReplayVerifiedChainMismatch,
+    );
+    let mut invented_chain = input.clone();
+    invented_chain
+        .asset_first
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .verified_ws_hash_chain = fixture(false)
+        .asset_first
+        .snapshot
+        .unwrap()
+        .verified_ws_hash_chain;
+    invented_chain.asset_second = invented_chain.asset_first.clone();
+    assert_unresolved(
+        &invented_chain,
+        ReconciliationFailureReason::ReplayVerifiedChainMismatch,
+    );
+    let mut wrong = input.clone();
+    wrong.scan.journal[2].disposition = ReferenceDisposition::VerifiedRoot;
+    assert_unresolved(&wrong, ReconciliationFailureReason::JournalInvalid);
+    let mut wrong = input.clone();
+    wrong.scan.journal[2].after.recovery_revision += 1;
+    assert_unresolved(
+        &wrong,
+        ReconciliationFailureReason::JournalContinuityMismatch,
+    );
+    let mut wrong = input.clone();
+    wrong.scan.journal[2].connection_generation = Some(GENERATION + 1);
+    assert_unresolved(
+        &wrong,
+        ReconciliationFailureReason::JournalContinuityMismatch,
+    );
+    let mut wrong = input.clone();
+    payload["last_trade_price"] = serde_json::json!("0.75");
+    let (index, raw) = raw_line(3, 1_900_000, RecordingKind::WsEvent, payload);
+    wrong.scan.raw_index[2] = index;
+    wrong.scan.raw_records[2] = raw;
+    assert_unresolved(&wrong, ReconciliationFailureReason::ReplayFailed);
+
+    // Forge otherwise consistent witnesses for an identity switch followed by a switch back.
+    // The raw payload identity must be rejected before the later book can hide that switch.
+    for wrong_asset in [true, false] {
+        let mut switched = input.clone();
+        let mut other = input.convergence.rest_book.clone();
+        if wrong_asset {
+            other.asset_id = "other-asset".to_owned();
+        } else {
+            other.market = "other-condition".to_owned();
+        }
+        other.hash = generate_orderbook_summary_hash(&other).unwrap();
+        let mut payload = serde_json::to_value(&other).unwrap();
+        payload["event_type"] = serde_json::json!("book");
+        let (index, raw) = raw_line(3, 1_900_000, RecordingKind::WsEvent, payload);
+        switched.scan.raw_index[2] = index;
+        switched.scan.raw_records[2] = raw;
+        let mut other_state = switched.scan.journal[2].after.clone();
+        other_state.calculated_hash = Some(other.hash.clone());
+        other_state.last_verified_hash = Some(other.hash.clone());
+        other_state.sync_state = ReferenceSyncState::Synced {
+            last_verified_hash: other.hash,
+        };
+        switched.scan.journal[2].after = other_state.clone();
+        let mut restored = input.scan.journal[2].clone();
+        restored.causal_seq = 4;
+        restored.context = Some(ws_context(4));
+        restored.before = other_state;
+        switched.scan.journal.push(restored);
+        let mut payload = serde_json::to_value(&input.convergence.rest_book).unwrap();
+        payload["event_type"] = serde_json::json!("book");
+        let (index, raw) = raw_line(4, 1_950_000, RecordingKind::WsEvent, payload);
+        switched.scan.raw_index.push(index);
+        switched.scan.raw_records.push(raw);
+        switched.scan.target_raw_events.push(RawTargetEvent {
+            raw_record_id: 4,
+            event_ordinal: 0,
+        });
+        switched.scan.raw_index_range = stable_prefix(4);
+        switched.scan.journal_range = stable_prefix(4);
+        switched.scan.raw_segment_ranges.insert(
+            0,
+            StableRangeWitness {
+                raw_start_line: 1,
+                ..stable_prefix(4)
+            },
+        );
+        switched.scan.raw_index_coverage.scanned_through = 4;
+        switched.scan.raw_index_coverage.retained_mapping_records = 4;
+        switched.scan.raw_index_coverage.retained_target_records = 3;
+        switched.scan.journal_coverage.scanned_through = 4;
+        switched.scan.journal_coverage.retained_target_records = 4;
+        let evidence = switched.asset_first.evidence.as_mut().unwrap();
+        evidence.lineage.tail_causal_seq = Some(4);
+        evidence.lineage.tail_raw_record_id = Some(4);
+        evidence.lineage.max_raw_record_id = Some(4);
+        evidence.journal.accepted_causal_seq = 4;
+        evidence.journal.persisted_causal_seq = 4;
+        evidence.journal.raw.accepted_record_id = 4;
+        evidence.journal.raw.persisted_record_id = 4;
+        evidence.journal.raw.ingress_started_seq = 4;
+        evidence.journal.raw.ingress_completed_seq = 4;
+        evidence.ingress_fence.ingress_seq = 4;
+        switched.asset_second = switched.asset_first.clone();
+        assert_unresolved(
+            &switched,
+            ReconciliationFailureReason::AssetIdentityMismatch,
+        );
+    }
+}
+
+#[test]
 fn preflight_rejects_stale_or_unready_gate_before_scan() {
     let mut stale = fixture(false);
     stale.gate_first_read_at_ms = stale

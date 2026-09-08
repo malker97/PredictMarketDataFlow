@@ -1536,16 +1536,26 @@ impl MarketWsProtocol {
                     resync_request,
                 )
             };
-            let verified_root = context.is_some()
-                && !recovery_snapshot
-                && outcome.as_ref().is_some_and(|outcome| {
-                    matches!(outcome, ApplyOutcome::Applied { verified: true, .. })
-                })
-                && state_after.is_verified()
-                && root_replay_equivalent
+            let verified_application = outcome.as_ref().is_some_and(|outcome| {
+                matches!(outcome, ApplyOutcome::Applied { verified: true, .. })
+            }) && state_after.is_verified()
                 && dirty_reason.is_none()
                 && transition_error.is_none();
-            let root_barrier_reason = (!verified_root).then(|| {
+            let verified_mutation = verified_application
+                && !recovery_snapshot
+                && context.as_ref().is_some_and(|context| {
+                    books.can_extend_reference_ws_book(
+                        &asset_id,
+                        context,
+                        &state_before,
+                        &state_after,
+                    )
+                });
+            let verified_root = context.is_some()
+                && !recovery_snapshot
+                && verified_application
+                && root_replay_equivalent;
+            let root_barrier_reason = (!verified_mutation && !verified_root).then(|| {
                 if !has_raw_context {
                     "ws_book_missing_raw_context".to_owned()
                 } else if recovery_snapshot {
@@ -1560,7 +1570,9 @@ impl MarketWsProtocol {
                 &asset_id,
                 ReferenceTransition {
                     source: ReferenceMutationSource::WsBook,
-                    disposition: if verified_root {
+                    disposition: if verified_mutation {
+                        ReferenceDisposition::VerifiedMutation
+                    } else if verified_root {
                         ReferenceDisposition::VerifiedRoot
                     } else {
                         ReferenceDisposition::Barrier

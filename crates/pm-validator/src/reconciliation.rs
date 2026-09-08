@@ -677,7 +677,18 @@ fn verify_reference_fork_inner(
     )?;
 
     let replay = replay_lineage(raw, &journal, evidence, lineage, input)?;
-    validate_materialized_tail(top, snapshot, evidence, lineage, &replay.tail_book)?;
+    let tail_is_ws_book_mutation = journal.last().is_some_and(|record| {
+        record.source == ReferenceMutationSource::WsBook
+            && record.disposition == ReferenceDisposition::VerifiedMutation
+    });
+    validate_materialized_tail(
+        top,
+        snapshot,
+        evidence,
+        lineage,
+        &replay.tail_book,
+        tail_is_ws_book_mutation,
+    )?;
     let evidence_tail_book = replay_orderbook_response(&replay.tail_book, evidence)?;
     let candidate = match replay.candidates.as_slice() {
         [] => return Err(ReconciliationFailureReason::CandidateNotFound),
@@ -1882,6 +1893,20 @@ fn apply_record(
         .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
     let event = ws_event_at(decoded, context.event_ordinal)?;
     match (record.source, event) {
+        (ReferenceMutationSource::WsBook, MarketEvent::Book(snapshot)) => {
+            if snapshot.asset_id != evidence.asset_id || snapshot.market != evidence.condition_id {
+                return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+            }
+            if record.disposition != ReferenceDisposition::VerifiedMutation
+                || !matches!(book.sync_state(), SyncState::Synced { .. })
+                || !matches!(
+                    book.apply_book_snapshot_checked(&snapshot),
+                    pm_orderbook::ApplyOutcome::Applied { verified: true, .. }
+                )
+            {
+                return Err(ReconciliationFailureReason::ReplayFailed);
+            }
+        }
         (ReferenceMutationSource::WsPriceChange, MarketEvent::PriceChange(event)) => {
             let _ = book.apply_price_change_checked(&event);
         }
@@ -1973,6 +1998,7 @@ fn validate_materialized_tail(
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
     book: &OrderBook,
+    tail_is_ws_book_mutation: bool,
 ) -> Result<(), ReconciliationFailureReason> {
     let verified = book
         .verified_view()
@@ -1987,10 +2013,15 @@ fn validate_materialized_tail(
     {
         return Err(ReconciliationFailureReason::ReplayMaterializedTailMismatch);
     }
+    if tail_is_ws_book_mutation && !snapshot.verified_ws_hash_chain.is_empty() {
+        return Err(ReconciliationFailureReason::ReplayVerifiedChainMismatch);
+    }
     let Some(chain_tail) = snapshot.verified_ws_hash_chain.last() else {
-        // Self-contained REST roots may have no WS chain, so an empty chain is valid only when the
-        // complete lineage consists solely of that root.
-        if lineage.root_seq != lineage.tail_seq {
+        // A verified full snapshot clears the online hash chain. Apart from a root-only lineage,
+        // allow this only for the full WS snapshot just independently replayed at the tail.
+        if !book.verified_ws_hash_chain().is_empty()
+            || (lineage.root_seq != lineage.tail_seq && !tail_is_ws_book_mutation)
+        {
             return Err(ReconciliationFailureReason::ReplayVerifiedChainMismatch);
         }
         return Ok(());

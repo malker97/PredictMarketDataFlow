@@ -899,6 +899,284 @@ async fn producer_epoch_and_revision_fence_reject_old_late_write_and_delete() {
 }
 
 #[tokio::test]
+async fn continuous_ws_book_keeps_durable_locator_until_retirement_and_full_proof() {
+    use pm_validator::{
+        RedisServerRole, ReferenceAssetRead, ReferenceEvidenceGate, ReferenceEvidenceRedisReader,
+        ReferenceRedisReadFuture,
+    };
+    use sha2::{Digest, Sha256};
+
+    struct FrozenReader {
+        gate: ReferenceEvidenceGate,
+        asset: ReferenceAssetRead,
+    }
+    impl ReferenceEvidenceRedisReader for FrozenReader {
+        fn read_role(&self) -> ReferenceRedisReadFuture<'_, RedisServerRole> {
+            Box::pin(async { Ok(RedisServerRole::Primary) })
+        }
+        fn read_reference_gate<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> ReferenceRedisReadFuture<'a, Option<ReferenceEvidenceGate>> {
+            Box::pin(async { Ok(Some(self.gate.clone())) })
+        }
+        fn read_retired_reference_asset<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: u64,
+            _: &'a str,
+        ) -> ReferenceRedisReadFuture<'a, ReferenceAssetRead> {
+            Box::pin(async { Ok(self.asset.clone()) })
+        }
+    }
+    let now = || {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let base =
+        std::env::temp_dir().join(format!("pm-ws-book-proof-{}-{}", std::process::id(), now()));
+    tokio::fs::create_dir(&base).await.unwrap();
+    let base = tokio::fs::canonicalize(base).await.unwrap();
+    let raw_path = base.join("test-source.jsonl");
+    let journal_path = base.join("test-source.reference-journal-v1.jsonl");
+    let (mut recorder, raw_writer) = AsyncJsonlRecorder::create_rotating_with_run_id(
+        &raw_path,
+        32,
+        1024 * 1024,
+        "test-marketdata-1",
+    )
+    .await
+    .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, recorder.status())
+            .await
+            .unwrap();
+    let books = shared_books();
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let fake = FakeRedisClient::new(true);
+    let mut config = test_config();
+    config.coalesce_window = Duration::ZERO;
+    config.heartbeat_interval = Duration::from_millis(10);
+    let (handle, task) = RedisPublisher::spawn(fake.clone(), books.clone(), config).unwrap();
+    protocol.set_redis_publisher(handle.clone());
+
+    let timestamp = now() - 1_000;
+    let root = signed_snapshot(YES_ASSET, &timestamp.to_string(), "0.4");
+    let mut candidate = root.clone();
+    candidate.timestamp = (timestamp + 1).to_string();
+    candidate.bids[0].size = size("13.5");
+    candidate.hash = generate_orderbook_summary_hash(&candidate).unwrap();
+    let mut rest_fork = candidate.clone();
+    rest_fork.bids[0].size = size("14.5");
+    rest_fork.hash = generate_orderbook_summary_hash(&rest_fork).unwrap();
+    let mut converged = candidate.clone();
+    converged.timestamp = (timestamp + 2).to_string();
+    converged.bids[0].size = size("15.5");
+    converged.hash = generate_orderbook_summary_hash(&converged).unwrap();
+    let mut root_payload = serde_json::to_value(&root).unwrap();
+    root_payload["event_type"] = json!("book");
+    let change = json!({"event_type":"price_change", "market":CONDITION,
+        "timestamp":candidate.timestamp, "price_changes":[{"asset_id":YES_ASSET,
+            "price":"0.4", "size":"13.5", "side":"BUY", "hash":candidate.hash}]});
+    let mut full = serde_json::to_value(&converged).unwrap();
+    full["event_type"] = json!("book");
+    for field in [
+        "min_order_size",
+        "tick_size",
+        "neg_risk",
+        "last_trade_price",
+    ] {
+        full.as_object_mut().unwrap().remove(field);
+    }
+    let isolated = pm_orderbook::OrderBook::from_book_snapshot(
+        &serde_json::from_value::<pm_core::types::events::BookEvent>(full.clone()).unwrap(),
+    );
+    assert!(isolated.verified_view().is_err());
+    let timestamps = [&root.timestamp, &candidate.timestamp, &converged.timestamp];
+    let mut published = Vec::new();
+    let mut checked_times = Vec::new();
+    for (index, payload) in [root_payload, change, full].into_iter().enumerate() {
+        let receipt = recorder
+            .try_record_with_receipt(RecordingLine::new(
+                now() * 1_000,
+                RecordingKind::WsEvent,
+                payload.clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        let _ = protocol.handle_recorded_json_value(payload, Some(receipt));
+        fake.wait_until(|state| {
+            state.asset_writes.iter().any(|write| {
+                write.top_key == asset_top_key(YES_ASSET)
+                    && parse_top(write)["timestamp"] == *timestamps[index]
+                    && matches!(
+                        write.reference_evidence,
+                        RedisReferenceEvidenceWrite::Set { .. }
+                    )
+            })
+        })
+        .await;
+        published.push(
+            fake.asset_writes_for(&asset_top_key(YES_ASSET))
+                .into_iter()
+                .rev()
+                .find(|write| {
+                    parse_top(write)["timestamp"] == *timestamps[index]
+                        && matches!(
+                            write.reference_evidence,
+                            RedisReferenceEvidenceWrite::Set { .. }
+                        )
+                })
+                .unwrap(),
+        );
+        let published_at = parse_top(published.last().unwrap())["published_at_ms"]
+            .as_u64()
+            .unwrap();
+        let ahead_ms = published_at.saturating_sub(now());
+        assert!(
+            ahead_ms < 1_000,
+            "publisher timestamp unexpectedly far in the future"
+        );
+        sleep(Duration::from_millis(ahead_ms + 1)).await;
+        checked_times.push(now());
+        sleep(Duration::from_millis(2)).await;
+    }
+    let lineage = books.read().reference_evidence(YES_ASSET).unwrap().lineage;
+    let original_root = lineage.root_causal_seq.unwrap();
+    let RedisReferenceEvidenceWrite::Set {
+        json: first_evidence,
+        ..
+    } = &published[0].reference_evidence
+    else {
+        panic!("root evidence must be published");
+    };
+    assert_eq!(
+        original_root,
+        serde_json::from_str::<Value>(first_evidence).unwrap()["lineage"]["root_causal_seq"]
+    );
+    let candidate_snapshot: pm_validator::ViewSnapshotDocument =
+        serde_json::from_str(&published[1].snapshot.as_ref().unwrap().json).unwrap();
+    let convergence_version = parse_top(&published[2])["view_version"].as_u64().unwrap();
+    protocol
+        .apply_subscription_diff(&SubscriptionDiff {
+            removed: vec![market()],
+            ..SubscriptionDiff::default()
+        })
+        .unwrap();
+    let key = retired_reference_evidence_key(YES_ASSET, "test-marketdata-1", original_root);
+    fake.wait_until(|state| state.retired_reference_evidence.contains_key(&key))
+        .await;
+    let archived_json = fake.lock().retired_reference_evidence[&key].clone();
+    let archive: Value = serde_json::from_str(&archived_json).unwrap();
+    fake.wait_until(|state| {
+        state.reference_evidence_health_writes.iter().any(|write| {
+            let gate: Value = serde_json::from_str(&write.json).unwrap();
+            gate["state"] == "ready"
+                && gate["published_at_ms"].as_u64() >= archive["archived_at_ms"].as_u64()
+        })
+    })
+    .await;
+    let reader = FrozenReader {
+        gate: serde_json::from_str(
+            &fake
+                .lock()
+                .reference_evidence_health_writes
+                .last()
+                .unwrap()
+                .json,
+        )
+        .unwrap(),
+        asset: ReferenceAssetRead {
+            top: Some(serde_json::from_str(archive["top_json"].as_str().unwrap()).unwrap()),
+            snapshot: Some(
+                serde_json::from_str(archive["snapshot_json"].as_str().unwrap()).unwrap(),
+            ),
+            evidence: Some(
+                serde_json::from_str(archive["reference_evidence_json"].as_str().unwrap()).unwrap(),
+            ),
+            retired_archive: Some(pm_validator::ReferenceRetiredArchiveIdentity {
+                schema_version: 1,
+                source: "test-source".to_owned(),
+                producer_instance_id: "test-marketdata-1".to_owned(),
+                archived_at_ms: archive["archived_at_ms"].as_u64().unwrap(),
+                view_version: archive["view_version"].as_u64().unwrap(),
+                root_causal_seq: original_root,
+                payload_sha256: format!("{:x}", Sha256::digest(archived_json.as_bytes())),
+            }),
+        },
+    };
+    let ahead_ms = reader.gate.published_at_ms.saturating_sub(now());
+    assert!(ahead_ms < 1_000);
+    sleep(Duration::from_millis(ahead_ms + 1)).await;
+    let attempt = pm_validator::prove_reference_fork(
+        &reader,
+        pm_validator::ReferenceForkProofRequest {
+            source: "test-source".to_owned(),
+            expected_producer_instance_id: "test-marketdata-1".to_owned(),
+            expected_root_causal_seq: original_root,
+            evidence_root: base.clone(),
+            max_scan_bytes: 1_000_000,
+            gate_freshness_ms: 90_000,
+            observation: pm_validator::ReferenceForkObservation {
+                asset_id: YES_ASSET.to_owned(),
+                condition_id: CONDITION.to_owned(),
+                checked_at_ms: checked_times[1],
+                ws_timestamp: candidate.timestamp.clone(),
+                ws_hash: candidate.hash,
+                view_version: candidate_snapshot.view_version,
+                candidate_snapshot_published_at_ms: candidate_snapshot.published_at_ms,
+                candidate_verified_ws_hash_chain: candidate_snapshot.verified_ws_hash_chain,
+                rest_book: rest_fork,
+            },
+            convergence: pm_validator::ReferenceForkConvergence {
+                validation_event_id: "validation-run:2".to_owned(),
+                validation_sequence: 2,
+                validation_round: 2,
+                checked_at_ms: checked_times[2],
+                view_version: convergence_version,
+                rest_book: converged,
+            },
+        },
+    )
+    .await;
+    assert!(attempt.file_scan_started, "{attempt:?}");
+    let pm_validator::ReferenceForkProofResult::Verification(
+        pm_validator::ReferenceForkVerification::Reconciled(proof),
+    ) = attempt.result
+    else {
+        panic!("real publisher/journal/raw retirement proof failed: {attempt:?}");
+    };
+    assert_eq!(proof.root_causal_seq, original_root);
+    assert_eq!(Some(proof.convergence_causal_seq), lineage.tail_causal_seq);
+    assert_eq!(proof.evidence_manifest.schema_version, 3);
+    assert!(fake
+        .lock()
+        .asset_deletes
+        .iter()
+        .any(|delete| delete.top_key == asset_top_key(YES_ASSET)));
+    drop(protocol);
+    shutdown(handle, task).await;
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    tokio::fs::remove_dir_all(base).await.unwrap();
+}
+
+#[tokio::test]
 async fn retirement_archive_waits_for_settle_and_raw_drain_then_retries_exact_frozen_bytes() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)

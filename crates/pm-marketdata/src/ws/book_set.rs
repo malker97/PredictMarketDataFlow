@@ -9,7 +9,8 @@ use crate::reference_evidence::{
     ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
     ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceJournalHandle,
     ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
-    ReferenceMutationSource, ReferenceTransition, REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    ReferenceMutationSource, ReferenceTransition, WsCausalContext,
+    REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
 
 /// A validated change to the asset ids represented by a [`BookSet`].
@@ -263,6 +264,32 @@ impl BookSet {
             journal: journal.checkpoint(),
             ingress_fence: None,
         })
+    }
+
+    /// A normal full WS book can extend an already verified lineage, including metadata that
+    /// the wire snapshot omits but the prior book retains. Recovery still establishes a new root.
+    pub(crate) fn can_extend_reference_ws_book(
+        &self,
+        asset_id: &str,
+        context: &WsCausalContext,
+        before: &ReferenceBookState,
+        after: &ReferenceBookState,
+    ) -> bool {
+        self.reference_evidence
+            .lineages
+            .get(asset_id)
+            .is_some_and(|lineage| {
+                lineage.is_complete()
+                    && lineage.root_causal_seq.is_some_and(|root| root > 0)
+                    && lineage.tail_state.as_ref() == Some(before)
+                    && lineage.run_id == context.raw.run_id
+                    && lineage.connection_generation == Some(context.connection_generation)
+                    && lineage.raw_gap_epoch == Some(context.raw.gap_epoch)
+                    && before.is_verified()
+                    && after.is_verified()
+                    && (before.recovery_incarnation, before.recovery_revision)
+                        == (after.recovery_incarnation, after.recovery_revision)
+            })
     }
 
     /// Captures a publisher-only ingress fence around the book/lineage/checkpoint snapshot.

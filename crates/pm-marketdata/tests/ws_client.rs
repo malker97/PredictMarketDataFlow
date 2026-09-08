@@ -1836,7 +1836,155 @@ async fn evidence_writers_refuse_crash_truncated_jsonl_tails() {
 }
 
 #[tokio::test]
-async fn reference_lineage_requires_receipted_ws_root_and_journals_barriers() {
+async fn rest_root_before_fresh_dump_allows_normal_ws_mutation_but_not_a_new_generation() {
+    let base = std::env::temp_dir().join(format!(
+        "pm-rest-before-ws-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    tokio::fs::create_dir(&base).await.unwrap();
+    let raw_path = base.join("source.jsonl");
+    let journal_path = base.join("journal.jsonl");
+    let (mut recorder, raw_writer) =
+        pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+            &raw_path,
+            32,
+            1_000_000,
+            "rest-first-run",
+        )
+        .await
+        .unwrap();
+    let (journal, journal_writer) =
+        ReferenceJournalHandle::create(&journal_path, 32, recorder.status())
+            .await
+            .unwrap();
+    let mut protocol = protocol_with_market();
+    protocol.install_reference_journal(journal.clone());
+    protocol.on_connected(Duration::from_secs(1));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+    let root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    );
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            1,
+            RecordingKind::RestBook,
+            serde_json::to_value(&root).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+    let generation = protocol.shared_connection_state().snapshot().generation;
+    {
+        let mut books = protocol.books_mut();
+        let book = books.get_mut(ASSET_A_YES).unwrap();
+        if matches!(book.sync_state(), SyncState::Dirty { .. }) {
+            book.begin_resync("1000").unwrap();
+        }
+        let before = ReferenceBookState::capture(book);
+        book.complete_resync(&root).unwrap();
+        let after = ReferenceBookState::capture(book);
+        books.record_reference_ws_mutation(
+            ASSET_A_YES,
+            ReferenceTransition {
+                source: ReferenceMutationSource::RestResync,
+                disposition: ReferenceDisposition::VerifiedRoot,
+                connection_generation: Some(generation),
+                context: Some(pm_marketdata::ReferenceCausalContext::Rest(
+                    pm_marketdata::RestCausalContext {
+                        raw: receipt,
+                        connection_generation: generation,
+                    },
+                )),
+                before,
+                after,
+                barrier_reason: None,
+            },
+        );
+    }
+    let original_root = protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .unwrap()
+        .lineage
+        .root_causal_seq;
+    let full = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.41", "100")],
+        vec![level("0.59", "100")],
+    );
+    let mut payload = book_event_value(&full);
+    for field in [
+        "min_order_size",
+        "tick_size",
+        "neg_risk",
+        "last_trade_price",
+    ] {
+        payload.as_object_mut().unwrap().remove(field);
+    }
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            2,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    protocol.handle_recorded_json_value(payload, Some(receipt));
+    let lineage = protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .unwrap()
+        .lineage;
+    assert_eq!(lineage.status, ReferenceLineageStatus::Complete);
+    assert_eq!(lineage.root_causal_seq, original_root);
+    assert!(lineage.tail_causal_seq > lineage.root_causal_seq);
+
+    protocol.on_disconnected(Duration::from_secs(3));
+    protocol.on_connected(Duration::from_secs(4));
+    protocol.on_subscribe_success(Duration::from_secs(5));
+    let recovery = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1002",
+        vec![level("0.42", "100")],
+        vec![level("0.58", "100")],
+    );
+    let payload = book_event_value(&recovery);
+    let receipt = recorder
+        .try_record_with_receipt(RecordingLine::new(
+            3,
+            RecordingKind::WsEvent,
+            payload.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    protocol.handle_recorded_json_value(payload, Some(receipt));
+    let lineage = protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .unwrap()
+        .lineage;
+    assert_eq!(lineage.status, ReferenceLineageStatus::Complete);
+    assert_ne!(lineage.root_causal_seq, original_root);
+    assert_ne!(lineage.connection_generation, Some(generation));
+    journal.shutdown().await.unwrap();
+    journal_writer.await.unwrap().unwrap();
+    drop(recorder);
+    raw_writer.await.unwrap().unwrap();
+    tokio::fs::remove_dir_all(base).await.unwrap();
+}
+
+#[tokio::test]
+async fn reference_lineage_extends_normal_ws_books_and_journals_real_barriers() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1945,6 +2093,12 @@ async fn reference_lineage_requires_receipted_ws_root_and_journals_barriers() {
             .status,
         ReferenceLineageStatus::Complete
     ));
+    let recovered_root_seq = protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .unwrap()
+        .lineage
+        .root_causal_seq;
 
     let last_trade = MarketEvent::LastTradePrice(LastTradePriceEvent {
         asset_id: ASSET_A_YES.to_owned(),
@@ -1984,6 +2138,9 @@ async fn reference_lineage_requires_receipted_ws_root_and_journals_barriers() {
     ] {
         object.remove(inherited_field);
     }
+    let isolated = OrderBook::from_book_snapshot(
+        &serde_json::from_value::<pm_core::types::events::BookEvent>(payload.clone()).unwrap(),
+    );
     let receipt = recorder
         .try_record_with_receipt(RecordingLine::new(
             4,
@@ -2004,12 +2161,10 @@ async fn reference_lineage_requires_receipted_ws_root_and_journals_barriers() {
         .books()
         .reference_evidence(ASSET_A_YES)
         .expect("journal is installed");
-    assert_eq!(
-        evidence.lineage.status,
-        ReferenceLineageStatus::Incomplete {
-            reason: "ws_book_not_self_contained".to_owned()
-        }
-    );
+    assert_eq!(evidence.lineage.status, ReferenceLineageStatus::Complete);
+    assert_eq!(evidence.lineage.root_causal_seq, recovered_root_seq);
+    assert!(evidence.lineage.tail_causal_seq > evidence.lineage.root_causal_seq);
+    assert!(!isolated.reference_replay_equivalent(protocol.books().get(ASSET_A_YES).unwrap()));
 
     let unreceipted = signed_snapshot(
         MARKET_A,
@@ -2041,9 +2196,9 @@ async fn reference_lineage_requires_receipted_ws_root_and_journals_barriers() {
     assert!(records
         .iter()
         .any(|record| record["barrier_reason"] == "raw_recording_gap"));
-    assert!(records
-        .iter()
-        .any(|record| record["barrier_reason"] == "ws_book_not_self_contained"));
+    assert!(records.iter().any(|record| record["source"] == "ws_book"
+        && record["after"]["timestamp"] == "1002"
+        && record["disposition"] == "verified_mutation"));
     assert!(records
         .iter()
         .any(|record| record["barrier_reason"] == "ws_book_missing_raw_context"));
