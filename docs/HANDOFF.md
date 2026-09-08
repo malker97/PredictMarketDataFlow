@@ -1,12 +1,12 @@
-# 当前修复状态 — 2026-09-08（进行中）
+# 当前修复状态 — 2026-09-08（继续修复，未启动合格24h）
 
-应用已在两机部署 `4d1ec60`，并完成Mac/Linux 491测试、真实Redis及回放。**修复复测仍未通过，不能宣称24h合格。**
+当前主分支源码aacc69f（T2.3s有限transport-gap恢复+T3.4k退出日志），Mac/Linux494测试、真实Redis、外围与回放通过。**VM新canary再次失败；没有宣称24h通过，也没有新Codex heartbeat。**
 
-- VM新正式run `1788852241742-1221662`（07:24:01Z）已因4资产snapshot_rollback连续Dirty>=12轮失败，原样保留。MD1220361 / invocation42c4d39538ce4fb7992a37b1bdac1b22，仍运行用于复现。
-- AWS新程序MD1148725 / invocation191ce0943b664672b91dbddfa4ed34aa；run1788852396527-1149000为未绑定warmup，latest16/24等quiet跨timestamp差异阻止strict门槛，未起正式24h。
-- 正在调查确切主WS断线后新generation首批dump落后旧floor；`live-recovery-repro/CAUSE.json`已证实不是普通Synced旧snapshot。勿用无关D03例外修复，也不放宽floor/候选/证明/验收。
-- 主分支 `codex/maintenance-20260908`。运行/修复进度入口 `data/maintenance-20260908/execution-state.json`、`NEW-WINDOWS.json`、`monitor/latest.json`、`live-recovery-repro/`与[T3.5l](tasks/T3.5l-recovery-contract-dual-host-rollout.md)。
-- 两机旧失败validator run档案已用原生PIN保护；75%清理保持--apply，Redis未重启。当前没有新Codex heartbeat，不能假定已安排自动续跑。旧polymarket-24h已删除。
+- VM运行aacc69f：MD1226001 / invf854029803da4df09816a5e4c867ae6a；validator1226719 / run1788858330249-1226719是未绑定warmup。21–23轮两资产hash_mismatch连续Dirty导致历史门槛失败。
+- AWS仍运行4d1ec60：MD1148725 / inv191ce0943b664672b91dbddfa4ed34aa；validator1149000 / run1788852396527-1149000未绑定。未通过VM canary前没有继续发布。
+- 最新RCA是同session三δ跨1ms边界导致Pending提前结算、恢复queue缺第二δ；不是已修transport-gap问题。真实输入+原生复现在`data/maintenance-20260908/followup-rollout/second-recovery-repro/`。T2.3t在独立clone做小事务式verified Pending successor，严格新Y完整H2才commit，不改旧S/raw/hash或放宽恢复/证明门槛。
+- 上一4d正式VM失败run1788852241742-1221662已FINAL归档并PIN（路径见T3.5m）；旧20260906失败run两机也有PIN。75%清理保持--apply，Redis从未重启。
+- 进度来源：`data/maintenance-20260908/execution-state.json`、[T3.5m](tasks/T3.5m-bounded-gap-dual-host-rollout.md)、[维护记录](maintenance-20260908.md)。旧heartbeat已删除，当前不能假定已经安排续跑。只有具体修复验证及新canary通过后才起新严格窗口。
 
 以下2026-09-06内容是历史部署快照，不代表当前状态。
 

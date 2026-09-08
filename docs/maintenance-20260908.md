@@ -26,3 +26,7 @@ Mac和隔离Linux各四Cargo门禁通过，491 passed/0 failed/1既有ignored。
 不降低snapshot rollback floor、recovery token CAS或RECONCILED证明条件。正常WS快照lineage修复不等于恢复了所有真实barrier前的旧root。新退休竞态只在完整witness成立时记录RACE_INCONCLUSIVE/NOT_COMPARABLE，仍占expected row且不算content-resolved；旧UNAVAILABLE不回写。writer摘要优化只用于新建受控epoch，旧epoch及独立proof/retention仍验证文件。
 
 短canary只证明发布初期可用；满86400秒后仍要完整raw/reference、连续性、原生schema/proof、最新catalog全量content-resolved。没有真实成功reconciliation，不能关闭真实manifest3证明路径验收。重启或30h rollover造成MD invocation变化即结束原连续窗口，不拼接后继run。
+
+## 09:16Z 第二次发布复测
+
+T2.3s aacc69f与T3.4k 540dec7已合并；494项Mac/Linux测试、真实Redis及双回放均通过。VM已发布aacc69f，但canary又暴露不同的live Pending跨timestamp结算缺陷（不是transport gap）。AWS尚未随之发布。继续T2.3t真实3δ验证；本次不以多次重启/最新恢复冲掉历史失败，也尚未建立新24h自动任务。详见T3.5m与当前HANDOFF。
