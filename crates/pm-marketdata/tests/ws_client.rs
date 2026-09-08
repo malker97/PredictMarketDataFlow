@@ -481,6 +481,164 @@ fn fresh_session_failure_preserves_a_new_specific_integrity_fault() {
 }
 
 #[test]
+fn invalid_first_dump_preserves_authority_until_one_verified_recovery() {
+    for bad_hash in [false, true] {
+        let mut protocol = protocol_with_market();
+        protocol.on_connected(Duration::ZERO);
+        protocol.on_subscribe_success(Duration::ZERO);
+        install_initial_books(&mut protocol);
+        protocol.on_disconnected(Duration::from_secs(1));
+        let _ = protocol.drain_resync_requests();
+        protocol.on_connected(Duration::from_secs(2));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+
+        let mut invalid = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            if bad_hash { "1000" } else { "999" },
+            vec![level("0.45", "80")],
+            vec![level("0.55", "90")],
+        );
+        if bad_hash {
+            invalid.hash = "invalid-summary-hash".to_owned();
+        }
+        let _ = protocol.handle_json_value(book_event_value(&invalid));
+        assert!(!protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .sync_state()
+            .is_synced());
+        assert_eq!(protocol.drain_resync_requests().len(), 1);
+
+        let valid = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            "1000",
+            vec![level("0.45", "80")],
+            vec![level("0.55", "90")],
+        );
+        let report = protocol.handle_json_value(book_event_value(&valid));
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::Book {
+                outcome: ApplyOutcome::Applied { verified: true, .. },
+                ..
+            }]
+        ));
+        assert!(protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .sync_state()
+            .is_synced());
+        protocol
+            .books_mut()
+            .get_mut(ASSET_A_YES)
+            .unwrap()
+            .mark_dirty_preserving_verified_floor(DirtyReason::ExternalMark);
+        let conflicting = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            "1000",
+            vec![level("0.46", "81")],
+            vec![level("0.54", "91")],
+        );
+        let report = protocol.handle_json_value(book_event_value(&conflicting));
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::Book {
+                outcome: ApplyOutcome::Rejected { .. },
+                ..
+            }]
+        ));
+        assert_eq!(
+            protocol
+                .books()
+                .get(ASSET_A_YES)
+                .unwrap()
+                .calculate_hash()
+                .unwrap(),
+            valid.hash
+        );
+    }
+}
+
+#[test]
+fn normal_dump_after_rest_recovery_consumes_retained_fresh_authority() {
+    let mut protocol = protocol_with_market();
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+    install_initial_books(&mut protocol);
+    protocol.on_disconnected(Duration::from_secs(1));
+    let _ = protocol.drain_resync_requests();
+    protocol.on_connected(Duration::from_secs(2));
+    protocol.on_subscribe_success(Duration::from_secs(2));
+
+    let old = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "999",
+        vec![level("0.45", "80")],
+        vec![level("0.55", "90")],
+    );
+    let _ = protocol.handle_json_value(book_event_value(&old));
+    let recovered = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.45", "80")],
+        vec![level("0.55", "90")],
+    );
+    {
+        let mut books = protocol.books_mut();
+        let book = books.get_mut(ASSET_A_YES).unwrap();
+        book.begin_resync("1001").unwrap();
+        assert!(matches!(
+            book.complete_resync(&recovered).unwrap(),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+    }
+    let report = protocol.handle_json_value(book_event_value(&recovered));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Applied { verified: true, .. },
+            ..
+        }]
+    ));
+    protocol
+        .books_mut()
+        .get_mut(ASSET_A_YES)
+        .unwrap()
+        .mark_dirty_preserving_verified_floor(DirtyReason::ExternalMark);
+    let conflicting = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.46", "81")],
+        vec![level("0.54", "91")],
+    );
+    let report = protocol.handle_json_value(book_event_value(&conflicting));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::Book {
+            outcome: ApplyOutcome::Rejected { .. },
+            ..
+        }]
+    ));
+    assert_eq!(
+        protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .calculate_hash()
+            .unwrap(),
+        recovered.hash
+    );
+}
+
+#[test]
 fn every_documented_event_type_has_an_explicit_disposition() {
     let mut protocol = protocol_with_market();
     install_initial_books(&mut protocol);

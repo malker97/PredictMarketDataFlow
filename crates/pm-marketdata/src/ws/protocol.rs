@@ -1444,7 +1444,7 @@ impl MarketWsProtocol {
             return;
         }
 
-        let fresh_session_snapshot = self.fresh_session_snapshot_assets.remove(&asset_id);
+        let fresh_session_snapshot = self.fresh_session_snapshot_assets.contains(&asset_id);
         let connection_generation = self.resync_connection_generation();
         let context = self.reference_context(0);
         let has_raw_context = context.is_some();
@@ -1541,6 +1541,11 @@ impl MarketWsProtocol {
             }) && state_after.is_verified()
                 && dirty_reason.is_none()
                 && transition_error.is_none();
+            // An invalid first dump must not spend this generation's recovery authority. A
+            // successful normal-path dump also consumes it when REST already recovered the book.
+            if verified_application {
+                self.fresh_session_snapshot_assets.remove(&asset_id);
+            }
             let verified_mutation = verified_application
                 && !recovery_snapshot
                 && context.as_ref().is_some_and(|context| {
