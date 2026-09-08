@@ -1208,6 +1208,61 @@ tail -1 "$REFERENCE_FILE" | jq -c \
 run_verdict SOAK_REFERENCE_FORK_FILE="$PENDING_REFERENCE_FILE"
 assert_has_reason reference_fork_acceptance_v2_failed
 
+# Missing producer evidence is a real candidate, not malformed JSON or a successful proof.
+NULL_LOCATOR_PENDING_FILE="$TEST_TMP/null-locator-pending.jsonl"
+jq -c 'if .record_type == "reference_fork_candidate" then
+         .reference_producer_instance_id = null | .reference_root_causal_seq = null
+         | .inspection.view_reference_producer_instance_id = null
+         | .inspection.view_reference_root_causal_seq = null
+       else . end' "$PENDING_REFERENCE_FILE" > "$NULL_LOCATOR_PENDING_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$NULL_LOCATOR_PENDING_FILE"
+grep -q 'candidates=1.*pending=1' "$VERDICT_FILE"
+assert_has_reason reference_fork_acceptance_v2_failed
+assert_lacks_reason reference_fork_jsonl_malformed_or_unknown_record
+assert_lacks_reason reference_fork_acceptance_v2_invalid_or_unbound
+
+NULL_LOCATOR_UNRESOLVED_FILE="$TEST_TMP/null-locator-unresolved.jsonl"
+head -1 "$NULL_LOCATOR_PENDING_FILE" > "$NULL_LOCATOR_UNRESOLVED_FILE"
+sed -n '2p' "$REFERENCE_FILE" | jq -c '
+    .status = "UNRESOLVED" | .reason_codes = ["producer_locator_unavailable"]
+    | del(.proof)' >> "$NULL_LOCATOR_UNRESOLVED_FILE"
+tail -1 "$NULL_LOCATOR_PENDING_FILE" | jq -c '
+    .counts.pending = 0 | .counts.unresolved = 1
+    | .acceptance_v2.pending_reference_fork_count = 0
+    | .acceptance_v2.unresolved_reference_fork_count = 1' >> "$NULL_LOCATOR_UNRESOLVED_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$NULL_LOCATOR_UNRESOLVED_FILE"
+grep -q 'candidates=1.*pending=0.*unresolved=1' "$VERDICT_FILE"
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+assert_has_reason reference_fork_acceptance_v2_failed
+assert_lacks_reason reference_fork_jsonl_malformed_or_unknown_record
+assert_lacks_reason reference_fork_acceptance_v2_invalid_or_unbound
+
+INVALID_LOCATOR_FILE="$TEST_TMP/invalid-locator.jsonl"
+for mutation in \
+    'del(.reference_producer_instance_id)' \
+    'del(.reference_root_causal_seq)' \
+    '.reference_root_causal_seq = 1 | .inspection.view_reference_root_causal_seq = 1' \
+    '.reference_producer_instance_id = "producer-a" | .inspection.view_reference_producer_instance_id = "producer-a"' \
+    'del(.inspection.view_reference_producer_instance_id)' \
+    'del(.inspection.view_reference_root_causal_seq)' \
+    '.reference_producer_instance_id = "" | .inspection.view_reference_producer_instance_id = "" | .reference_root_causal_seq = 1 | .inspection.view_reference_root_causal_seq = 1' \
+    '.reference_producer_instance_id = "producer-a" | .inspection.view_reference_producer_instance_id = "producer-a" | .reference_root_causal_seq = true | .inspection.view_reference_root_causal_seq = true'; do
+    jq -c "if .record_type == \"reference_fork_candidate\" then $mutation else . end" \
+        "$NULL_LOCATOR_UNRESOLVED_FILE" > "$INVALID_LOCATOR_FILE"
+    run_verdict SOAK_REFERENCE_FORK_FILE="$INVALID_LOCATOR_FILE"
+    assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+done
+
+# Even an otherwise valid proof cannot reconcile a candidate whose locator was absent.
+jq -c 'if .record_type == "reference_fork_candidate" then
+         .reference_producer_instance_id = null | .reference_root_causal_seq = null
+         | .inspection.view_reference_producer_instance_id = null
+         | .inspection.view_reference_root_causal_seq = null
+       else . end' "$REFERENCE_FILE" > "$INVALID_LOCATOR_FILE"
+run_verdict SOAK_REFERENCE_FORK_FILE="$INVALID_LOCATOR_FILE"
+assert_has_reason reference_fork_jsonl_malformed_or_unknown_record
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+
 cp "$BASE_VALIDATION_FILE" "$VALIDATION_FILE"
 cp "$BASE_REFERENCE_FILE" "$REFERENCE_FILE"
 

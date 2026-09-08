@@ -1362,6 +1362,19 @@ try:
                 "reference_producer_instance_id"
             )
             reference_root_causal_seq = record.get("reference_root_causal_seq")
+            # A missing locator is a valid negative observation, never a successful proof.
+            locator_valid = (
+                "reference_producer_instance_id" in record
+                and "reference_root_causal_seq" in record
+                and (
+                    (reference_producer_instance_id is None and reference_root_causal_seq is None)
+                    or (
+                        isinstance(reference_producer_instance_id, str)
+                        and bool(reference_producer_instance_id)
+                        and is_uint(reference_root_causal_seq, 1)
+                    )
+                )
+            )
             inspection = record.get("inspection")
             validation = validation_by_event_id.get(original_event_id)
             outcome = inspection.get("outcome") if isinstance(inspection, dict) else None
@@ -1406,9 +1419,7 @@ try:
                 and bool(condition_id)
                 and isinstance(exchange_timestamp, str)
                 and exchange_timestamp.isdigit()
-                and isinstance(reference_producer_instance_id, str)
-                and bool(reference_producer_instance_id)
-                and is_uint(reference_root_causal_seq, 1)
+                and locator_valid
                 and type(created_at_ms) is int
                 and start_ms is not None
                 and created_at_ms >= start_ms
@@ -1466,6 +1477,8 @@ try:
                 and view_top.get("last_verified_hash") != rest_book.get("hash")
                 and inspection.get("view_snapshot_trusted") is True
                 and inspection.get("rest_book_trusted") is True
+                and "view_reference_producer_instance_id" in inspection
+                and "view_reference_root_causal_seq" in inspection
                 and inspection.get("view_reference_producer_instance_id")
                 == reference_producer_instance_id
                 and inspection.get("view_reference_root_causal_seq")
