@@ -165,3 +165,32 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     fails(lambda: m.remove_group(protected, json.loads((protected / 'SEALED.json').read_text())))
     assert (protected / 'payload' / 'raw.jsonl').exists() and list(Path(outside).iterdir()) == []
 print('directory aliases rejected before any log move or receipt write')
+
+# Both profiles stop their own checks before moving START/RUN/proof and logs.
+# A failed stop leaves the run untouched and propagates the systemctl error.
+with tempfile.TemporaryDirectory() as temporary:
+    m.BASE = Path(temporary)
+    m.POOL = m.BASE / 'storage-archives'
+    for profile, prefix in (('vm', 'pm-soak'), ('aws', 'pm-aws-soak')):
+        events = []
+        expected = ['systemctl', 'stop', f'{prefix}-health.timer', f'{prefix}-verdict.timer',
+                    f'{prefix}-health.service', f'{prefix}-verdict.service']
+        with patch.object(m, 'require_root_mount', lambda: None), \
+                patch.object(m, 'archive_run', lambda p: events.append(('archive', p))), \
+                patch.object(m.subprocess, 'run', lambda cmd, **kw: events.append(('stop', cmd, kw))), \
+                patch.object(sys, 'argv', ['pm-storage.py', 'prepare-run', '--profile', profile]):
+            m.main()
+        assert events == [('stop', expected, {'check': True}), ('archive', profile)]
+        events.clear()
+        with patch.object(m, 'require_root_mount', lambda: None), \
+                patch.object(m, 'archive_run', lambda p: events.append(('archive', p))), \
+                patch.object(m.subprocess, 'run', side_effect=m.subprocess.CalledProcessError(1, expected)), \
+                patch.object(sys, 'argv', ['pm-storage.py', 'prepare-run', '--profile', profile]):
+            try:
+                m.main()
+            except m.subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError('failed check stop allowed archival')
+        assert events == []
+print('VM/AWS archive stops matching native checks first; failure prevents archival')

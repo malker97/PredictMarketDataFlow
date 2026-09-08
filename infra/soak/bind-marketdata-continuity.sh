@@ -1,51 +1,25 @@
 #!/bin/bash
 set -eu
 
-TEST_MODE=${SOAK_TEST_MODE:-0}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/profile.sh" || exit 1
 if [ "$TEST_MODE" = 1 ]; then
     PROOF_FILE=${SOAK_MARKETDATA_PROOF_FILE:-}
-    START_FILE=${SOAK_START_FILE:-/home/zhengmao/soak/SOAK-START.txt}
-    RUN_FILE=${SOAK_RUN_ID_FILE:-/home/zhengmao/soak/SOAK-RUN-ID.txt}
+    START_FILE=${SOAK_START_FILE:-${SOAK_TEST_ROOT:-}/SOAK-START.txt}
+    RUN_FILE=${SOAK_RUN_ID_FILE:-${SOAK_TEST_ROOT:-}/SOAK-RUN-ID.txt}
     BREACH_FILE=${SOAK_CONTINUITY_BREACH_FILE:-}
     MARKETDATA_UNIT=${SOAK_MARKETDATA_UNIT:-pm-marketdata@crypto-hourly.service}
     MARKETDATA_BINARY=${SOAK_MARKETDATA_BINARY:-/usr/local/bin/pm-marketdata}
-    TEST_ROOT=${SOAK_TEST_ROOT:-}
-    if ! python3 - "$TEST_ROOT" "$PROOF_FILE" "$BREACH_FILE" <<'PY'
-import os
-import sys
-
-root = os.path.realpath(sys.argv[1])
-live = os.path.realpath("/home/zhengmao/soak")
-if not sys.argv[1] or not os.path.isdir(root):
-    raise SystemExit(1)
-shared = os.path.commonpath([root, live])
-if shared in {root, live}:
-    raise SystemExit(1)
-for raw in sys.argv[2:]:
-    target = os.path.realpath(raw)
-    if os.path.commonpath([root, target]) != root:
-        raise SystemExit(1)
-PY
-    then
-        printf 'test paths must stay inside an isolated SOAK_TEST_ROOT\n' >&2
-        exit 1
-    fi
+    soak_check_test_paths "$PROOF_FILE" "$BREACH_FILE" "$START_FILE" "$RUN_FILE" || exit 1
 else
-    PROOF_FILE=/home/zhengmao/soak/SOAK-MARKETDATA-PROOF.json
-    START_FILE=/home/zhengmao/soak/SOAK-START.txt
-    RUN_FILE=/home/zhengmao/soak/SOAK-RUN-ID.txt
-    BREACH_FILE=/home/zhengmao/soak/SOAK-CONTINUITY-BREACH.json
+    PROOF_FILE="$SOAK_RUN_ROOT/SOAK-MARKETDATA-PROOF.json"
+    START_FILE="$SOAK_RUN_ROOT/SOAK-START.txt"
+    RUN_FILE="$SOAK_RUN_ROOT/SOAK-RUN-ID.txt"
+    BREACH_FILE="$SOAK_RUN_ROOT/SOAK-CONTINUITY-BREACH.json"
     MARKETDATA_UNIT=pm-marketdata@crypto-hourly.service
     MARKETDATA_BINARY=/usr/local/bin/pm-marketdata
 fi
 RELEASE=${SOAK_RELEASE_ID:-}
 JOURNALCTL=${SOAK_JOURNALCTL_BIN:-journalctl}
-
-if [ "$TEST_MODE" != 1 ] && env | grep -Eq \
-    '^(SOAK_(TEST_ROOT|MARKETDATA_PROOF_FILE|START_FILE|RUN_ID_FILE|CONTINUITY_BREACH_FILE|MARKETDATA_UNIT|MARKETDATA_BINARY|START_OVERRIDE|START_EPOCH_MS|EXPECTED_RUN_ID|BOUND_AT_OVERRIDE|BOUND_AT_EPOCH_MS|HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_TIMESTAMP|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)(_SHA256)?|POST_(HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_TIMESTAMP|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|DAILY_TEMPERATURE_JOURNAL_COUNT)|JOURNAL_(ANCHOR_(CURSOR|REALTIME_US)|AUDITED_THROUGH(_EPOCH_MS|_OVERRIDE)?|VISIBILITY_OK)|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNALCTL_BIN))='; then
-    printf 'test-only continuity override rejected outside SOAK_TEST_MODE=1\n' >&2
-    exit 1
-fi
 
 if [ -z "$RELEASE" ]; then
     printf 'SOAK_RELEASE_ID is required\n' >&2

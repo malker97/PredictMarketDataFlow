@@ -1,0 +1,28 @@
+[Unit]
+Description=Polymarket AWS strict formal soak verdict
+After=local-fs.target pm-marketdata@crypto-hourly.service pm-validator@crypto-hourly.service
+RequiresMountsFor=/data /var/lib/pm-reference-evidence
+AssertPathIsMountPoint=/data
+AssertPathIsMountPoint=/var/lib/pm-reference-evidence
+
+[Service]
+Type=oneshot
+User=root
+SupplementaryGroups=pm-reference-audit
+Environment=SOAK_PROFILE=aws
+ExecStart=/usr/local/libexec/pm-soak/soak-verdict.sh
+# The native audit holds a complete raw prefix in memory. It publishes REVIEW
+# before that work; a resource failure stays nonzero and cannot retain old PASS.
+MemoryMax=1280M
+OOMPolicy=stop
+TimeoutStartSec=10min
+Nice=10
+StandardOutput=journal
+StandardError=journal
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data/polymarket/validator-aws
+ReadOnlyPaths=/var/lib/pm-reference-evidence /data/polymarket/reference-evidence

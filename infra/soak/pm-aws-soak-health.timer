@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Polymarket AWS formal soak continuity
+
+[Timer]
+OnCalendar=hourly
+AccuracySec=1s
+Persistent=yes
+Unit=pm-aws-soak-health.service
+
+[Install]
+WantedBy=timers.target

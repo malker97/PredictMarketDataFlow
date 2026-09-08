@@ -1,61 +1,34 @@
 #!/bin/bash
 set -u
 
-TEST_MODE=${SOAK_TEST_MODE:-0}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/profile.sh" || exit 1
 if [ "$TEST_MODE" = 1 ]; then
     OUTPUT=${SOAK_HEALTH_LOG_FILE:-}
-    START_FILE=${SOAK_START_FILE:-/home/zhengmao/soak/SOAK-START.txt}
-    RUN_FILE=${SOAK_RUN_ID_FILE:-/home/zhengmao/soak/SOAK-RUN-ID.txt}
+    START_FILE=${SOAK_START_FILE:-${SOAK_TEST_ROOT:-}/SOAK-START.txt}
+    RUN_FILE=${SOAK_RUN_ID_FILE:-${SOAK_TEST_ROOT:-}/SOAK-RUN-ID.txt}
     PROOF_FILE=${SOAK_MARKETDATA_PROOF_FILE:-}
     BREACH_FILE=${SOAK_CONTINUITY_BREACH_FILE:-}
     MARKETDATA_UNIT=${SOAK_MARKETDATA_UNIT:-pm-marketdata@crypto-hourly.service}
     MARKETDATA_BINARY=${SOAK_MARKETDATA_BINARY:-/usr/local/bin/pm-marketdata}
-    HEALTH_URL=${SOAK_HEALTH_URL:-http://192.168.50.110:8080/api/v1/health}
+    HEALTH_URL=${SOAK_HEALTH_URL:-$DASHBOARD_HEALTH_URL}
     JOURNALCTL=${SOAK_JOURNALCTL_BIN:-journalctl}
-    TEST_ROOT=${SOAK_TEST_ROOT:-}
-    if ! python3 - "$TEST_ROOT" "$OUTPUT" "$PROOF_FILE" "$BREACH_FILE" <<'PY'
-import os
-import sys
-
-root = os.path.realpath(sys.argv[1])
-live = os.path.realpath("/home/zhengmao/soak")
-if not sys.argv[1] or not os.path.isdir(root):
-    raise SystemExit(1)
-shared = os.path.commonpath([root, live])
-if shared in {root, live}:
-    raise SystemExit(1)
-for raw in sys.argv[2:]:
-    target = os.path.realpath(raw)
-    if os.path.commonpath([root, target]) != root:
-        raise SystemExit(1)
-PY
-    then
-        printf 'test paths must stay inside an isolated SOAK_TEST_ROOT\n' >&2
-        exit 1
-    fi
+    soak_check_test_paths "$OUTPUT" "$PROOF_FILE" "$BREACH_FILE" "$START_FILE" "$RUN_FILE" || exit 1
     TS=${SOAK_TS_OVERRIDE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
     START=${SOAK_START_OVERRIDE:-$(head -1 "$START_FILE" 2>/dev/null || echo NOT_STARTED)}
     RUN_ID=${SOAK_EXPECTED_RUN_ID:-$(head -1 "$RUN_FILE" 2>/dev/null || true)}
 else
-    OUTPUT=/home/zhengmao/soak/health-log.jsonl
-    START_FILE=/home/zhengmao/soak/SOAK-START.txt
-    RUN_FILE=/home/zhengmao/soak/SOAK-RUN-ID.txt
-    PROOF_FILE=/home/zhengmao/soak/SOAK-MARKETDATA-PROOF.json
-    BREACH_FILE=/home/zhengmao/soak/SOAK-CONTINUITY-BREACH.json
+    OUTPUT="$SOAK_RUN_ROOT/health-log.jsonl"
+    START_FILE="$SOAK_RUN_ROOT/SOAK-START.txt"
+    RUN_FILE="$SOAK_RUN_ROOT/SOAK-RUN-ID.txt"
+    PROOF_FILE="$SOAK_RUN_ROOT/SOAK-MARKETDATA-PROOF.json"
+    BREACH_FILE="$SOAK_RUN_ROOT/SOAK-CONTINUITY-BREACH.json"
     MARKETDATA_UNIT=pm-marketdata@crypto-hourly.service
     MARKETDATA_BINARY=/usr/local/bin/pm-marketdata
-    HEALTH_URL=http://192.168.50.110:8080/api/v1/health
+    HEALTH_URL=$DASHBOARD_HEALTH_URL
     JOURNALCTL=journalctl
     TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     START=$(head -1 "$START_FILE" 2>/dev/null || echo NOT_STARTED)
     RUN_ID=$(head -1 "$RUN_FILE" 2>/dev/null || true)
-fi
-
-if [ "$TEST_MODE" != 1 ] && env | grep -Eq \
-    '^(SOAK_(TEST_ROOT|HEALTH_LOG_FILE|START_FILE|RUN_ID_FILE|MARKETDATA_PROOF_FILE|CONTINUITY_BREACH_FILE|MARKETDATA_UNIT|MARKETDATA_BINARY|HEALTH_URL|TS_OVERRIDE|START_OVERRIDE|EXPECTED_RUN_ID|MARKETDATA_PROOF_JSON_OVERRIDE|HEALTH_JSON_OVERRIDE|HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_TIMESTAMP|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK|JOURNALCTL_BIN))='; then
-    jq -cn --arg ts "$TS" \
-        '{ts: $ts, source: "crypto-hourly", error: "test_override_rejected"}' >> "$OUTPUT"
-    exit 1
 fi
 
 latch_breach() {

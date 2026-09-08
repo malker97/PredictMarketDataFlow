@@ -295,9 +295,9 @@ def main():
     with (POOL / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command == 'prepare-run':
-            if args.profile == 'vm':
-                subprocess.run(['systemctl', 'stop', 'pm-soak-health.timer', 'pm-soak-verdict.timer',
-                                'pm-soak-health.service', 'pm-soak-verdict.service'], check=True)
+            prefix = 'pm-soak' if args.profile == 'vm' else 'pm-aws-soak'
+            subprocess.run(['systemctl', 'stop', f'{prefix}-health.timer', f'{prefix}-verdict.timer',
+                            f'{prefix}-health.service', f'{prefix}-verdict.service'], check=True)
             archive_run(args.profile)
         elif args.command == 'seal':
             seal(POOL / args.group, args.kind, args.outcome)

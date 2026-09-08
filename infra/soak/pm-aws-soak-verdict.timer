@@ -1,0 +1,11 @@
+[Unit]
+Description=Ten-minute Polymarket AWS strict soak verdict
+
+[Timer]
+OnCalendar=*-*-* *:00/10:00
+AccuracySec=1s
+Persistent=yes
+Unit=pm-aws-soak-verdict.service
+
+[Install]
+WantedBy=timers.target

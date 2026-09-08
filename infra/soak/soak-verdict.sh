@@ -1,58 +1,32 @@
 #!/bin/bash
 set -eu
 
-TEST_MODE=${SOAK_TEST_MODE:-0}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/profile.sh" || exit 1
 if [ "$TEST_MODE" = 1 ]; then
     F=${SOAK_VALIDATION_FILE:-}
     REFERENCE_FORK_FILE=${SOAK_REFERENCE_FORK_FILE:-}
     OUT=${SOAK_VERDICT_FILE:-}
-    START_FILE=${SOAK_START_FILE:-/home/zhengmao/soak/SOAK-START.txt}
-    RUN_FILE=${SOAK_RUN_ID_FILE:-/home/zhengmao/soak/SOAK-RUN-ID.txt}
+    START_FILE=${SOAK_START_FILE:-${SOAK_TEST_ROOT:-}/SOAK-START.txt}
+    RUN_FILE=${SOAK_RUN_ID_FILE:-${SOAK_TEST_ROOT:-}/SOAK-RUN-ID.txt}
     MARKETDATA_PROOF_FILE=${SOAK_MARKETDATA_PROOF_FILE:-}
     BREACH_FILE=${SOAK_CONTINUITY_BREACH_FILE:-}
     MARKETDATA_UNIT=${SOAK_MARKETDATA_UNIT:-pm-marketdata@crypto-hourly.service}
     MARKETDATA_BINARY=${SOAK_MARKETDATA_BINARY:-/usr/local/bin/pm-marketdata}
     JOURNALCTL=${SOAK_JOURNALCTL_BIN:-journalctl}
     LOCK_DIR=${SOAK_VERDICT_LOCK_DIR:-${OUT}.lock}
-    TEST_ROOT=${SOAK_TEST_ROOT:-}
-    if ! python3 - "$TEST_ROOT" "$F" "$REFERENCE_FORK_FILE" "$OUT" "$MARKETDATA_PROOF_FILE" "$BREACH_FILE" "$LOCK_DIR" <<'PY'
-import os
-import sys
-
-root = os.path.realpath(sys.argv[1])
-live = os.path.realpath("/home/zhengmao/soak")
-if not sys.argv[1] or not os.path.isdir(root):
-    raise SystemExit(1)
-shared = os.path.commonpath([root, live])
-if shared in {root, live}:
-    raise SystemExit(1)
-for raw in sys.argv[2:]:
-    target = os.path.realpath(raw)
-    if os.path.commonpath([root, target]) != root:
-        raise SystemExit(1)
-PY
-    then
-        printf 'test paths must stay inside an isolated SOAK_TEST_ROOT\n' >&2
-        exit 1
-    fi
+    soak_check_test_paths "$F" "$REFERENCE_FORK_FILE" "$OUT" "$MARKETDATA_PROOF_FILE" "$BREACH_FILE" "$LOCK_DIR" "$START_FILE" "$RUN_FILE" || exit 1
 else
-    F=/home/zhengmao/soak/validation.jsonl
-    REFERENCE_FORK_FILE=/home/zhengmao/soak/reference-fork.jsonl
-    OUT=/home/zhengmao/soak/SOAK-VERDICT.txt
-    START_FILE=/home/zhengmao/soak/SOAK-START.txt
-    RUN_FILE=/home/zhengmao/soak/SOAK-RUN-ID.txt
-    MARKETDATA_PROOF_FILE=/home/zhengmao/soak/SOAK-MARKETDATA-PROOF.json
-    BREACH_FILE=/home/zhengmao/soak/SOAK-CONTINUITY-BREACH.json
+    F="$SOAK_RUN_ROOT/validation.jsonl"
+    REFERENCE_FORK_FILE="$SOAK_RUN_ROOT/reference-fork.jsonl"
+    OUT="$SOAK_RUN_ROOT/SOAK-VERDICT.txt"
+    START_FILE="$SOAK_RUN_ROOT/SOAK-START.txt"
+    RUN_FILE="$SOAK_RUN_ROOT/SOAK-RUN-ID.txt"
+    MARKETDATA_PROOF_FILE="$SOAK_RUN_ROOT/SOAK-MARKETDATA-PROOF.json"
+    BREACH_FILE="$SOAK_RUN_ROOT/SOAK-CONTINUITY-BREACH.json"
     MARKETDATA_UNIT=pm-marketdata@crypto-hourly.service
     MARKETDATA_BINARY=/usr/local/bin/pm-marketdata
     JOURNALCTL=journalctl
     LOCK_DIR=${OUT}.lock
-fi
-
-OVERRIDE_REJECTED=false
-if [ "$TEST_MODE" != 1 ] && env | grep -Eq \
-    '^(SOAK_(TEST_ROOT|VALIDATION_FILE|REFERENCE_FORK_FILE|VERDICT_FILE|START_FILE|RUN_ID_FILE|MARKETDATA_PROOF_FILE|CONTINUITY_BREACH_FILE|MARKETDATA_UNIT|MARKETDATA_BINARY|VERDICT_LOCK_DIR|START_OVERRIDE|EXPECTED_RUN_ID|MARKETDATA_PROOF_JSON_OVERRIDE|BEFORE_FINAL_PROBE_DELAY_SECONDS|HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|VALIDATOR_STATUS|DASHBOARD_STATUS|VALIDATOR_MAIN_PID|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|POST_(HOST_BOOT_ID|CRYPTO_STATUS|TEMPERATURE_STATUS|VALIDATOR_STATUS|DASHBOARD_STATUS|VALIDATOR_MAIN_PID|MARKETDATA_(MAIN_PID|INVOCATION_ID|ACTIVE_ENTER_EPOCH_MS|ACTIVE_ENTER_MONOTONIC|NRESTARTS|BINARY_SHA256)|RELEASE_(MANIFEST|BINARY)_SHA256|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK)|DAILY_TEMPERATURE_JOURNAL_COUNT|JOURNAL_VISIBILITY_OK|JOURNALCTL_BIN))='; then
-    OVERRIDE_REJECTED=true
 fi
 
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -79,20 +53,11 @@ trap 'exit 1' HUP INT TERM
 IN_PROGRESS_TMP=$(mktemp "${OUT}.in-progress.XXXXXX")
 {
     printf 'SOAK VERDICT  (generated %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    if [ "$OVERRIDE_REJECTED" = true ]; then
-        printf 'review reasons: test_override_rejected\n'
-    else
-        printf 'review reasons: verdict_generation_in_progress\n'
-    fi
+    printf 'review reasons: verdict_generation_in_progress\n'
     printf 'RESULT: REVIEW\n'
 } > "$IN_PROGRESS_TMP"
 chmod 0644 "$IN_PROGRESS_TMP"
 mv "$IN_PROGRESS_TMP" "$OUT"
-
-if [ "$OVERRIDE_REJECTED" = true ]; then
-    printf 'test-only continuity override rejected outside SOAK_TEST_MODE=1\n' >&2
-    exit 1
-fi
 
 latch_breach() {
     reason=$1
@@ -284,9 +249,9 @@ else
 fi
 CH=${SOAK_CRYPTO_STATUS:-$(systemctl is-active pm-marketdata@crypto-hourly 2>/dev/null || true)}
 TH=${SOAK_TEMPERATURE_STATUS:-$(systemctl is-active pm-marketdata@daily-temperature 2>/dev/null || true)}
-VD=${SOAK_VALIDATOR_STATUS:-$(systemctl is-active pm-soak-validator 2>/dev/null || true)}
+VD=${SOAK_VALIDATOR_STATUS:-$(systemctl is-active "$VALIDATOR_UNIT" 2>/dev/null || true)}
 DB=${SOAK_DASHBOARD_STATUS:-$(systemctl is-active pm-dashboard 2>/dev/null || true)}
-VPID=${SOAK_VALIDATOR_MAIN_PID:-$(systemctl show -p MainPID --value pm-soak-validator 2>/dev/null || true)}
+VPID=${SOAK_VALIDATOR_MAIN_PID:-$(systemctl show -p MainPID --value "$VALIDATOR_UNIT" 2>/dev/null || true)}
 MDPID=${SOAK_MARKETDATA_MAIN_PID:-$(systemctl show -p MainPID --value "$MARKETDATA_UNIT" 2>/dev/null || true)}
 MDBOOTID=${SOAK_HOST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)}
 MDINVOCATION=${SOAK_MARKETDATA_INVOCATION_ID:-$(systemctl show -p InvocationID --value "$MARKETDATA_UNIT" 2>/dev/null || true)}
@@ -2557,9 +2522,9 @@ force_review() {
 
 POSTCH=${SOAK_POST_CRYPTO_STATUS:-${SOAK_CRYPTO_STATUS:-$(systemctl is-active pm-marketdata@crypto-hourly 2>/dev/null || true)}}
 POSTTH=${SOAK_POST_TEMPERATURE_STATUS:-${SOAK_TEMPERATURE_STATUS:-$(systemctl is-active pm-marketdata@daily-temperature 2>/dev/null || true)}}
-POSTVD=${SOAK_POST_VALIDATOR_STATUS:-${SOAK_VALIDATOR_STATUS:-$(systemctl is-active pm-soak-validator 2>/dev/null || true)}}
+POSTVD=${SOAK_POST_VALIDATOR_STATUS:-${SOAK_VALIDATOR_STATUS:-$(systemctl is-active "$VALIDATOR_UNIT" 2>/dev/null || true)}}
 POSTDB=${SOAK_POST_DASHBOARD_STATUS:-${SOAK_DASHBOARD_STATUS:-$(systemctl is-active pm-dashboard 2>/dev/null || true)}}
-POSTVPID=${SOAK_POST_VALIDATOR_MAIN_PID:-${SOAK_VALIDATOR_MAIN_PID:-$(systemctl show -p MainPID --value pm-soak-validator 2>/dev/null || true)}}
+POSTVPID=${SOAK_POST_VALIDATOR_MAIN_PID:-${SOAK_VALIDATOR_MAIN_PID:-$(systemctl show -p MainPID --value "$VALIDATOR_UNIT" 2>/dev/null || true)}}
 POSTMDBOOTID=${SOAK_POST_HOST_BOOT_ID:-${SOAK_HOST_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)}}
 POSTMDPID=${SOAK_POST_MARKETDATA_MAIN_PID:-${SOAK_MARKETDATA_MAIN_PID:-$(systemctl show -p MainPID --value "$MARKETDATA_UNIT" 2>/dev/null || true)}}
 POSTMDINVOCATION=${SOAK_POST_MARKETDATA_INVOCATION_ID:-${SOAK_MARKETDATA_INVOCATION_ID:-$(systemctl show -p InvocationID --value "$MARKETDATA_UNIT" 2>/dev/null || true)}}

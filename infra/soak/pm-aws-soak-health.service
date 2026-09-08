@@ -1,0 +1,23 @@
+[Unit]
+Description=Polymarket AWS formal soak continuity snapshot
+After=local-fs.target pm-marketdata@crypto-hourly.service pm-validator@crypto-hourly.service pm-dashboard.service
+RequiresMountsFor=/data /var/lib/pm-reference-evidence
+AssertPathIsMountPoint=/data
+AssertPathIsMountPoint=/var/lib/pm-reference-evidence
+
+[Service]
+Type=oneshot
+User=root
+SupplementaryGroups=pm-reference-audit
+Environment=SOAK_PROFILE=aws
+ExecStart=/usr/local/libexec/pm-soak/health-snapshot.sh
+TimeoutStartSec=5min
+StandardOutput=journal
+StandardError=journal
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data/polymarket/validator-aws
+ReadOnlyPaths=/var/lib/pm-reference-evidence /data/polymarket/reference-evidence
