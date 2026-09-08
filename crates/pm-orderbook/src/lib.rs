@@ -958,6 +958,18 @@ impl OrderBook {
             }
         };
         if crosses_pending_boundary {
+            if allow_intra_batch_prefix_proof && !missing_hash {
+                if let Some(successor) = expected_hash
+                    .as_deref()
+                    .and_then(|hash| self.verified_pending_successor(event, hash))
+                {
+                    *self = successor;
+                    return ApplyOutcome::Applied {
+                        levels: matching_count,
+                        verified: true,
+                    };
+                }
+            }
             let _ = self.settle_pending_batch(allow_intra_batch_prefix_proof);
             if !self.sync_state.is_synced() {
                 return self.buffer_resync_delta(event);
@@ -2217,6 +2229,59 @@ impl OrderBook {
         self.ask_hash_order = LevelOrder::infer(snapshot.asks())
             .or(retained_ask_order)
             .unwrap_or(LevelOrder::Ascending);
+    }
+
+    /// Tries a later, fully authenticated state without ever authorizing the incomplete prior
+    /// batch. The original normal settle path wins whenever its full metadata/hash can verify.
+    fn verified_pending_successor(
+        &self,
+        event: &PriceChangeEvent,
+        expected_hash: &str,
+    ) -> Option<Self> {
+        let SyncState::Pending {
+            timestamp,
+            expected_hash: prior_hash,
+            ..
+        } = &self.sync_state
+        else {
+            return None;
+        };
+        if self.timestamp.as_deref() != Some(timestamp.as_str())
+            || !self.resync_events.is_empty()
+            || self.resync_observed_watermark.is_some()
+            || self.resync_observed_hash.is_some()
+            || self.resync_floor_requires_proof
+            || self.resync_replay_proof_invalidated
+            || self.transport_gap_floor.is_some()
+            || self.resync_tick_size_fence.is_some()
+            || compare_timestamps(&event.timestamp, timestamp) != Some(Ordering::Greater)
+            || matches!(
+                self.resolve_expected_hash(prior_hash),
+                HashResolution::Matched { .. }
+            )
+        {
+            return None;
+        }
+        let mut candidate = self.clone();
+        candidate.provisional_ws_prefixes.clear();
+        candidate.verified_ws_hash_chain.clear();
+        // This is still Pending. Only the actual incoming message advances candidate.timestamp
+        // and its levels; neither the old input nor a trusted floor is rewritten.
+        candidate.sync_state = SyncState::Pending {
+            timestamp: event.timestamp.clone(),
+            expected_hash: expected_hash.to_owned(),
+            last_update: Instant::now(),
+        };
+        if !matches!(
+            candidate.apply_price_change_checked_inner(event, false),
+            ApplyOutcome::Applied { .. }
+        ) {
+            return None;
+        }
+        let _ = candidate.settle_pending_batch(false);
+        (candidate.timestamp.as_deref() == Some(event.timestamp.as_str())
+            && matches!(&candidate.sync_state, SyncState::Synced { last_verified_hash } if last_verified_hash == expected_hash)
+            && candidate.calculate_hash().as_deref() == Ok(expected_hash)).then_some(candidate)
     }
 
     fn verify_after_mutation(
@@ -3479,6 +3544,231 @@ mod tests {
         ));
         assert_eq!(mirror.counters().hash_verifications_failed, 1);
         assert!(mirror.verified_view().is_err());
+    }
+
+    fn captured_pending_successor_inputs() -> (Vec<OrderBookResponse>, Vec<PriceChangeEvent>) {
+        let lines: Vec<serde_json::Value> =
+            include_str!("../tests/fixtures/verified-pending-successor.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        (
+            lines[..2]
+                .iter()
+                .map(|line| serde_json::from_value(line["payload"].clone()).unwrap())
+                .collect(),
+            lines[2..]
+                .iter()
+                .map(|line| serde_json::from_value(line["payload"].clone()).unwrap())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn captured_three_delta_successor_verifies_only_the_real_newer_timestamp() {
+        let (roots, deltas) = captured_pending_successor_inputs();
+        for root in roots {
+            let mut book = OrderBook::from_book_snapshot(&root);
+            let token = book.recovery_token();
+            for delta in &deltas[..2] {
+                assert!(matches!(
+                    book.apply_price_change_checked(delta),
+                    ApplyOutcome::Applied {
+                        verified: false,
+                        ..
+                    }
+                ));
+                assert!(matches!(book.sync_state(), SyncState::Pending { .. }));
+                assert!(book.verified_view().is_err());
+                assert_eq!(book.timestamp(), Some("1788858917001"));
+            }
+            let expected = price_change_hash_for_asset(&deltas[2], &root.asset_id).unwrap();
+            assert!(matches!(
+                book.apply_price_change_checked(&deltas[2]),
+                ApplyOutcome::Applied { verified: true, .. }
+            ));
+            assert_eq!(book.timestamp(), Some("1788858917002"));
+            assert_eq!(book.calculate_hash().unwrap(), expected);
+            assert_eq!(book.recovery_token(), token);
+            assert_eq!(book.counters().hash_verifications_failed, 0);
+            assert!(book.provisional_ws_prefixes.is_empty());
+            assert_eq!(book.verified_ws_hash_chain.len(), 1);
+            assert!(book
+                .verified_ws_hash_chain
+                .iter()
+                .all(|entry| entry.timestamp == deltas[2].timestamp
+                    && entry.hash == expected
+                    && entry.proof_created_at_ms.is_none()
+                    && entry.valid_until_ms.is_none()));
+        }
+    }
+
+    #[test]
+    fn pending_successor_exclusions_retain_old_paths_without_partial_commit() {
+        let (roots, deltas) = captured_pending_successor_inputs();
+        let mut pending = OrderBook::from_book_snapshot(&roots[0]);
+        for delta in &deltas[..2] {
+            let _ = pending.apply_price_change_checked(delta);
+        }
+        let old_hash = pending.calculate_hash().unwrap();
+        for mode in [
+            "bad_hash",
+            "missing_hash",
+            "conflicting_hash",
+            "same_time",
+            "older",
+            "opaque",
+            "wrong_market",
+            "wrong_asset",
+            "dirty",
+            "resyncing",
+        ] {
+            let mut book = pending.clone();
+            let mut delta = deltas[2].clone();
+            match mode {
+                "bad_hash" => delta
+                    .price_changes
+                    .iter_mut()
+                    .filter(|c| c.asset_id == roots[0].asset_id)
+                    .for_each(|c| c.hash = Some("bad".into())),
+                "missing_hash" => delta
+                    .price_changes
+                    .iter_mut()
+                    .filter(|c| c.asset_id == roots[0].asset_id)
+                    .for_each(|c| c.hash = None),
+                "conflicting_hash" => {
+                    let mut extra = delta
+                        .price_changes
+                        .iter()
+                        .find(|c| c.asset_id == roots[0].asset_id)
+                        .unwrap()
+                        .clone();
+                    extra.hash = Some("conflict".into());
+                    delta.price_changes.push(extra);
+                }
+                "same_time" => delta.timestamp = deltas[1].timestamp.clone(),
+                "older" => delta.timestamp = "1788858917000".into(),
+                "opaque" => delta.timestamp = "opaque".into(),
+                "wrong_market" => delta.market = "other".into(),
+                "wrong_asset" => delta
+                    .price_changes
+                    .iter_mut()
+                    .for_each(|c| c.asset_id = "other".into()),
+                "dirty" => book.mark_dirty(DirtyReason::ExternalMark),
+                "resyncing" => {
+                    book.mark_dirty(DirtyReason::ExternalMark);
+                    book.begin_resync(deltas[1].timestamp.clone()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                !matches!(
+                    book.apply_price_change_checked(&delta),
+                    ApplyOutcome::Applied { verified: true, .. }
+                ),
+                "{mode}"
+            );
+            assert_eq!(
+                book.calculate_hash().unwrap(),
+                old_hash,
+                "failed probe leaked levels/metadata: {mode}"
+            );
+            assert_eq!(book.timestamp(), Some(deltas[1].timestamp.as_str()));
+        }
+        let mut recovery_replay = pending.clone();
+        assert!(
+            !matches!(
+                recovery_replay.apply_price_change_checked_inner(&deltas[2], false),
+                ApplyOutcome::Applied { verified: true, .. }
+            ),
+            "resync replay must not use the live Pending successor exception"
+        );
+        assert_eq!(recovery_replay.calculate_hash().unwrap(), old_hash);
+        let hash = price_change_hash_for_asset(&deltas[2], &roots[0].asset_id).unwrap();
+        for mode in [
+            "queue",
+            "watermark",
+            "observed_hash",
+            "floor_proof",
+            "hard_invalid",
+            "transport_gap",
+            "tick",
+        ] {
+            let mut book = pending.clone();
+            match mode {
+                "queue" => book
+                    .resync_events
+                    .push_back(BufferedResyncEvent::PriceChange(deltas[1].clone())),
+                "watermark" => book.resync_observed_watermark = Some("1788858917999".into()),
+                "observed_hash" => book.resync_observed_hash = Some("floor".into()),
+                "floor_proof" => book.resync_floor_requires_proof = true,
+                "hard_invalid" => book.resync_replay_proof_invalidated = true,
+                "transport_gap" => book.transport_gap_floor = Some("1788858917999".into()),
+                "tick" => {
+                    book.resync_tick_size_fence = Some(ResyncTickSizeFence {
+                        timestamp: deltas[1].timestamp.clone(),
+                        expected: price("0.001"),
+                        order_ambiguous: false,
+                    })
+                }
+                _ => unreachable!(),
+            }
+            let before = book.clone();
+            assert!(
+                book.verified_pending_successor(&deltas[2], hash).is_none(),
+                "hidden recovery state: {mode}"
+            );
+            assert_eq!(book, before, "probe changed original state: {mode}");
+        }
+    }
+
+    #[test]
+    fn pending_successor_preserves_normal_settle_with_last_trade_candidates() {
+        let (roots, deltas) = captured_pending_successor_inputs();
+        let mut book = OrderBook::from_book_snapshot(&roots[0]);
+        for delta in &deltas[..2] {
+            let _ = book.apply_price_change_checked(delta);
+        }
+        let alternate = price("0.123").into();
+        let prior_hash = book
+            .calculate_hash_with_last_trade_price(alternate)
+            .unwrap();
+        assert_ne!(book.calculate_hash().unwrap(), prior_hash);
+        book.pending_last_trade_candidates.push(alternate);
+        if let SyncState::Pending { expected_hash, .. } = &mut book.sync_state {
+            *expected_hash = prior_hash;
+        }
+        let mut expected = book.clone();
+        assert!(matches!(
+            expected.finalize_pending_batch(),
+            BatchFinalizeOutcome::Verified { .. }
+        ));
+        let mut delta = deltas[2].clone();
+        let mut authority = expected.clone();
+        apply_unchecked(&mut authority, &delta);
+        let next_hash = authority.calculate_hash().unwrap();
+        for change in delta
+            .price_changes
+            .iter_mut()
+            .filter(|c| c.asset_id == roots[0].asset_id)
+        {
+            change.hash = Some(next_hash.clone());
+        }
+        assert!(
+            book.verified_pending_successor(&delta, &next_hash)
+                .is_none(),
+            "the old LTP-authorized batch has priority"
+        );
+        let _ = expected.apply_price_change_checked(&delta);
+        assert!(matches!(
+            book.apply_price_change_checked(&delta),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert!(book.reference_replay_equivalent(&expected));
+        assert_eq!(
+            book.counters().hash_verifications_succeeded,
+            expected.counters().hash_verifications_succeeded
+        );
     }
 
     #[test]

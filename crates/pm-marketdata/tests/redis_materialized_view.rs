@@ -900,6 +900,15 @@ async fn producer_epoch_and_revision_fence_reject_old_late_write_and_delete() {
 
 #[tokio::test]
 async fn continuous_ws_book_keeps_durable_locator_until_retirement_and_full_proof() {
+    continuous_ws_book_proof(false).await;
+}
+
+#[tokio::test]
+async fn verified_pending_successor_keeps_original_root_and_full_manifest3_proof() {
+    continuous_ws_book_proof(true).await;
+}
+
+async fn continuous_ws_book_proof(pending_successor: bool) {
     use pm_validator::{
         RedisServerRole, ReferenceAssetRead, ReferenceEvidenceGate, ReferenceEvidenceRedisReader,
         ReferenceRedisReadFuture,
@@ -976,14 +985,14 @@ async fn continuous_ws_book_keeps_durable_locator_until_retirement_and_full_proo
     let timestamp = now() - 1_000;
     let root = signed_snapshot(YES_ASSET, &timestamp.to_string(), "0.4");
     let mut candidate = root.clone();
-    candidate.timestamp = (timestamp + 1).to_string();
+    candidate.timestamp = (timestamp + if pending_successor { 2 } else { 1 }).to_string();
     candidate.bids[0].size = size("13.5");
     candidate.hash = generate_orderbook_summary_hash(&candidate).unwrap();
     let mut rest_fork = candidate.clone();
     rest_fork.bids[0].size = size("14.5");
     rest_fork.hash = generate_orderbook_summary_hash(&rest_fork).unwrap();
     let mut converged = candidate.clone();
-    converged.timestamp = (timestamp + 2).to_string();
+    converged.timestamp = (timestamp + if pending_successor { 3 } else { 2 }).to_string();
     converged.bids[0].size = size("15.5");
     converged.hash = generate_orderbook_summary_hash(&converged).unwrap();
     let mut root_payload = serde_json::to_value(&root).unwrap();
@@ -1009,6 +1018,32 @@ async fn continuous_ws_book_keeps_durable_locator_until_retirement_and_full_proo
     let mut published = Vec::new();
     let mut checked_times = Vec::new();
     for (index, payload) in [root_payload, change, full].into_iter().enumerate() {
+        if pending_successor && index == 1 {
+            for quantity in [json!("999"), json!(root.asks[0].size)] {
+                let pending = json!({"event_type":"price_change", "market":CONDITION,
+                    "timestamp":(timestamp + 1).to_string(), "price_changes":[{"asset_id":YES_ASSET,
+                        "price":root.asks[0].price,"size":quantity,"side":"SELL","hash":"0".repeat(40)}]});
+                let receipt = recorder
+                    .try_record_with_receipt(RecordingLine::new(
+                        now() * 1_000,
+                        RecordingKind::WsEvent,
+                        pending.clone(),
+                    ))
+                    .unwrap()
+                    .unwrap();
+                protocol.handle_recorded_json_value(pending, Some(receipt));
+                assert!(matches!(
+                    books.read().get(YES_ASSET).unwrap().sync_state(),
+                    pm_orderbook::SyncState::Pending { .. }
+                ));
+                assert!(books
+                    .read()
+                    .get(YES_ASSET)
+                    .unwrap()
+                    .verified_view()
+                    .is_err());
+            }
+        }
         let receipt = recorder
             .try_record_with_receipt(RecordingLine::new(
                 now() * 1_000,
