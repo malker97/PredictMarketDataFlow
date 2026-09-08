@@ -341,7 +341,7 @@ error；保留字段 `state/source/updated_at_ms` 由 publisher 统一覆盖。
 
 The existing lifecycle fence is persistent for live assets and expiring only after the publisher's
 atomic retirement deletion. Catalog-mode validators now read that fence and its PTTL in the same
-asset-slot operation as the view. A later catalog absence alone cannot explain an earlier missing
+asset-slot `EVAL_RO` operation as the view (Redis 7+; no ordinary `EVAL` fallback). A later catalog absence alone cannot explain an earlier missing
 view: the original read itself must already carry the expiring tombstone, and a final atomic read
 must retain the same producer/epoch/revision token with all live keys absent.
 
@@ -350,3 +350,6 @@ by a version1 `catalog_retirement` witness in the validator record. It retains t
 asset and error observation, never contributes content coverage, and does not clear prior faults.
 A non-expiring lifecycle with an expired top remains UNAVAILABLE. Updated native consumers are
 required to validate the witness; this adds no Redis keys and changes no Redis document schema.
+
+Retirement witness integer fields use Rust u64 bounds; PTTL must be a positive i64. Native
+consumer checks reject oversized JSON integers as well as negative, missing and boolean values.

@@ -455,6 +455,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_overflow_fixtures_are_rejected_by_rust_wire_types() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/catalog-retirement-invalid-integers.json"
+        ))
+        .unwrap();
+        for case in cases.as_array().unwrap() {
+            let mut record = serde_json::to_value(fixture()).unwrap();
+            for (pointer, value) in case["changes"].as_object().unwrap() {
+                *record.pointer_mut(pointer).unwrap() = value.clone();
+            }
+            assert!(
+                serde_json::from_value::<ValidationOutcome>(record).is_err(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn extra_source_errors_and_untrusted_rest_never_attempt_retirement_reads() {
         let redis =
@@ -590,7 +609,7 @@ mod tests {
                     }
                     let response = match args[0].as_str() {
                         "CLIENT" => "+OK\r\n".to_owned(),
-                        "EVAL" => {
+                        "EVAL_RO" => {
                             assert_eq!(args[2], "4");
                             assert!(args[3..].iter().all(|key| key.contains("{asset:a}")));
                             commands.push("asset");

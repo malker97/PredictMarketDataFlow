@@ -3567,6 +3567,72 @@ async fn optional_real_redis_pipeline_smoke_test() {
         retired_read.lifecycle_token,
         Some(format!("{epoch_b}:2:{producer_b}"))
     );
+    // Redis 7+ must enforce the reader's command, not merely rely on a read-only Lua body.
+    let acl_user = format!("retirement-reader-{unique}");
+    let _: () = redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&acl_user)
+        .arg("on")
+        .arg("nopass")
+        .arg("resetkeys")
+        .arg("-@all")
+        .arg("+get")
+        .arg("+mget")
+        .arg("+pttl")
+        .arg("+eval_ro")
+        .arg("+client")
+        .arg(format!("~{top_key}"))
+        .arg(format!("~{snapshot_key}"))
+        .arg(format!("~{evidence_key}"))
+        .arg(format!("~{lifecycle_key}"))
+        .query_async(&mut connection)
+        .await
+        .expect("integration Redis must support Redis 7+ EVAL_RO ACL");
+    let mut readonly_url = reqwest::Url::parse(&url).unwrap();
+    readonly_url.set_username(&acl_user).unwrap();
+    readonly_url
+        .set_password(Some("disposable-nopass-user"))
+        .unwrap();
+    let readonly_reader =
+        pm_validator::RedisViewReaderClient::new(readonly_url.as_str(), Duration::from_secs(2))
+            .unwrap();
+    assert!(
+        readonly_reader
+            .read_retirement_asset(&asset_id)
+            .await
+            .unwrap()
+            .live_keys_absent
+    );
+    let mut readonly_connection = redis::Client::open(readonly_url.as_str())
+        .unwrap()
+        .get_multiplexed_tokio_connection()
+        .await
+        .unwrap();
+    let denied_set: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(&top_key)
+        .arg("must-not-write")
+        .query_async(&mut readonly_connection)
+        .await;
+    assert_eq!(denied_set.unwrap_err().code(), Some("NOPERM"));
+    let denied_eval: redis::RedisResult<i64> = redis::cmd("EVAL")
+        .arg("return 1")
+        .arg(0)
+        .query_async(&mut readonly_connection)
+        .await;
+    assert_eq!(
+        denied_eval.unwrap_err().code(),
+        Some("NOPERM"),
+        "ordinary EVAL must remain forbidden to the reader"
+    );
+    drop(readonly_connection);
+    drop(readonly_reader);
+    let removed: u64 = redis::cmd("ACL")
+        .arg("DELUSER")
+        .arg(&acl_user)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
     let retired_lifecycle_pttl: i64 = redis::cmd("PTTL")
         .arg(&lifecycle_key)
         .query_async(&mut connection)

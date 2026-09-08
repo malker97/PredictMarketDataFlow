@@ -49,8 +49,8 @@ def valid_catalog_retirement(record, expected_assets=None):
         def keys(value, names):
             return isinstance(value, dict) and set(value) == set(names.split())
 
-        def integer(value, minimum=0):
-            return type(value) is int and value >= minimum
+        def integer(value, minimum=0, maximum=2**64 - 1):
+            return type(value) is int and minimum <= value <= maximum
 
         def fresh(published, read_at, limit):
             return integer(published, 1) and integer(read_at, published) and read_at - published <= limit
@@ -81,7 +81,7 @@ def valid_catalog_retirement(record, expected_assets=None):
         def asset(value):
             return (keys(value, "lifecycle_token lifecycle_pttl_ms live_keys_absent started_at_ms completed_at_ms")
                     and isinstance(value["lifecycle_token"], str)
-                    and integer(value["lifecycle_pttl_ms"], 1) and value["live_keys_absent"] is True
+                    and integer(value["lifecycle_pttl_ms"], 1, 2**63 - 1) and value["live_keys_absent"] is True
                     and integer(value["started_at_ms"]) and integer(value["completed_at_ms"], value["started_at_ms"]))
 
         if not keys(witness, "schema_version round_catalog identity_before first catalog_after second identity_after original_checked_at_ms original_source_errors"):
@@ -94,6 +94,7 @@ def valid_catalog_retirement(record, expected_assets=None):
                 and type(witness["schema_version"]) is int and witness["schema_version"] == 1
                 and record["verdict"] == "RACE_INCONCLUSIVE" and record["content_comparison"] == "NOT_COMPARABLE"
                 and reasons == [reason] and record["source_errors"] == [] and record["severity"] == "WARNING"
+                and all(integer(record[k]) for k in ("elapsed_ms", "exchange_freshness_limit_ms", "race_tolerance_ms"))
                 and record["hashes"]["rest_reported_calculated_match"] is True
                 and isinstance(record["hashes"]["rest_reported_hash"], str) and bool(record["hashes"]["rest_reported_hash"])
                 and record["hashes"]["rest_reported_hash"] == record["hashes"]["rest_calculated_hash"]

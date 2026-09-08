@@ -1,0 +1,105 @@
+[
+  {
+    "name": "producer_epoch_u64_overflow",
+    "changes": {
+      "/catalog_retirement/identity_before/epoch_before": 18446744073709551616,
+      "/catalog_retirement/identity_before/epoch_after": 18446744073709551616,
+      "/catalog_retirement/identity_after/epoch_before": 18446744073709551616,
+      "/catalog_retirement/identity_after/epoch_after": 18446744073709551616,
+      "/catalog_retirement/first/lifecycle_token": "18446744073709551616:7:producer-1",
+      "/catalog_retirement/second/lifecycle_token": "18446744073709551616:7:producer-1"
+    }
+  },
+  {
+    "name": "global_invalidation_epoch_u64_overflow",
+    "changes": {
+      "/catalog_retirement/identity_before/gate/global_invalidation_epoch": 18446744073709551616,
+      "/catalog_retirement/identity_after/gate/global_invalidation_epoch": 18446744073709551616
+    }
+  },
+  {
+    "name": "raw_gap_epoch_u64_overflow",
+    "changes": {
+      "/catalog_retirement/identity_before/gate/raw_gap_epoch": 18446744073709551616,
+      "/catalog_retirement/identity_after/gate/raw_gap_epoch": 18446744073709551616
+    }
+  },
+  {
+    "name": "pttl_i64_overflow",
+    "changes": {
+      "/catalog_retirement/first/lifecycle_pttl_ms": 9223372036854775808,
+      "/catalog_retirement/second/lifecycle_pttl_ms": 9223372036854775808
+    }
+  },
+  {
+    "name": "elapsed_ms_u64_overflow",
+    "changes": {
+      "/elapsed_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "exchange_freshness_limit_ms_u64_overflow",
+    "changes": {
+      "/exchange_freshness_limit_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "publication_freshness_limit_ms_u64_overflow",
+    "changes": {
+      "/publication_freshness_limit_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "race_tolerance_ms_u64_overflow",
+    "changes": {
+      "/race_tolerance_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "round_catalog_published_at_ms_u64_overflow",
+    "changes": {
+      "/catalog_retirement/round_catalog/published_at_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "round_catalog_read_at_ms_u64_overflow",
+    "changes": {
+      "/catalog_retirement/round_catalog/read_at_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "catalog_after_published_at_ms_u64_overflow",
+    "changes": {
+      "/catalog_retirement/catalog_after/published_at_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "catalog_after_read_at_ms_u64_overflow",
+    "changes": {
+      "/catalog_retirement/catalog_after/read_at_ms": 18446744073709551616
+    }
+  },
+  {
+    "name": "all_times_u64_overflow_with_preserved_order",
+    "changes": {
+      "/started_at_ms": 18446744073709651620,
+      "/checked_at_ms": 18446744073709651629,
+      "/catalog_retirement/round_catalog/published_at_ms": 18446744073709651611,
+      "/catalog_retirement/round_catalog/read_at_ms": 18446744073709651619,
+      "/catalog_retirement/identity_before/started_at_ms": 18446744073709651616,
+      "/catalog_retirement/identity_before/completed_at_ms": 18446744073709651618,
+      "/catalog_retirement/identity_before/gate/published_at_ms": 18446744073709651606,
+      "/catalog_retirement/first/started_at_ms": 18446744073709651620,
+      "/catalog_retirement/first/completed_at_ms": 18446744073709651621,
+      "/catalog_retirement/catalog_after/published_at_ms": 18446744073709651622,
+      "/catalog_retirement/catalog_after/read_at_ms": 18446744073709651624,
+      "/catalog_retirement/second/started_at_ms": 18446744073709651625,
+      "/catalog_retirement/second/completed_at_ms": 18446744073709651626,
+      "/catalog_retirement/identity_after/started_at_ms": 18446744073709651627,
+      "/catalog_retirement/identity_after/completed_at_ms": 18446744073709651629,
+      "/catalog_retirement/identity_after/gate/published_at_ms": 18446744073709651622,
+      "/catalog_retirement/original_checked_at_ms": 18446744073709651621,
+      "/rest_timestamp": "18446744073709651615"
+    }
+  }
+]

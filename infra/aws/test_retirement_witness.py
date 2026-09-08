@@ -36,6 +36,19 @@ class RetirementWitnessTests(unittest.TestCase):
         self.assertTrue(self.validate(self.record, ['a', 'b']))
         self.assertEqual(self.record['verdict'], 'UNAVAILABLE')
 
+    def test_wire_integer_ranges_match_rust(self):
+        cases = json.loads((ROOT / 'crates/pm-validator/tests/fixtures/catalog-retirement-invalid-integers.json').read_text())
+        for case in cases:
+            with self.subTest(case=case['name']):
+                record = copy.deepcopy(self.record)
+                for pointer, value in case['changes'].items():
+                    target = record
+                    parts = pointer.lstrip('/').split('/')
+                    for part in parts[:-1]:
+                        target = target[part]
+                    target[parts[-1]] = value
+                self.assertFalse(self.validate(record, ['a', 'b']))
+
     def test_unproven_or_forged_retirement_claims_fail(self):
         cases = [
             ('catalog_retirement', None),

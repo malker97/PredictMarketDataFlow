@@ -164,12 +164,12 @@ impl RedisViewReaderClient {
         &self,
         asset: &str,
     ) -> Result<RedisViewPayload, RedisReadError> {
-        // All keys share one hash slot; this Redis 6-compatible Lua program performs reads only.
+        // All keys share one hash slot; Redis 7+ enforces read-only execution of this Lua program.
         const SCRIPT: &str = "local v=redis.call('MGET',KEYS[1],KEYS[2],KEYS[3],KEYS[4]); return {v[1],v[2],v[3],v[4],redis.call('PTTL',KEYS[4])}";
         let started_at_ms = crate::retirement::now_ms();
         let (top_json, snapshot_json, reference_evidence_json, lifecycle_token, lifecycle_pttl_ms):
             (Option<String>, Option<String>, Option<String>, Option<String>, i64) = self.query_read(
-            redis::cmd("EVAL").arg(SCRIPT).arg(4).arg(asset_top_key(asset))
+            redis::cmd("EVAL_RO").arg(SCRIPT).arg(4).arg(asset_top_key(asset))
                 .arg(asset_snapshot_key(asset)).arg(crate::asset_reference_evidence_key(asset))
                 .arg(format!("pm:v2:{{asset:{asset}}}:lifecycle-revision")), "read view and lifecycle").await?;
         let retirement = Some(crate::retirement::RetirementAssetObservation {
