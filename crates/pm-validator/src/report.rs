@@ -1313,6 +1313,7 @@ mod tests {
             },
             diff: BookDiff::default(),
             source_errors: Vec::<SourceError>::new(),
+            catalog_retirement: None,
         };
         let mut value = json!({
             "outcome": outcome,

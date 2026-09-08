@@ -1,0 +1,121 @@
+{
+  "asset_id": "a",
+  "started_at_ms": 100004,
+  "checked_at_ms": 100013,
+  "elapsed_ms": 9,
+  "verdict": "RACE_INCONCLUSIVE",
+  "content_comparison": "NOT_COMPARABLE",
+  "severity": "WARNING",
+  "reason_codes": [
+    "catalog_retired_during_round"
+  ],
+  "exchange_freshness_limit_ms": 10000,
+  "publication_freshness_limit_ms": 150000,
+  "race_tolerance_ms": 5000,
+  "source_errors": [],
+  "catalog_retirement": {
+    "schema_version": 1,
+    "round_catalog": {
+      "schema_version": 2,
+      "source": "crypto-hourly",
+      "published_at_ms": 99995,
+      "read_at_ms": 100003,
+      "asset_ids": [
+        "a",
+        "b"
+      ]
+    },
+    "identity_before": {
+      "epoch_before": 3,
+      "epoch_after": 3,
+      "started_at_ms": 100000,
+      "completed_at_ms": 100002,
+      "gate": {
+        "schema_version": 1,
+        "source": "crypto-hourly",
+        "producer_instance_id": "producer-1",
+        "published_at_ms": 99990,
+        "state": "ready",
+        "global_invalidation_epoch": 0,
+        "raw_gap_epoch": 0,
+        "writers_healthy": true
+      }
+    },
+    "first": {
+      "lifecycle_token": "3:7:producer-1",
+      "lifecycle_pttl_ms": 86400000,
+      "live_keys_absent": true,
+      "started_at_ms": 100004,
+      "completed_at_ms": 100005
+    },
+    "catalog_after": {
+      "schema_version": 2,
+      "source": "crypto-hourly",
+      "published_at_ms": 100006,
+      "read_at_ms": 100008,
+      "asset_ids": [
+        "b",
+        "c"
+      ]
+    },
+    "second": {
+      "lifecycle_token": "3:7:producer-1",
+      "lifecycle_pttl_ms": 86399997,
+      "live_keys_absent": true,
+      "started_at_ms": 100009,
+      "completed_at_ms": 100010
+    },
+    "identity_after": {
+      "epoch_before": 3,
+      "epoch_after": 3,
+      "started_at_ms": 100011,
+      "completed_at_ms": 100013,
+      "gate": {
+        "schema_version": 1,
+        "source": "crypto-hourly",
+        "producer_instance_id": "producer-1",
+        "published_at_ms": 100006,
+        "state": "ready",
+        "global_invalidation_epoch": 0,
+        "raw_gap_epoch": 0,
+        "writers_healthy": true
+      }
+    },
+    "original_checked_at_ms": 100005,
+    "original_source_errors": [
+      {
+        "source": "REDIS",
+        "stage": "top_lookup",
+        "message": "top key was absent"
+      }
+    ]
+  },
+  "timestamp_delta_ms": null,
+  "view_sync_state": null,
+  "view_sync_reason": null,
+  "view_version": null,
+  "view_timestamp": null,
+  "view_published_at_ms": null,
+  "view_snapshot_published_at_ms": null,
+  "rest_timestamp": "99999",
+  "hashes": {
+    "view_top_hash": null,
+    "view_snapshot_hash": null,
+    "rest_reported_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "rest_calculated_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "view_top_snapshot_match": null,
+    "rest_reported_calculated_match": true,
+    "view_rest_reported_match": null,
+    "view_rest_calculated_match": null,
+    "all_three_match": null
+  },
+  "diff": {
+    "levels": [],
+    "view_top_best_bid": null,
+    "view_snapshot_best_bid": null,
+    "rest_best_bid": null,
+    "view_top_best_ask": null,
+    "view_snapshot_best_ask": null,
+    "rest_best_ask": null
+  }
+}

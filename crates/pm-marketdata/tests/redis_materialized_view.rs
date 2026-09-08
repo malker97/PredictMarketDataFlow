@@ -1770,6 +1770,7 @@ async fn equal_cutoff_lineage_materializes_and_validates_reference_stale() {
         .unwrap();
     let validator = MirrorValidator::new(
         StaticValidatorRedis(RedisViewPayload {
+            retirement: None,
             top_json: Some(write.top_json),
             snapshot_json: Some(snapshot_json),
             reference_evidence_json: None,
@@ -1954,6 +1955,7 @@ async fn derived_prefix_deadline_survives_heartbeat_and_gates_validator_classifi
     };
     let before = MirrorValidator::new(
         StaticValidatorRedis(RedisViewPayload {
+            retirement: None,
             top_json: Some(heartbeat.top_json.clone()),
             snapshot_json: Some(heartbeat_snapshot_json.clone()),
             reference_evidence_json: None,
@@ -1972,6 +1974,7 @@ async fn derived_prefix_deadline_survives_heartbeat_and_gates_validator_classifi
 
     let at_deadline = MirrorValidator::new(
         StaticValidatorRedis(RedisViewPayload {
+            retirement: None,
             top_json: Some(heartbeat.top_json),
             snapshot_json: Some(heartbeat_snapshot_json),
             reference_evidence_json: None,
@@ -3520,7 +3523,7 @@ async fn optional_real_redis_pipeline_smoke_test() {
         .await
         .is_err());
 
-    let raw_client = redis::Client::open(url).unwrap();
+    let raw_client = redis::Client::open(url.as_str()).unwrap();
     let mut connection = raw_client.get_multiplexed_async_connection().await.unwrap();
     let retained_top: Option<String> = redis::cmd("GET")
         .arg(&top_key)
@@ -3552,6 +3555,18 @@ async fn optional_real_redis_pipeline_smoke_test() {
         })
         .await
         .expect("current producer tombstone succeeds");
+    let retirement_reader =
+        pm_validator::RedisViewReaderClient::new(&url, Duration::from_secs(2)).unwrap();
+    let retired_read = retirement_reader
+        .read_retirement_asset(&asset_id)
+        .await
+        .unwrap();
+    assert!(retired_read.live_keys_absent);
+    assert!(retired_read.lifecycle_pttl_ms > 0);
+    assert_eq!(
+        retired_read.lifecycle_token,
+        Some(format!("{epoch_b}:2:{producer_b}"))
+    );
     let retired_lifecycle_pttl: i64 = redis::cmd("PTTL")
         .arg(&lifecycle_key)
         .query_async(&mut connection)
@@ -3570,6 +3585,13 @@ async fn optional_real_redis_pipeline_smoke_test() {
         ))
         .await
         .expect("same producer re-add clears the tombstone TTL");
+    let readded_read = retirement_reader
+        .read_retirement_asset(&asset_id)
+        .await
+        .unwrap();
+    assert!(!readded_read.live_keys_absent);
+    assert_eq!(readded_read.lifecycle_pttl_ms, -1);
+    assert_ne!(readded_read.lifecycle_token, retired_read.lifecycle_token);
     let readded_lifecycle_pttl: i64 = redis::cmd("PTTL")
         .arg(&lifecycle_key)
         .query_async(&mut connection)

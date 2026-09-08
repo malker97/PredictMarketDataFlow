@@ -100,6 +100,28 @@ class ValidatorAuditTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("validator deployment gate failed", result.stderr)
 
+    def retirement_fixture(self, *, dirty_round=None):
+        rows = [json.loads(line) for line in fixture(dirty_rounds={dirty_round} if dirty_round else set()).splitlines()]
+        witness_path = SCRIPT.parents[2] / "crates/pm-validator/tests/fixtures/catalog-retirement-v1.json"
+        retirement = json.loads(witness_path.read_text())
+        retirement["asset_id"] = "asset-1"
+        retirement["catalog_retirement"]["round_catalog"]["asset_ids"] = ["asset-1"]
+        rows[-2].update(retirement)
+        return rows
+
+    def test_verified_retirement_is_accounted_but_does_not_recover_dirty(self):
+        rows = self.retirement_fixture()
+        result = self.run_audit("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["verdicts"]["RACE_INCONCLUSIVE"], 1)
+        rows = self.retirement_fixture(dirty_round=9)
+        self.assert_fails(self.run_audit("".join(json.dumps(row) + "\n" for row in rows)))
+
+    def test_retirement_reason_without_witness_is_rejected_by_entrypoint(self):
+        rows = self.retirement_fixture()
+        del rows[-2]["catalog_retirement"]
+        self.assert_fails(self.run_audit("".join(json.dumps(row) + "\n" for row in rows)))
+
     def test_good_fixture_passes(self) -> None:
         result = self.run_audit(fixture())
         self.assertEqual(result.returncode, 0, result.stderr)

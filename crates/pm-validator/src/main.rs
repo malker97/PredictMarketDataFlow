@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use pm_validator::retirement::RetirementRoundContext;
 use pm_validator::{
     prove_reference_fork, ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter,
     MirrorValidator, ReconciliationFailureReason, RedisViewReaderClient, ReferenceForkCandidate,
@@ -15,9 +16,9 @@ use pm_validator::{
     ReferenceForkRuntimeErrorCode, ReferenceForkStatus, ReferenceForkTracker,
     ReferenceForkVerification, ReportKind, SummaryReport, ValidationEvent, ValidationInspection,
     ValidatorConfig, DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
-    VIEW_SCHEMA_VERSION,
 };
-use serde::Deserialize;
+#[cfg(test)]
+use pm_validator::{retirement::decode_catalog_observation, VIEW_SCHEMA_VERSION};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, interval_at, Instant, MissedTickBehavior};
@@ -269,24 +270,6 @@ enum CliCommand {
     Help,
 }
 
-#[derive(Deserialize)]
-struct CatalogDocument {
-    schema_version: u8,
-    source: String,
-    published_at_ms: u64,
-    markets: Vec<CatalogMarket>,
-}
-
-#[derive(Deserialize)]
-struct CatalogMarket {
-    outcomes: [CatalogOutcome; 2],
-}
-
-#[derive(Deserialize)]
-struct CatalogOutcome {
-    asset_id: String,
-}
-
 struct CatalogAssetReader {
     source: String,
     redis: RedisViewReaderClient,
@@ -309,18 +292,27 @@ impl CatalogAssetReader {
     }
 
     async fn read_assets(&self) -> Result<Vec<String>, Box<dyn Error>> {
-        let key = format!("pm:v2:catalog:{}", self.source);
-        let json = self
+        Ok(self
             .redis
-            .read_optional_string(&key, "GET catalog")
+            .read_catalog_observation(&self.source, self.publication_freshness_ms)
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{key} is absent")))?;
-        decode_catalog_assets(
-            &self.source,
-            self.publication_freshness_ms,
-            unix_timestamp_ms(),
-            &json,
-        )
+            .asset_ids)
+    }
+
+    async fn read_round(
+        &self,
+    ) -> Result<(Vec<String>, Option<RetirementRoundContext>), Box<dyn Error>> {
+        // Failure to obtain retirement authority never changes catalog membership or hides errors.
+        let identity = self.redis.read_source_identity(&self.source).await.ok();
+        let catalog = self
+            .redis
+            .read_catalog_observation(&self.source, self.publication_freshness_ms)
+            .await?;
+        let assets = catalog.asset_ids.clone();
+        Ok((
+            assets,
+            identity.map(|identity| RetirementRoundContext { identity, catalog }),
+        ))
     }
 }
 
@@ -1044,37 +1036,17 @@ fn proof_failure_terminal_status<'a>(
     status
 }
 
+#[cfg(test)]
 fn decode_catalog_assets(
     source: &str,
     publication_freshness_ms: u64,
     checked_at_ms: u64,
     json: &str,
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    let catalog: CatalogDocument = serde_json::from_str(json)?;
-    if catalog.schema_version != VIEW_SCHEMA_VERSION || catalog.source != source {
-        return Err(format!(
-            "catalog identity mismatch: schema={} source={}",
-            catalog.schema_version, catalog.source
-        )
-        .into());
-    }
-    let age = checked_at_ms.saturating_sub(catalog.published_at_ms);
-    if catalog.published_at_ms > checked_at_ms || age > publication_freshness_ms {
-        return Err(format!("catalog publication timestamp is unusable; age={age} ms").into());
-    }
-    let assets = catalog
-        .markets
-        .into_iter()
-        .flat_map(|market| market.outcomes.into_iter())
-        .map(|outcome| outcome.asset_id)
-        .filter(|asset| !asset.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    if assets.is_empty() {
-        return Err("catalog contained no assets".into());
-    }
-    Ok(assets)
+    Ok(
+        decode_catalog_observation(source, publication_freshness_ms, checked_at_ms, json)?
+            .asset_ids,
+    )
 }
 
 impl Cli {
@@ -1489,6 +1461,11 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let redis = RedisViewReaderClient::new(&cli.redis_url, cli.redis_timeout)?;
+    let redis = if cli.catalog_source.is_some() {
+        redis.with_retirement_evidence()
+    } else {
+        redis
+    };
     let rest = ClobBookReader::new(ClobBookReaderConfig {
         base_url: cli.clob_url,
         request_timeout: cli.rest_timeout,
@@ -1556,9 +1533,11 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
             }
             _ = validation_tick.tick() => {
                 let mut catalog_refresh_succeeded = catalog_reader.is_none();
+                let mut retirement_context = None;
                 if let Some(reader) = catalog_reader.as_mut() {
-                    match reader.read_assets().await {
-                        Ok(assets) => {
+                    match reader.read_round().await {
+                        Ok((assets, context)) => {
+                            retirement_context = context;
                             cli.assets = assets;
                             catalog_refresh_succeeded = true;
                         }
@@ -1576,7 +1555,12 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
                     catalog_refresh_succeeded,
                 );
                 for asset_id in &expected_assets {
-                    let inspection = validator.inspect_asset(asset_id).await;
+                    let mut inspection = validator.inspect_asset(asset_id).await;
+                    if let (Some(reader), Some(context)) = (&catalog_reader, &retirement_context) {
+                        if let Err(error) = reader.redis.inspect_catalog_retirement(context, &mut inspection).await {
+                            eprintln!("pm-validator: retirement evidence unavailable for {asset_id}: {error}");
+                        }
+                    }
                     record_validation(
                         &mut history,
                         &mut jsonl,

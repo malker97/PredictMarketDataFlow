@@ -64,6 +64,7 @@ pub struct MirrorValidator<R, C> {
 
 #[derive(Clone)]
 struct InspectionSources {
+    retirement: Option<crate::retirement::RetirementAssetObservation>,
     view_top: Option<ViewTopDocument>,
     view_snapshot: Option<ViewSnapshotDocument>,
     view_reference_evidence: Option<ReferenceEvidenceDocument>,
@@ -144,6 +145,10 @@ where
             .map(serde_json::from_str)
             .transpose();
         let inspection = InspectionSources {
+            retirement: view_result
+                .as_ref()
+                .ok()
+                .and_then(|view| view.retirement.clone()),
             view_top: view_result
                 .as_ref()
                 .ok()
@@ -198,6 +203,7 @@ where
             hashes: HashComparison::default(),
             diff: BookDiff::default(),
             source_errors: Vec::new(),
+            catalog_retirement: None,
         };
 
         let rest_book = match rest_result {
@@ -771,6 +777,7 @@ fn finish_inspection(
     let reference_locator = reference_locator.ok();
     ValidationInspection {
         outcome: finish(outcome, verdict, elapsed),
+        view_retirement: sources.retirement.clone(),
         view_snapshot_trusted,
         rest_book_trusted,
         view_reference_producer_instance_id: reference_locator

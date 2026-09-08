@@ -7,6 +7,7 @@ mod evidence_io;
 mod model;
 mod reconciliation;
 mod report;
+pub mod retirement;
 mod validator;
 
 pub use clients::{

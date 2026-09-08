@@ -20,13 +20,15 @@ pub fn asset_snapshot_key(asset_id: &str) -> String {
     format!("pm:v2:{{asset:{asset_id}}}:snapshot")
 }
 
-/// Raw result of one atomic two-key Redis read.
+/// Raw result of one atomic per-asset Redis read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisViewPayload {
     pub top_json: Option<String>,
     pub snapshot_json: Option<String>,
     /// Reference evidence read in the same Redis MGET/hash slot as top and snapshot.
     pub reference_evidence_json: Option<String>,
+    /// Process-local same-read lifecycle observation, used only by catalog-mode retirement checks.
+    pub retirement: Option<crate::retirement::RetirementAssetObservation>,
 }
 
 /// Error isolated from redis-rs so fakes do not depend on its error type.
@@ -40,15 +42,16 @@ pub type RedisViewReadFuture<'a> =
 
 /// Injectable, read-only Redis boundary.
 pub trait RedisViewReader: Send + Sync {
-    /// Reads top and snapshot in one MGET. Implementations must not mutate Redis.
+    /// Reads the live keys atomically. Implementations must not mutate Redis.
     fn read_view<'a>(&'a self, asset_id: &'a str) -> RedisViewReadFuture<'a>;
 }
 
-/// Production Redis MGET client with a lazily cached multiplexed connection.
+/// Production Redis reader with a lazily cached multiplexed connection.
 pub struct RedisViewReaderClient {
     client: redis::Client,
     connection: Arc<Mutex<Option<redis::aio::MultiplexedConnection>>>,
     operation_timeout: Duration,
+    capture_retirement: bool,
 }
 
 impl RedisViewReaderClient {
@@ -64,7 +67,15 @@ impl RedisViewReaderClient {
             client,
             connection: Arc::new(Mutex::new(None)),
             operation_timeout,
+            capture_retirement: false,
         })
+    }
+
+    /// Capture a lifecycle fence in the same read as the view, only for catalog validation.
+    #[must_use]
+    pub fn with_retirement_evidence(mut self) -> Self {
+        self.capture_retirement = true;
+        self
     }
 
     async fn connection(&self) -> Result<redis::aio::MultiplexedConnection, RedisReadError> {
@@ -128,6 +139,9 @@ impl RedisViewReaderClient {
     }
 
     async fn read_view_inner(&self, asset_id: &str) -> Result<RedisViewPayload, RedisReadError> {
+        if self.capture_retirement {
+            return self.read_view_with_lifecycle(asset_id).await;
+        }
         let top_key = asset_top_key(asset_id);
         let snapshot_key = asset_snapshot_key(asset_id);
         let reference_evidence_key = crate::evidence_io::asset_reference_evidence_key(asset_id);
@@ -143,6 +157,35 @@ impl RedisViewReaderClient {
             top_json,
             snapshot_json,
             reference_evidence_json,
+            retirement: None,
+        })
+    }
+    pub(crate) async fn read_view_with_lifecycle(
+        &self,
+        asset: &str,
+    ) -> Result<RedisViewPayload, RedisReadError> {
+        // All keys share one hash slot; this Redis 6-compatible Lua program performs reads only.
+        const SCRIPT: &str = "local v=redis.call('MGET',KEYS[1],KEYS[2],KEYS[3],KEYS[4]); return {v[1],v[2],v[3],v[4],redis.call('PTTL',KEYS[4])}";
+        let started_at_ms = crate::retirement::now_ms();
+        let (top_json, snapshot_json, reference_evidence_json, lifecycle_token, lifecycle_pttl_ms):
+            (Option<String>, Option<String>, Option<String>, Option<String>, i64) = self.query_read(
+            redis::cmd("EVAL").arg(SCRIPT).arg(4).arg(asset_top_key(asset))
+                .arg(asset_snapshot_key(asset)).arg(crate::asset_reference_evidence_key(asset))
+                .arg(format!("pm:v2:{{asset:{asset}}}:lifecycle-revision")), "read view and lifecycle").await?;
+        let retirement = Some(crate::retirement::RetirementAssetObservation {
+            lifecycle_token,
+            lifecycle_pttl_ms,
+            live_keys_absent: top_json.is_none()
+                && snapshot_json.is_none()
+                && reference_evidence_json.is_none(),
+            started_at_ms,
+            completed_at_ms: crate::retirement::now_ms(),
+        });
+        Ok(RedisViewPayload {
+            top_json,
+            snapshot_json,
+            reference_evidence_json,
+            retirement,
         })
     }
 }

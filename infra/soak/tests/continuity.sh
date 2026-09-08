@@ -248,6 +248,51 @@ BASE_REFERENCE_FILE="$TEST_TMP/base-reference-fork.jsonl"
 cp "$VALIDATION_FILE" "$BASE_VALIDATION_FILE"
 cp "$REFERENCE_FILE" "$BASE_REFERENCE_FILE"
 
+# A retirement race keeps its original expected row and cannot make coverage pass.
+RETIREMENT_FILE="$TEST_TMP/retirement-validation.jsonl"
+python3 - "$REPO_ROOT" "$BASE_VALIDATION_FILE" "$RETIREMENT_FILE" <<'PYRETIRE'
+import json
+import pathlib
+import sys
+root, source, target = map(pathlib.Path, sys.argv[1:])
+rows = [json.loads(line) for line in source.read_text().splitlines()]
+record = json.loads((root / "crates/pm-validator/tests/fixtures/catalog-retirement-v1.json").read_text())
+offset = rows[0]["checked_at_ms"] - record["checked_at_ms"]
+def adjust(value):
+    if isinstance(value, dict):
+        return {k: v + offset if k.endswith("_at_ms") and type(v) is int else adjust(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [adjust(v) for v in value]
+    return value
+record = adjust(record)
+record["rest_timestamp"] = str(int(record["rest_timestamp"]) + offset)
+record["asset_id"] = "asset-a"
+record["catalog_retirement"]["round_catalog"]["asset_ids"] = ["asset-a"]
+rows[0].update(record)
+rows[1]["counts"].update(exact=0, race_inconclusive=1)
+rows[1]["latest_round"].update(all_catalog_assets_content_comparable=False,
+    all_catalog_assets_content_resolved=False, content_comparable_asset_count=0,
+    content_exact_asset_count=0, content_resolved_asset_count=0,
+    non_comparable_asset_ids=["asset-a"])
+rows[1]["soak"]["pass"] = False
+target.write_text("".join(json.dumps(row) + "\n" for row in rows))
+PYRETIRE
+run_verdict SOAK_VALIDATION_FILE="$RETIREMENT_FILE"
+assert_lacks_reason malformed_or_unknown_jsonl_record
+grep -q '^RESULT: REVIEW' "$VERDICT_FILE"
+grep -q 'RACE_INCONCLUSIVE=1  UNAVAILABLE=0' "$VERDICT_FILE"
+INVALID_RETIREMENT_FILE="$TEST_TMP/invalid-retirement-validation.jsonl"
+jq -c 'if .record_type == "validation" then
+    .catalog_retirement.second.lifecycle_token = "3:8:producer-1" else . end' \
+    "$RETIREMENT_FILE" > "$INVALID_RETIREMENT_FILE"
+run_verdict SOAK_VALIDATION_FILE="$INVALID_RETIREMENT_FILE"
+assert_has_reason malformed_or_unknown_jsonl_record
+jq -c 'if .record_type == "summary" then
+    .latest_round.expected_asset_ids = ["other"] else . end' \
+    "$RETIREMENT_FILE" > "$INVALID_RETIREMENT_FILE"
+run_verdict SOAK_VALIDATION_FILE="$INVALID_RETIREMENT_FILE"
+assert_has_reason malformed_or_unknown_jsonl_record
+
 REFERENCE_EVIDENCE_DIR="$TEST_TMP/reference-evidence"
 REFERENCE_RAW_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl"
 REFERENCE_INDEX_FILE="$REFERENCE_EVIDENCE_DIR/crypto-hourly.jsonl.index.jsonl"

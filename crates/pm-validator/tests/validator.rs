@@ -143,6 +143,7 @@ fn synced_view(book: &OrderBookResponse, published_at_ms: u64) -> RedisViewPaylo
             .and_then(|value| Price::from_scaled(value).ok())
     });
     RedisViewPayload {
+        retirement: None,
         top_json: Some(
             json!({
                 "schema_version": VIEW_SCHEMA_VERSION,
@@ -355,6 +356,32 @@ async fn injected_exact_requires_full_depth_top_and_three_way_hash_agreement() {
         Some(book.hash.as_str())
     );
     assert_eq!(outcome.hashes.all_three_match, Some(true));
+}
+
+#[tokio::test]
+async fn original_atomic_retirement_capture_survives_inspection_but_not_reference_serialization() {
+    let book = signed_book(10_000, "9");
+    let capture = pm_validator::retirement::RetirementAssetObservation {
+        lifecycle_token: Some("1:7:producer".into()),
+        lifecycle_pttl_ms: 1_000,
+        live_keys_absent: true,
+        started_at_ms: 10_100,
+        completed_at_ms: 10_100,
+    };
+    let view = RedisViewPayload {
+        top_json: None,
+        snapshot_json: None,
+        reference_evidence_json: None,
+        retirement: Some(capture.clone()),
+    };
+    let inspection = validator(Ok(view), Ok(book), 1_000, 200)
+        .inspect_asset_at(ASSET, 10_100)
+        .await;
+    assert_eq!(inspection.outcome.verdict, Verdict::Unavailable);
+    assert_eq!(inspection.view_retirement, Some(capture));
+    let encoded = serde_json::to_value(&inspection).unwrap();
+    assert!(encoded.get("view_retirement").is_none());
+    assert!(encoded["outcome"].get("catalog_retirement").is_none());
 }
 
 #[tokio::test]

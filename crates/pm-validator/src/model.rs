@@ -199,12 +199,18 @@ pub struct ValidationOutcome {
     pub hashes: HashComparison,
     pub diff: BookDiff,
     pub source_errors: Vec<SourceError>,
+    /// Verified catalog retirement racing this round; never authorizes book content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_retirement: Option<crate::retirement::CatalogRetirementWitness>,
 }
 
 /// One validator result plus the exact successfully decoded source documents used for it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ValidationInspection {
     pub outcome: ValidationOutcome,
+    /// Ephemeral same-read lifecycle capture; only a verified witness enters serialized reports.
+    #[serde(skip)]
+    pub view_retirement: Option<crate::retirement::RetirementAssetObservation>,
     /// True only after the decoded top/snapshot pair passes every validator invariant.
     #[serde(default)]
     pub view_snapshot_trusted: bool,
