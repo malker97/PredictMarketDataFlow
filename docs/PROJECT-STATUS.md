@@ -1,8 +1,10 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。最后更新：2026-09-08 21:02 UTC。当前canary已失败，正式24h未启动；新增证明链缺口已取到真实录制，不能等待旧失败转PASS。见HANDOFF和T3.5o。
+> 活文档。最后更新：2026-09-09 13:37 UTC。AWS原MD已正常30h轮转，validator在排空既有候选；当前批次仍失败，正式24h未启动。见HANDOFF和T3.5p；proof缺口与修复输入见T3.5o。
 
 ## 0. 当前维护状态（2026-09-08）
+
+2026-09-09新增：[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)核验AWS epoch3 flush/closed→epoch4接管；源版本仍4d1ec60、Redis/dashboard未重启。AWS原validator进入30h软限时排空，2PENDING；VM原validator1PENDING，原MD16:10:08轮转仍待验。尚无FINAL/SEALED整体完成结论。观测只追踪原批次收尾，不能把自然重启或后继run当正式24h起跑。以下20:57核验保留为历史。
 
 **最新：VM8ab18cf、AWS4d1ec60当前3个候选均UNRESOLVED（2个缺原始locator，AWS另1个经过722次预检后12h超时，扫描0）。正式24h起跑条件未满足；20:57末轮内容覆盖VM18/24、AWS21/24。498项测试通过不能替代实盘严格验收。每小时heartbeat仅观察失败证据/自然收尾；用户已授权修复验收后直接启动，无需重复确认。详见HANDOFF、T3.5n和[T3.5o](tasks/T3.5o-formal-window-readiness.md)。以下为历史记录。**
 

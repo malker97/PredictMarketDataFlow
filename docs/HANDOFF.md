@@ -1,4 +1,12 @@
-# 当前交接 — 2026-09-08 21:02 UTC
+# 当前交接 — 2026-09-09 13:37 UTC
+
+**AWS原批次行情进程已正常30h轮转；两机validator尚未全部收尾，正式24h未启动。** AWS旧MD1148725在13:24:59收到runtime-limit SIGTERM，writers flush后epoch3正常closed（26422434617B/25文件），随后shutdown_complete；13:25:09 systemd启动同4d1ec60新MD1167914/inv77aab9a7df36427b963eeeeb5d2b370c，epoch4/run8471daa629f846b54e0892a116ca317e于13:25:10开始录制。manifest SHA、全部文件清单/size及新writer FD已核验；未重算26.4GB全部payload SHA，不宣称独立proof成功。
+
+AWS validator1149000/原run1788852396527-1149000在13:26:36进入既有soft-run-limit排空，仍有2个PENDING（candidate52/54，原producer/root有效，awaiting_retired_evidence）；因此没有FINAL/SEALED，不得强停或将未归档标完成。该模式继续写raw、停止新candidate准入；后续DRIFT数可超过candidate数。VM MD1228539仍等16:10:08原30h边界，validator1228845/原run1788862391329-1228845新增candidate35仍PENDING（null locator、convergence_not_fresh_exact）。按既有12h配置，3个候选的期限均在2026-09-10T01:05:37–43Z附近；软时限不是硬30h/42h退出承诺。
+
+仅经核验后更新AWS监控MD身份，原baseline保存在`successor-rollout/monitor/20260909T132812Z/monitor-baselines-before.json`；原失败validator run保持，明确不构成跨MD连续正式窗口。新baseline双机复核在`20260909T133711Z/`。只需完成这两个原MD及两个原validator批次的自然关闭/归档保护，不无限追随后继批次。工作卡[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)记录完成项与待办；核心proof修复仍见T3.5o，未实施。
+
+以下2026-09-08状态是此前核验记录。
 
 **用户再次授权满足条件即可直接启用；当前条件仍不满足。** 20:57最新核验：VM1candidate/1UNRESOLVED，AWS2candidate/2UNRESOLVED，成功proof0；末轮VM18/24、AWS21/24。AWS原候选1在20:51:37.279Z以`proof_pending_deadline_exceeded`终止，最后原因为`awaiting_retired_evidence`，722次worker完成/重试、扫描0。
 
