@@ -1,4 +1,6 @@
-# 当前交接 — 2026-09-09 13:37 UTC
+# 当前交接 — 2026-09-09 15:36 UTC
+
+后继AWS MD1167914发现并记录一次长恢复停滞：ETH12PM ET Down资产891647...33747连续21次VIEW_DIRTY，从15:26:07首次Dirty到15:36:37首次恢复采样约10.5min。SnapshotRollback拒绝落后1–2ms的恢复快照，重试7轮后退避300000ms；后续已Synced/contentEXACT/hash一致，verdict因exchange年龄仍VIEW_STALE。未重启或改guard，原始记录保留；这是后继健康事件，不撤销已完成的原AWS MD关闭，也不扩展收尾范围。详情及采样限制见[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)。VM原MD16:10:08轮转仍待验，两机原validator尚有3个PENDING，未FINAL/SEALED；正式24h未启动。
 
 **AWS原批次行情进程已正常30h轮转；两机validator尚未全部收尾，正式24h未启动。** AWS旧MD1148725在13:24:59收到runtime-limit SIGTERM，writers flush后epoch3正常closed（26422434617B/25文件），随后shutdown_complete；13:25:09 systemd启动同4d1ec60新MD1167914/inv77aab9a7df36427b963eeeeb5d2b370c，epoch4/run8471daa629f846b54e0892a116ca317e于13:25:10开始录制。manifest SHA、全部文件清单/size及新writer FD已核验；未重算26.4GB全部payload SHA，不宣称独立proof成功。
 
