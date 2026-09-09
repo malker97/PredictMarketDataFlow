@@ -1,6 +1,6 @@
-# 当前交接 — 2026-09-09 19:33 UTC
+# 当前交接 — 2026-09-09 20:32 UTC
 
-**AWS出现新的双资产恢复停滞，正式24h仍未启动。** 当前catalog的ETH 5PM ET Up/Down在19:00:06–07Z首次被判Dirty；19:32:36–37Z已各连续66次VIEW_DIRTY，采样跨度约32.5min。19:32:53独立comparison仍Dirty/NOT_COMPARABLE、snapshot不可信，REST自身hash合格、source_errors为空。恢复快照落后当前watermark 2ms/4ms，journal记录第12轮耗尽及300000ms退避；市场22:00Z结束，仍在catalog。不能将health中重置后的短`longest_dirty_ms`当成已经恢复。证据在`successor-rollout/monitor/20260909T193038Z/`；未重放完整输入，不推断新的根因，也未改guard/backoff或重启。
+**AWS先前的双资产长Dirty已自行恢复，正式24h仍未启动。** ETH 5PM ET Up/Down最后各累计81次连续VIEW_DIRTY；原始记录首次恢复为19:40:37.223Z/19:40:36.673Z，均Synced/contentEXACT/hash一致，因exchange年龄仍为VIEW_STALE。首次Dirty至首次恢复采样约40.5min。20:30单点Up为RACE、Down为EXACT，20:32两份独立comparison均内容EXACT但VIEW_STALE，不能改写成持续新鲜EXACT或整段历史通过。证据在`successor-rollout/monitor/20260909T203042Z/`，从上次固定inode偏移读取9.36MB区间、保留252条目标原始行及SHA，定位恢复边界；不是完整原run或逐毫秒审计。未改guard/backoff或重启，先前66次Dirty、SnapshotRollback及5分钟退避证据仍在`193038Z/`。
 
 两原validator仍为PERIODIC：VM9候选/1PENDING/8UNRESOLVED，AWS12候选/2PENDING/10UNRESOLVED，成功proof0；VM c40最近进度记录240次worker完成仅是同类重试刷新。两个原MD关闭保持完成，剩余仍仅两原validator的FINAL/SEALED/归档保护。VM retention的单次proc hash读取失败已核实为oneshot成功退出导致PID消失，live/release SHA未变；两机storage完成码0，root/data分别38/65%、52/74%。核心proof修复仍未实施。
 
