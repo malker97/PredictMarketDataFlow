@@ -1,4 +1,10 @@
-# 当前交接 — 2026-09-09 16:38 UTC
+# 当前交接 — 2026-09-09 19:33 UTC
+
+**AWS出现新的双资产恢复停滞，正式24h仍未启动。** 当前catalog的ETH 5PM ET Up/Down在19:00:06–07Z首次被判Dirty；19:32:36–37Z已各连续66次VIEW_DIRTY，采样跨度约32.5min。19:32:53独立comparison仍Dirty/NOT_COMPARABLE、snapshot不可信，REST自身hash合格、source_errors为空。恢复快照落后当前watermark 2ms/4ms，journal记录第12轮耗尽及300000ms退避；市场22:00Z结束，仍在catalog。不能将health中重置后的短`longest_dirty_ms`当成已经恢复。证据在`successor-rollout/monitor/20260909T193038Z/`；未重放完整输入，不推断新的根因，也未改guard/backoff或重启。
+
+两原validator仍为PERIODIC：VM9候选/1PENDING/8UNRESOLVED，AWS12候选/2PENDING/10UNRESOLVED，成功proof0；VM c40最近进度记录240次worker完成仅是同类重试刷新。两个原MD关闭保持完成，剩余仍仅两原validator的FINAL/SEALED/归档保护。VM retention的单次proc hash读取失败已核实为oneshot成功退出导致PID消失，live/release SHA未变；两机storage完成码0，root/data分别38/65%、52/74%。核心proof修复仍未实施。
+
+以下16:38状态为此前关闭/回收核验记录。
 
 **两个原MD的正常30h轮转均已核验；两个原validator仍在排空3个既有PENDING，未FINAL/SEALED，正式24h未启动。** VM旧MD1228539在16:10:08.798Z到runtime limit，16:10:10.686Z writers flush、epoch7正常closed（29787347047B/28文件）及shutdown_complete；同8ab版本新MD1245346/inv91a7a78422eb410fb40ba9527ccffb95、epoch8/run62869094205e5239884c00c4fb0861b3在16:10:20开始。核验manifest SHA、文件清单/size、新writer FD，未重算29.8GB全部payload hash。
 
