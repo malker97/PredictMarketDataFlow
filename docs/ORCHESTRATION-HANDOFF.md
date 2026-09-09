@@ -4,6 +4,8 @@
 
 ## 当前队列（2026-09-08 修复复测）
 
+2026-09-09 16:38UTC：两个原MD正常轮转/录制关闭均已验证；VM容量上限另自动回收22.88GB旧closed录制，保护项保留。只剩两个原validator自然排空3PENDING→FINAL/SEALED/归档保护待验；不无限追随后继MD。最新身份与固定批次在HANDOFF/T3.5p及STATUS.cohort_closeout，核心proof修复和正式24h均未完成。以下为历史阶段。
+
 2026-09-09 13:37UTC更新：以HANDOFF/T3.5p为准。AWS旧MD已完成正常30h flush/epoch3关闭并自动起同版本epoch4，监控身份经过验证才更新；原AWSvalidator仍在soft-limit排空2个PENDING。VM原MD16:10:08边界待验，原validator有1PENDING。继续原批次自然FINAL/SEALED/保护收尾，不能强停以赶30h，也不无限等待后继批次。正式24h仍未启动，核心proof缺口尚未修复。下段为此前核验。
 
 最新以HANDOFF/T3.5o为准：VM8ab18cf canary已失败，两机当前3个candidate均UNRESOLVED；正式24h尚未启动。已取到VM复合恢复后的reference Barrier原始证据，并确认旧root被替换后缺少归档入口的代码路径。用户再次授权无问题即可启用；修复/验证后直接新建完整窗口，禁止重复问许可或重置失败取得PASS。现有heartbeat polymarket-24h每小时只读观察自然收尾，禁止创建重复任务。下段描述的是此前4d/aacc失败及当时尚无heartbeat的历史阶段。

@@ -1,4 +1,12 @@
-# 当前交接 — 2026-09-09 15:36 UTC
+# 当前交接 — 2026-09-09 16:38 UTC
+
+**两个原MD的正常30h轮转均已核验；两个原validator仍在排空3个既有PENDING，未FINAL/SEALED，正式24h未启动。** VM旧MD1228539在16:10:08.798Z到runtime limit，16:10:10.686Z writers flush、epoch7正常closed（29787347047B/28文件）及shutdown_complete；同8ab版本新MD1245346/inv91a7a78422eb410fb40ba9527ccffb95、epoch8/run62869094205e5239884c00c4fb0861b3在16:10:20开始。核验manifest SHA、文件清单/size、新writer FD，未重算29.8GB全部payload hash。
+
+VM随后因既有closed录制容量上限`max_bytes`自动删除已关闭67.18h/37.14h的epoch1/2，共22878118752B，水位74%→63%，native失败0。`disk_pressure_triggered=false`，不能称为75%水位触发；活动epoch8、近期epoch7及3份failed-validator PIN/SEALED仍保留。回执、生命周期/清理日志、前后基线在`successor-rollout/monitor/20260909T162810Z/`，新基线双机确认在`163835Z/`。
+
+VM原validator1228845/run1788862391329-1228845在16:13:14.017Z进入软限时排空，仍candidate40 PENDING；AWS原validator1149000/run1788852396527-1149000仍candidate52/54 PENDING，均awaiting_retired_evidence。派生期限分别9月10日02:00:43Z、01:05:37Z附近，实际FINAL仍需原始记录确认。下一步只等这两个原run自然FINAL/SEALED并保护归档，不等待两机后继MD再跑30h。详情[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)；核心proof修复仍未实施。
+
+以下为此前观察记录。
 
 后继AWS MD1167914发现并记录一次长恢复停滞：ETH12PM ET Down资产891647...33747连续21次VIEW_DIRTY，从15:26:07首次Dirty到15:36:37首次恢复采样约10.5min。SnapshotRollback拒绝落后1–2ms的恢复快照，重试7轮后退避300000ms；后续已Synced/contentEXACT/hash一致，verdict因exchange年龄仍VIEW_STALE。未重启或改guard，原始记录保留；这是后继健康事件，不撤销已完成的原AWS MD关闭，也不扩展收尾范围。详情及采样限制见[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)。VM原MD16:10:08轮转仍待验，两机原validator尚有3个PENDING，未FINAL/SEALED；正式24h未启动。
 

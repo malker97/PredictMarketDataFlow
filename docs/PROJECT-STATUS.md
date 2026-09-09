@@ -1,6 +1,6 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。最后更新：2026-09-09 13:37 UTC。AWS原MD已正常30h轮转，validator在排空既有候选；当前批次仍失败，正式24h未启动。见HANDOFF和T3.5p；proof缺口与修复输入见T3.5o。
+> 活文档。最后更新：2026-09-09 16:38 UTC。两个原MD均已正常30h轮转，两个原validator仍在排空3个PENDING，未FINAL/SEALED；当前批次失败，正式24h未启动。见HANDOFF和T3.5p；核心proof修复仍未实施，输入见T3.5o。
 
 ## 0. 当前维护状态（2026-09-08）
 
