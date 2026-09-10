@@ -1,4 +1,19 @@
-# 当前交接 — 2026-09-10 01:42 UTC
+# 当前交接 — 2026-09-10 02:38 UTC
+
+**两个原MD和两个原validator的自然关闭、归档核验及失败证据保护全部完成；旧窗口失败，正式24h仍未启动。** VM原run1788862391329-1228845在02:00:43.467Z写两份FINAL，原生archive hook生成`run-vm-1789005673612427314-5ff25f3e`；完整329373004B payload与远端稳定SHA相符，120284条检查/4776轮/7164份summary及9个唯一候选终态全量一致。VM归档已加0444 PIN；AWS此前已完成的归档PIN/SEALED在02:38再次只读核对未变。
+
+| 原批次 | 最终候选结果 | 历史DRIFT / Dirty | 末轮内容解决 |
+|---|---|---|---|
+| VM1788862391329-1228845 | 9UNRESOLVED / 0proof | 11 / 2678 | 20/24 |
+| AWS1788852396527-1149000 | 12UNRESOLVED / 0proof | 16 / 1995 | 18/24 |
+
+VM最后c40在02:00:43.375Z以proof_pending_deadline_exceeded终止，722次worker完成/重试失败、0扫描，last_reason=awaiting_retired_evidence。现有native raw gate仍在旧round208的mismatch返回1；AWS仍因旧round56持续Dirty返回1。SEALED complete及日志一致性通过只表示正常收尾和记录完整，不能视为严格数据门禁通过。原失败记录未删除、重分类或与后继拼接。
+
+VM证据`successor-rollout/monitor/20260910T023350Z/`包含完整副本、SHA、全量审计、unit journal和PIN回读；AWS在`013352Z/`。VM新validator1250548/inve707a9b960d840ff9e074380d1332810、run1789005674007-1250548于02:01:14.007Z启动；后继仅作健康观察，新零候选不是proof覆盖。新观测baseline确认在`023822Z/`，两机四bin/WS/Redis/storage正常。已有75%清理及native轮转继续；本次Codex旧批次收尾观察结束，不再等后继另一个30h。
+
+核心缺口仍未实现：复合REST+WS恢复的可验证proof根、旧root被替换后的归档入口。下一步仍是[T3.5o](tasks/T3.5o-formal-window-readiness.md)的实际修复与验证，之后受控VM→AWS canary通过，再建立真实全新START/RUN/proof、跑满86400秒。用户已授权条件满足后启动，无需重复问许可；当前不满足，不能宣称整项修复或24h验收完成。关闭记录见[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)。
+
+# 此前交接 — 2026-09-10 01:42 UTC
 
 **AWS原validator的FINAL、自动归档和PIN保护均已核验完成；只剩VM原validator收尾，正式24h仍未启动。** AWS原run1788852396527-1149000在01:05:37.279Z/01:05:37.280Z分别写raw/reference FINAL；原生退出后，同步archive hook在01:05:47生成`run-aws-1789002347607870698-276dfabe`。SEALED标记complete仅指文件正常结束，不代表验收通过。
 
