@@ -1,4 +1,14 @@
-# 当前交接 — 2026-09-09 20:32 UTC
+# 当前交接 — 2026-09-10 01:42 UTC
+
+**AWS原validator的FINAL、自动归档和PIN保护均已核验完成；只剩VM原validator收尾，正式24h仍未启动。** AWS原run1788852396527-1149000在01:05:37.279Z/01:05:37.280Z分别写raw/reference FINAL；原生退出后，同步archive hook在01:05:47生成`run-aws-1789002347607870698-276dfabe`。SEALED标记complete仅指文件正常结束，不代表验收通过。
+
+完整338458387B raw和7604179B reference已复制并与远端稳定SHA匹配；全量125748条检查、4999轮、唯一event/候选终态及summary绑定无结构差异。最终12候选全部UNRESOLVED、0reconciled，c52/c54在01:05:37.139Z/.279Z以proof_pending_deadline_exceeded终止，最后原因为awaiting_retired_evidence，各722次worker完成、0扫描。历史DRIFT16、VIEW_DIRTY1995、末轮18/24内容解决；现有native raw gate仍因旧round56持续Dirty返回1，未改写失败。
+
+归档已在原生pool锁内复核后加入0444 PIN，SEALED及payload未改；本地完整压缩副本SHA为be04a325275cb1d74213b71ed27cd4bd9950a8634b4fb835b64775233d15c336。证据在`successor-rollout/monitor/20260910T013352Z/`，包含完整副本、逐文件SHA、流式审计、原始unit journal和PIN记录。AWS后继validator1175319/inv2c4eca21c5a34e6491c8880a725c07d5、run1789002347739-1175319在01:05:47启动；其已知null-locator候选属于新run，不加入旧12候选，不再要求后继另跑30h。仅完成归档核验后更新健康观测baseline，旧baseline完整保留。
+
+VM原validator1228845/run1788862391329-1228845仍1PENDING/8UNRESOLVED，开放c40的既有12h派生期限为02:00:43.328Z，须等实际FINAL/SEALED而不强停。两原MD关闭保持完成；核心复合恢复proof及旧root保存两处缺口仍未修复。见[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)。
+
+# 此前交接 — 2026-09-09 20:32 UTC
 
 **AWS先前的双资产长Dirty已自行恢复，正式24h仍未启动。** ETH 5PM ET Up/Down最后各累计81次连续VIEW_DIRTY；原始记录首次恢复为19:40:37.223Z/19:40:36.673Z，均Synced/contentEXACT/hash一致，因exchange年龄仍为VIEW_STALE。首次Dirty至首次恢复采样约40.5min。20:30单点Up为RACE、Down为EXACT，20:32两份独立comparison均内容EXACT但VIEW_STALE，不能改写成持续新鲜EXACT或整段历史通过。证据在`successor-rollout/monitor/20260909T203042Z/`，从上次固定inode偏移读取9.36MB区间、保留252条目标原始行及SHA，定位恢复边界；不是完整原run或逐毫秒审计。未改guard/backoff或重启，先前66次Dirty、SnapshotRollback及5分钟退避证据仍在`193038Z/`。
 
