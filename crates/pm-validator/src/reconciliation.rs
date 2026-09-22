@@ -14,6 +14,7 @@ use pm_core::types::rest::OrderBookResponse;
 use pm_orderbook::{generate_orderbook_summary_hash, OrderBook, SyncState};
 use serde::{Deserialize, Serialize};
 
+use crate::cancellation::ProofCancellation;
 use crate::model::{
     ExpiredAuthorizedPrefixWitness, ReferenceForkChainWitness, ReferenceForkClassification,
     ReferenceForkEvidenceManifest, ReferenceForkProof, ReferenceForkReplayCandidateState,
@@ -414,6 +415,7 @@ pub struct ReferenceForkPreflightInput<'a> {
 /// Stable fail-closed reason codes.  A caller may persist `code()` values in append-only JSONL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReconciliationFailureReason {
+    ShutdownRequested,
     MissingEvidence,
     AwaitingRetiredEvidence,
     RetiredEvidenceInvalid,
@@ -465,6 +467,7 @@ impl ReconciliationFailureReason {
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
+            Self::ShutdownRequested => "validator_stopped_before_proof_completed",
             Self::MissingEvidence => "missing_evidence",
             Self::AwaitingRetiredEvidence => "awaiting_retired_evidence",
             Self::RetiredEvidenceInvalid => "retired_evidence_invalid",
@@ -623,7 +626,16 @@ pub fn preflight_reference_fork(
 /// Independently verifies one retrospective upstream-reference-fork candidate.
 #[must_use]
 pub fn verify_reference_fork(input: &ReferenceForkVerificationInput) -> ReferenceForkVerification {
-    match verify_reference_fork_inner(input) {
+    verify_reference_fork_cancellable(input, &ProofCancellation::default())
+}
+
+/// Cooperatively verifies a proof, returning unresolved if explicit stop is observed.
+/// Callers running this on a blocking task must still join that task before exiting.
+pub fn verify_reference_fork_cancellable(
+    input: &ReferenceForkVerificationInput,
+    stop: &ProofCancellation,
+) -> ReferenceForkVerification {
+    match verify_reference_fork_inner(input, stop) {
         Ok(proof) => ReferenceForkVerification::Reconciled(Box::new(proof)),
         Err(reason) => ReferenceForkVerification::unresolved(reason),
     }
@@ -631,7 +643,9 @@ pub fn verify_reference_fork(input: &ReferenceForkVerificationInput) -> Referenc
 
 fn verify_reference_fork_inner(
     input: &ReferenceForkVerificationInput,
+    stop: &ProofCancellation,
 ) -> Result<ReferenceForkProof, ReconciliationFailureReason> {
+    check_verification_stop(stop)?;
     let gate_first = input
         .gate_first
         .as_ref()
@@ -665,9 +679,9 @@ fn verify_reference_fork_inner(
     validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
     validate_evidence_gate_time(evidence, gate_second, proof_end_ms)?;
     validate_stable_prefixes(&input.scan)?;
-    let raw = validate_raw_evidence(&input.scan, evidence, lineage)?;
-    let journal = validate_journal(&input.scan, evidence, lineage)?;
-    validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage)?;
+    let raw = validate_raw_evidence(&input.scan, evidence, lineage, stop)?;
+    let journal = validate_journal(&input.scan, evidence, lineage, stop)?;
+    validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage, stop)?;
     validate_candidate_input(&input.observation)?;
     validate_candidate_classification_input(&input.observation)?;
     validate_convergence_input(
@@ -676,7 +690,7 @@ fn verify_reference_fork_inner(
         evidence.view_version,
     )?;
 
-    let replay = replay_lineage(raw, &journal, evidence, lineage, input)?;
+    let replay = replay_lineage(raw, &journal, evidence, lineage, input, stop)?;
     let tail_is_ws_book_mutation = journal.last().is_some_and(|record| {
         record.source == ReferenceMutationSource::WsBook
             && record.disposition == ReferenceDisposition::VerifiedMutation
@@ -730,6 +744,7 @@ fn verify_reference_fork_inner(
         journal_retained_target_records: input.scan.journal_coverage.retained_target_records,
     };
 
+    check_verification_stop(stop)?;
     Ok(ReferenceForkProof {
         classification,
         producer_instance_id: evidence.producer_instance_id.clone(),
@@ -762,6 +777,14 @@ fn verify_reference_fork_inner(
         convergence_rest_book: input.convergence.rest_book.clone(),
         evidence_manifest,
     })
+}
+
+fn check_verification_stop(stop: &ProofCancellation) -> Result<(), ReconciliationFailureReason> {
+    if stop.is_requested() {
+        Err(ReconciliationFailureReason::ShutdownRequested)
+    } else {
+        Ok(())
+    }
 }
 
 fn build_reference_fork_classification(
@@ -1354,6 +1377,7 @@ fn validate_raw_evidence(
     scan: &ReferenceEvidenceScan,
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
+    stop: &ProofCancellation,
 ) -> Result<BTreeMap<u64, DecodedRawRecord>, ReconciliationFailureReason> {
     let coverage = &scan.raw_index_coverage;
     if scan.epoch_scoped
@@ -1381,17 +1405,18 @@ fn validate_raw_evidence(
     {
         return Err(ReconciliationFailureReason::RawIndexInvalid);
     }
-    let physical = scan
-        .raw_records
-        .iter()
-        .map(|record| ((record.segment, record.line), record))
-        .collect::<BTreeMap<_, _>>();
+    let mut physical = BTreeMap::new();
+    for record in &scan.raw_records {
+        check_verification_stop(stop)?;
+        physical.insert((record.segment, record.line), record);
+    }
     if physical.len() != scan.raw_records.len() {
         return Err(ReconciliationFailureReason::RawIndexInvalid);
     }
     let mut result = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
     for index in &scan.raw_index {
+        check_verification_stop(stop)?;
         if index.schema_version != EVIDENCE_SCHEMA_VERSION
             || index.run_id != evidence.producer_instance_id
             || index.raw_record_id == 0
@@ -1485,6 +1510,7 @@ fn validate_journal<'a>(
     scan: &'a ReferenceEvidenceScan,
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
+    stop: &ProofCancellation,
 ) -> Result<Vec<&'a ReferenceJournalRecord>, ReconciliationFailureReason> {
     let coverage = &scan.journal_coverage;
     if coverage.schema_version != EVIDENCE_SCHEMA_VERSION
@@ -1503,6 +1529,7 @@ fn validate_journal<'a>(
     }
     let mut seen_sequences = BTreeSet::new();
     for record in &scan.journal {
+        check_verification_stop(stop)?;
         if record.schema_version != EVIDENCE_SCHEMA_VERSION {
             return Err(ReconciliationFailureReason::UnsupportedSchema);
         }
@@ -1541,6 +1568,7 @@ fn validate_journal<'a>(
         lineage.root_state.recovery_revision,
     );
     for (ordinal, record) in target.iter().enumerate() {
+        check_verification_stop(stop)?;
         if record.condition_id != evidence.condition_id {
             return Err(ReconciliationFailureReason::AssetIdentityMismatch);
         }
@@ -1618,34 +1646,36 @@ fn validate_raw_to_journal_completeness(
     target_journal: &[&ReferenceJournalRecord],
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
+    stop: &ProofCancellation,
 ) -> Result<(), ReconciliationFailureReason> {
-    let mapped = target_journal
-        .iter()
-        .filter_map(|record| match record.context.as_ref() {
-            Some(ReferenceCausalContext::Ws(context)) => Some(RawTargetEvent {
+    let mut mapped = BTreeSet::new();
+    for record in target_journal {
+        check_verification_stop(stop)?;
+        if let Some(ReferenceCausalContext::Ws(context)) = record.context.as_ref() {
+            mapped.insert(RawTargetEvent {
                 raw_record_id: context.raw.raw_record_id,
                 event_ordinal: context.event_ordinal,
-            }),
-            Some(ReferenceCausalContext::Rest(_)) | None => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let target_events = scan
-        .target_raw_events
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    if target_events.len() != scan.target_raw_events.len()
-        || scan.target_raw_events.iter().any(|event| {
-            event.raw_record_id < lineage.root_raw_id || event.raw_record_id > lineage.max_raw_id
-        })
-        || target_events != mapped
-    {
+            });
+        }
+    }
+    let mut target_events = BTreeSet::new();
+    for event in &scan.target_raw_events {
+        check_verification_stop(stop)?;
+        if event.raw_record_id < lineage.root_raw_id
+            || event.raw_record_id > lineage.max_raw_id
+            || !target_events.insert(*event)
+        {
+            return Err(ReconciliationFailureReason::RawEventUnjournaled);
+        }
+    }
+    if target_events != mapped {
         return Err(ReconciliationFailureReason::RawEventUnjournaled);
     }
     // Every retained target raw payload is re-decoded as a defense in depth against an adapter
     // that emitted the wrong target identity. Payloads unrelated to this asset are streamed and
     // discarded by the adapter.
     for raw in &scan.raw_records {
+        check_verification_stop(stop)?;
         let Some(index) = scan
             .raw_index
             .iter()
@@ -1664,6 +1694,7 @@ fn validate_raw_to_journal_completeness(
         let frame: MarketEventFrame = serde_json::from_value(line.payload)
             .map_err(|_| ReconciliationFailureReason::RawIndexInvalid)?;
         for (ordinal, event) in frame_events(&frame).into_iter().enumerate() {
+            check_verification_stop(stop)?;
             if event_requires_target_journal(event, &evidence.asset_id, &evidence.condition_id)
                 && !target_events.contains(&RawTargetEvent {
                     raw_record_id: index.raw_record_id,
@@ -1715,10 +1746,12 @@ fn replay_lineage(
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
     input: &ReferenceForkVerificationInput,
+    stop: &ProofCancellation,
 ) -> Result<ReplayResult, ReconciliationFailureReason> {
     let root = journal
         .first()
         .ok_or(ReconciliationFailureReason::ReplayFailed)?;
+    check_verification_stop(stop)?;
     let mut book = replay_root(root, &raw, evidence)?;
     if !state_matches_book(&root.after, &book) {
         return Err(ReconciliationFailureReason::ReplayRootStateMismatch);
@@ -1737,6 +1770,7 @@ fn replay_lineage(
     )?;
     let mut tail_causal_seq = root.causal_seq;
     for record in journal.iter().skip(1) {
+        check_verification_stop(stop)?;
         if !state_matches_book(&record.before, &book) {
             return Err(ReconciliationFailureReason::ReplayTransitionBeforeMismatch);
         }

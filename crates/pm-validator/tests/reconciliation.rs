@@ -688,6 +688,22 @@ fn independently_replays_upstream_fork_and_higher_exact_convergence() {
 }
 
 #[test]
+fn explicit_stop_keeps_completed_proof_and_refuses_a_cancelled_replay() {
+    let input = fixture(false);
+    let stop = pm_validator::ProofCancellation::default();
+    let complete = pm_validator::verify_reference_fork_cancellable(&input, &stop);
+    assert!(matches!(complete, ReferenceForkVerification::Reconciled(_)));
+    stop.request_stop();
+    let worker =
+        std::thread::spawn(move || pm_validator::verify_reference_fork_cancellable(&input, &stop));
+    assert!(
+        matches!(worker.join().unwrap(), ReferenceForkVerification::Unresolved { reasons }
+        if reasons == std::collections::BTreeSet::from([ReconciliationFailureReason::ShutdownRequested]))
+    );
+    assert!(matches!(complete, ReferenceForkVerification::Reconciled(_)));
+}
+
+#[test]
 fn retired_proof_replays_ws_book_mutation_with_inherited_metadata() {
     let mut input = fixture(false);
     let mut payload = serde_json::to_value(&input.convergence.rest_book).unwrap();

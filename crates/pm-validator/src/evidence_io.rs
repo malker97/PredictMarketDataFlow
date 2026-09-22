@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::cancellation::ProofCancellation;
 use crate::clients::{RedisReadError, RedisViewReaderClient};
 use crate::reconciliation::{
-    preflight_reference_fork, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
+    preflight_reference_fork, verify_reference_fork_cancellable, RawIndexRecord, RawPhysicalRecord,
     RawTargetEvent, ReferenceAssetRead, ReferenceEvidenceDocument, ReferenceEvidenceGate,
     ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
     ReferenceForkPreflightInput, ReferenceForkVerification, ReferenceForkVerificationInput,
@@ -294,6 +295,7 @@ pub enum ReferenceForkRuntimeErrorCode {
     FilePrefixChanged,
     ScanTaskFailed,
     ClockInvalid,
+    ShutdownRequested,
 }
 
 impl ReferenceForkRuntimeErrorCode {
@@ -314,6 +316,7 @@ impl ReferenceForkRuntimeErrorCode {
             Self::FilePrefixChanged => "file_prefix_changed",
             Self::ScanTaskFailed => "scan_task_failed",
             Self::ClockInvalid => "clock_invalid",
+            Self::ShutdownRequested => "validator_stopped_before_proof_completed",
         }
     }
 }
@@ -375,14 +378,36 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     redis: &R,
     request: ReferenceForkProofRequest,
 ) -> ReferenceForkProofAttempt {
-    if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleFirst).await {
+    prove_reference_fork_cancellable(redis, request, &ProofCancellation::default()).await
+}
+
+/// Like `prove_reference_fork`, but joins blocking work after cooperative cancellation.
+pub async fn prove_reference_fork_cancellable<R: ReferenceEvidenceRedisReader + ?Sized>(
+    redis: &R,
+    request: ReferenceForkProofRequest,
+    stop: &ProofCancellation,
+) -> ReferenceForkProofAttempt {
+    if let Err(error) = read_or_stop(
+        stop,
+        ReferenceForkRuntimeStage::RoleFirst,
+        require_primary(redis, ReferenceForkRuntimeStage::RoleFirst),
+    )
+    .await
+    {
         return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(error));
     }
-    let gate_first = match redis.read_reference_gate(&request.source).await {
+    let gate_first = match read_or_stop(stop, ReferenceForkRuntimeStage::GateFirst, async {
+        redis
+            .read_reference_gate(&request.source)
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::GateFirst, e))
+    })
+    .await
+    {
         Ok(gate) => gate,
         Err(error) => {
             return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::GateFirst, error),
+                error,
             ));
         }
     };
@@ -395,19 +420,23 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
         }
     };
     let archive_producer = request.expected_producer_instance_id.as_str();
-    let asset_first = match redis
-        .read_retired_reference_asset(
-            &request.source,
-            archive_producer,
-            request.expected_root_causal_seq,
-            &request.observation.asset_id,
-        )
-        .await
+    let asset_first = match read_or_stop(stop, ReferenceForkRuntimeStage::AssetFirst, async {
+        redis
+            .read_retired_reference_asset(
+                &request.source,
+                archive_producer,
+                request.expected_root_causal_seq,
+                &request.observation.asset_id,
+            )
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::AssetFirst, e))
+    })
+    .await
     {
         Ok(asset) => asset,
         Err(error) => {
             return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::AssetFirst, error),
+                error,
             ));
         }
     };
@@ -426,9 +455,23 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ReferenceForkVerification::unresolved(reason),
         ));
     }
-    let scan_spec = match ScanSpec::from_request(&request, &asset_first) {
-        Ok(spec) => spec,
-        Err(error) => {
+    let scan_request = request.clone();
+    let scan_asset = asset_first.clone();
+    let scan_stop = stop.clone();
+    // Path/manifest acquisition is synchronous too. Always join it; dropping a blocking
+    // JoinHandle does not cancel its underlying work.
+    let scan_spec = match tokio::task::spawn_blocking(move || {
+        ScanSpec::from_request_cancellable(&scan_request, &scan_asset, scan_stop)
+    })
+    .await
+    {
+        Ok(Ok(spec)) => spec,
+        result => {
+            let error = match result {
+                Ok(Err(error)) => error,
+                Err(error) => scan_task_error(error),
+                Ok(Ok(_)) => unreachable!(),
+            };
             return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
                 error,
             ));
@@ -440,27 +483,38 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
 
     // Complete the second half of the seqlock protocol even when the scanner failed. This keeps
     // operational diagnostics explicit and prevents a failed local read from hiding a failover.
-    let asset_second = match redis
-        .read_retired_reference_asset(
-            &request.source,
-            archive_producer,
-            request.expected_root_causal_seq,
-            &request.observation.asset_id,
-        )
-        .await
+    let asset_second = match read_or_stop(stop, ReferenceForkRuntimeStage::AssetSecond, async {
+        redis
+            .read_retired_reference_asset(
+                &request.source,
+                archive_producer,
+                request.expected_root_causal_seq,
+                &request.observation.asset_id,
+            )
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::AssetSecond, e))
+    })
+    .await
     {
         Ok(asset) => asset,
         Err(error) => {
             return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::AssetSecond, error),
+                error,
             ));
         }
     };
-    let gate_second = match redis.read_reference_gate(&request.source).await {
+    let gate_second = match read_or_stop(stop, ReferenceForkRuntimeStage::GateSecond, async {
+        redis
+            .read_reference_gate(&request.source)
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::GateSecond, e))
+    })
+    .await
+    {
         Ok(gate) => gate,
         Err(error) => {
             return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::GateSecond, error),
+                error,
             ));
         }
     };
@@ -472,7 +526,13 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
-    if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleSecond).await {
+    if let Err(error) = read_or_stop(
+        stop,
+        ReferenceForkRuntimeStage::RoleSecond,
+        require_primary(redis, ReferenceForkRuntimeStage::RoleSecond),
+    )
+    .await
+    {
         return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(error));
     }
 
@@ -493,35 +553,80 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
-    if let Err(error) = recheck_epoch(&lifecycle_paths) {
-        return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(error));
-    }
-    let verified_at_ms = match unix_timestamp_ms() {
-        Ok(verified_at_ms) => verified_at_ms,
-        Err(error) => {
-            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
-                error,
-            ));
+    let verify_stop = stop.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        check_stop(&verify_stop, ReferenceForkRuntimeStage::Verification)?;
+        recheck_epoch(&lifecycle_paths)?;
+        let verified_at_ms = unix_timestamp_ms()?;
+        let result = verify_reference_fork_cancellable(
+            &ReferenceForkVerificationInput {
+                source: request.source,
+                expected_producer_instance_id: request.expected_producer_instance_id,
+                expected_root_causal_seq: request.expected_root_causal_seq,
+                gate_first_read_at_ms,
+                gate_second_read_at_ms,
+                verified_at_ms,
+                gate_freshness_ms: request.gate_freshness_ms,
+                gate_first,
+                asset_first,
+                scan,
+                asset_second,
+                gate_second,
+                observation: request.observation,
+                convergence: request.convergence,
+            },
+            &verify_stop,
+        );
+        if matches!(&result, ReferenceForkVerification::Unresolved { reasons }
+            if reasons.contains(&crate::ReconciliationFailureReason::ShutdownRequested))
+        {
+            return Err(shutdown_error(ReferenceForkRuntimeStage::Verification));
         }
-    };
-    ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Verification(
-        verify_reference_fork(&ReferenceForkVerificationInput {
-            source: request.source,
-            expected_producer_instance_id: request.expected_producer_instance_id,
-            expected_root_causal_seq: request.expected_root_causal_seq,
-            gate_first_read_at_ms,
-            gate_second_read_at_ms,
-            verified_at_ms,
-            gate_freshness_ms: request.gate_freshness_ms,
-            gate_first,
-            asset_first,
-            scan,
-            asset_second,
-            gate_second,
-            observation: request.observation,
-            convergence: request.convergence,
-        }),
-    ))
+        Ok(result)
+    })
+    .await;
+    ReferenceForkProofAttempt::after_scan(match result {
+        Ok(Ok(result)) => ReferenceForkProofResult::Verification(result),
+        Ok(Err(error)) => ReferenceForkProofResult::Unresolved(error),
+        Err(error) => ReferenceForkProofResult::Unresolved(scan_task_error(error)),
+    })
+}
+
+fn scan_task_error(error: tokio::task::JoinError) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::FileScan,
+        ReferenceForkRuntimeErrorCode::ScanTaskFailed,
+        error.to_string(),
+    )
+}
+
+fn shutdown_error(stage: ReferenceForkRuntimeStage) -> ReferenceForkRuntimeError {
+    runtime_error(
+        stage,
+        ReferenceForkRuntimeErrorCode::ShutdownRequested,
+        "explicit validator stop requested; proof acquisition is incomplete",
+    )
+}
+
+fn check_stop(
+    stop: &ProofCancellation,
+    stage: ReferenceForkRuntimeStage,
+) -> Result<(), ReferenceForkRuntimeError> {
+    if stop.is_requested() {
+        Err(shutdown_error(stage))
+    } else {
+        Ok(())
+    }
+}
+
+async fn read_or_stop<T>(
+    stop: &ProofCancellation,
+    stage: ReferenceForkRuntimeStage,
+    read: impl Future<Output = Result<T, ReferenceForkRuntimeError>>,
+) -> Result<T, ReferenceForkRuntimeError> {
+    stop.run(read)
+        .await
+        .unwrap_or_else(|| Err(shutdown_error(stage)))
 }
 
 fn unix_timestamp_ms() -> Result<u64, ReferenceForkRuntimeError> {
@@ -577,6 +682,7 @@ fn runtime_error(
 
 #[derive(Clone, Debug)]
 struct EvidencePaths {
+    stop: ProofCancellation,
     raw_base: PathBuf,
     raw_index: PathBuf,
     journal: PathBuf,
@@ -671,10 +777,12 @@ struct ScanSpec {
 }
 
 impl ScanSpec {
-    fn from_request(
+    fn from_request_cancellable(
         request: &ReferenceForkProofRequest,
         asset: &ReferenceAssetRead,
+        stop: ProofCancellation,
     ) -> Result<Self, ReferenceForkRuntimeError> {
+        check_stop(&stop, ReferenceForkRuntimeStage::PathValidation)?;
         validate_source(&request.source)?;
         if request.max_scan_bytes == 0 {
             return Err(runtime_error(
@@ -690,7 +798,8 @@ impl ScanSpec {
                 "A1 omitted the reference evidence document",
             )
         })?;
-        let paths = evidence_paths_for_document(&request.evidence_root, &request.source, evidence)?;
+        let paths =
+            evidence_paths_for_document(&request.evidence_root, &request.source, evidence, stop)?;
         validate_redis_paths(evidence, &paths)?;
         let lineage = &evidence.lineage;
         let root_raw_id = lineage.root_raw_record_id.ok_or_else(missing_lineage)?;
@@ -803,6 +912,7 @@ fn validate_evidence_root(root: &Path) -> Result<(), ReferenceForkRuntimeError> 
 
 fn legacy_evidence_paths(root: &Path, source: &str) -> EvidencePaths {
     EvidencePaths {
+        stop: ProofCancellation::default(),
         raw_base: root.join(format!("{source}.jsonl")),
         raw_index: root.join(format!("{source}.jsonl.index.jsonl")),
         journal: root.join(format!("{source}.reference-journal-v1.jsonl")),
@@ -860,23 +970,43 @@ fn evidence_paths_for_document(
     root: &Path,
     source: &str,
     evidence: &ReferenceEvidenceDocument,
+    stop: ProofCancellation,
 ) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
-    evidence_paths_for_hint(
+    evidence_paths_for_hint_cancellable(
         root,
         source,
         &evidence.producer_instance_id,
         &evidence.journal.raw.base_path,
+        stop,
     )
 }
 
+#[cfg(test)]
 fn evidence_paths_for_hint(
     root: &Path,
     source: &str,
     run_id: &str,
     raw_path: &Path,
 ) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    evidence_paths_for_hint_cancellable(
+        root,
+        source,
+        run_id,
+        raw_path,
+        ProofCancellation::default(),
+    )
+}
+
+fn evidence_paths_for_hint_cancellable(
+    root: &Path,
+    source: &str,
+    run_id: &str,
+    raw_path: &Path,
+    stop: ProofCancellation,
+) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
     validate_evidence_root(root)?;
-    let legacy = legacy_evidence_paths(root, source);
+    let mut legacy = legacy_evidence_paths(root, source);
+    legacy.stop = stop.clone();
     if raw_path == legacy.raw_base {
         return Ok(legacy);
     }
@@ -931,6 +1061,7 @@ fn evidence_paths_for_hint(
     let source_root = root.join(".pm-recording-v1").join(source);
     let epoch_dir = source_root.join("epochs").join(directory_name);
     let mut paths = EvidencePaths {
+        stop: stop.clone(),
         raw_base: epoch_dir.join(format!("{source}.jsonl")),
         raw_index: epoch_dir.join(format!("{source}.jsonl.index.jsonl")),
         journal: epoch_dir.join(format!("{source}.reference-journal-v1.jsonl")),
@@ -951,7 +1082,7 @@ fn evidence_paths_for_hint(
     let start_path = source_root
         .join("manifests")
         .join(format!("epoch-{epoch:020}.started.json"));
-    let (bytes, start_file) = read_path_validated_file(&start_path, &source_root)?;
+    let (bytes, start_file) = read_path_validated_file(&start_path, &source_root, &stop)?;
     let start_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let start_metadata = start_file
         .metadata()
@@ -984,7 +1115,7 @@ fn evidence_paths_for_hint(
     let mut closed_identity = None;
     match std::fs::symlink_metadata(&close_path) {
         Ok(_) => {
-            let (bytes, close_file) = read_path_validated_file(&close_path, &source_root)?;
+            let (bytes, close_file) = read_path_validated_file(&close_path, &source_root, &stop)?;
             closed_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
             let metadata = close_file
                 .metadata()
@@ -1025,8 +1156,10 @@ fn evidence_paths_for_hint(
 }
 
 fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError> {
+    check_stop(&paths.stop, ReferenceForkRuntimeStage::PathValidation)?;
     if let Some(files) = &paths.closed_files {
         for (path, expected) in files {
+            check_stop(&paths.stop, ReferenceForkRuntimeStage::PathValidation)?;
             let (_, metadata) = open_evidence_file(path)?;
             expected.fingerprint.check(&metadata, path)?;
         }
@@ -1040,7 +1173,7 @@ fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError>
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| recording_error(&epoch.start_path, "epoch manifest root was absent"))?;
-    let (bytes, lease) = read_path_validated_file(&epoch.start_path, root)?;
+    let (bytes, lease) = read_path_validated_file(&epoch.start_path, root, &paths.stop)?;
     let metadata = lease
         .metadata()
         .map_err(|error| file_error(&epoch.start_path, error))?;
@@ -1062,7 +1195,7 @@ fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError>
         std::fs::symlink_metadata(&epoch.close_path),
     ) {
         (Some(expected), Ok(_)) => {
-            let (bytes, file) = read_path_validated_file(&epoch.close_path, root)?;
+            let (bytes, file) = read_path_validated_file(&epoch.close_path, root, &paths.stop)?;
             let metadata = file
                 .metadata()
                 .map_err(|e| file_error(&epoch.close_path, e))?;
@@ -1084,6 +1217,7 @@ fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError>
 fn read_path_validated_file(
     path: &Path,
     root: &Path,
+    stop: &ProofCancellation,
 ) -> Result<(Vec<u8>, File), ReferenceForkRuntimeError> {
     validate_evidence_file(path, root)?;
     let path_before = std::fs::symlink_metadata(path).map_err(|error| {
@@ -1103,9 +1237,17 @@ fn read_path_validated_file(
         ));
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|error| {
-        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
-    })?;
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        check_stop(stop, ReferenceForkRuntimeStage::PathValidation)?;
+        let count = file.read(&mut chunk).map_err(|error| {
+            path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+        })?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
     let path_after = std::fs::symlink_metadata(path).map_err(|error| {
         path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
     })?;
@@ -1152,6 +1294,7 @@ fn validate_closed_epoch_manifest(
     let mut saw_index = false;
     let mut saw_journal = false;
     for file in &closed.files {
+        check_stop(&paths.stop, ReferenceForkRuntimeStage::PathValidation)?;
         if !valid_sha256(&file.sha256) || !safe_relative_file_name(&file.relative_path) {
             return Err(invalid_closed_manifest(
                 "epoch close manifest contained an invalid file binding",
@@ -1413,6 +1556,7 @@ fn path_runtime_error(
 
 #[derive(Debug)]
 struct ScanBudget {
+    stop: ProofCancellation,
     remaining: u64,
     acquisition_bytes: u64,
     stability_bytes: u64,
@@ -1420,8 +1564,9 @@ struct ScanBudget {
 }
 
 impl ScanBudget {
-    const fn new(limit: u64) -> Self {
+    fn new(limit: u64) -> Self {
         Self {
+            stop: ProofCancellation::default(),
             remaining: limit,
             acquisition_bytes: 0,
             stability_bytes: 0,
@@ -1430,6 +1575,7 @@ impl ScanBudget {
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), ReferenceForkRuntimeError> {
+        check_stop(&self.stop, ReferenceForkRuntimeStage::FileScan)?;
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         if bytes > self.remaining {
             return Err(runtime_error(
@@ -1500,6 +1646,7 @@ impl ClosedFileScan {
     ) -> Result<(), ReferenceForkRuntimeError> {
         self.expected.fingerprint.check(opened_before, path)?;
         loop {
+            budget.charge(0)?;
             let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
             if available.is_empty() {
                 break;
@@ -1589,6 +1736,8 @@ fn scan_reference_evidence_measured(
     validate_evidence_file(&spec.paths.raw_index, &spec.evidence_root())?;
     validate_evidence_file(&spec.paths.journal, &spec.evidence_root())?;
     let mut budget = ScanBudget::new(spec.max_scan_bytes);
+    budget.stop = spec.paths.stop.clone();
+    budget.charge(0)?;
     let journal = scan_journal(&spec, &mut budget)?;
     let index_and_raw = scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
 
@@ -2091,6 +2240,7 @@ impl RawSegmentScanner {
             let frame: MarketEventFrame = serde_json::from_value(recording.payload)
                 .map_err(|error| recording_error(&self.path, error.to_string()))?;
             for (ordinal, event) in frame_events(&frame).into_iter().enumerate() {
+                budget.charge(0)?;
                 if event_requires_target_journal(event, &spec.asset_id, &spec.condition_id) {
                     events.push(RawTargetEvent {
                         raw_record_id: mapping.raw_record_id,
@@ -2107,6 +2257,7 @@ impl RawSegmentScanner {
         budget: &mut ScanBudget,
         must_end_at_eof: bool,
     ) -> Result<(u64, RangeCapture), ReferenceForkRuntimeError> {
+        budget.charge(0)?;
         if must_end_at_eof
             && !self
                 .reader
@@ -2197,6 +2348,7 @@ fn read_line(
 ) -> Result<Vec<u8>, ReferenceForkRuntimeError> {
     let mut line = Vec::new();
     loop {
+        budget.charge(0)?;
         let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
         if available.is_empty() {
             break;
@@ -2241,6 +2393,7 @@ fn seek_exact_root(
         if middle > 0 {
             // Consume the partial record (or its preceding newline), charging every probe byte.
             loop {
+                budget.charge(0)?;
                 let available = reader.fill_buf().map_err(|e| file_error(path, e))?;
                 if available.is_empty() {
                     return Err(recording_error(path, "unterminated seek probe"));
@@ -2377,6 +2530,7 @@ fn stabilize_range(
     let mut records = 0_u64;
     let mut last_byte = None;
     loop {
+        budget.charge(0)?;
         let read = take
             .read(&mut buffer)
             .map_err(|error| file_error(&capture.path, error))?;
@@ -2906,6 +3060,77 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_joins_scan_after_acquisition_and_before_stability() {
+        for closed in [false, true] {
+            for phase in ["index", "stability"] {
+                let fixture = Fixture::managed(17, closed);
+                let spec = fixture.spec(1024 * 1024);
+                let stop = spec.paths.stop.clone();
+                let (entered, ready) = tokio::sync::oneshot::channel();
+                let (release, hold) = std::sync::mpsc::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    let mut budget = ScanBudget::new(spec.max_scan_bytes);
+                    budget.stop = spec.paths.stop.clone();
+                    let journal = scan_journal(&spec, &mut budget)?;
+                    assert!(budget.acquisition_bytes > 0);
+                    if phase == "index" {
+                        entered.send(()).unwrap();
+                        hold.recv().unwrap();
+                        scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
+                    } else {
+                        let scan =
+                            scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
+                        entered.send(()).unwrap();
+                        hold.recv().unwrap();
+                        budget.stability = true;
+                        stabilize_range(scan.index_prefix, &mut budget)?;
+                    }
+                    Ok::<(), ReferenceForkRuntimeError>(())
+                });
+                ready.await.unwrap();
+                stop.request_stop();
+                release.send(()).unwrap();
+                let result = tokio::time::timeout(std::time::Duration::from_secs(3), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    result.unwrap_err().code,
+                    ReferenceForkRuntimeErrorCode::ShutdownRequested
+                );
+                // The joined task has released all file handles before the fixture is removed.
+                drop(fixture);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_stop_cancels_manifest_and_closed_hash_reads() {
+        let fixture = Fixture::managed(17, true);
+        let spec = fixture.spec(1024 * 1024);
+        let mut budget = ScanBudget::new(spec.max_scan_bytes);
+        budget.stop = spec.paths.stop.clone();
+        let journal = scan_journal(&spec, &mut budget).unwrap();
+        spec.paths.stop.request_stop();
+        assert_eq!(
+            recheck_epoch(&spec.paths).unwrap_err().code,
+            ReferenceForkRuntimeErrorCode::ShutdownRequested
+        );
+        assert_eq!(
+            read_path_validated_file(&spec.paths.journal, &spec.evidence_root(), &spec.paths.stop)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::ShutdownRequested
+        );
+        assert_eq!(
+            stabilize_range(journal.prefix, &mut budget)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::ShutdownRequested
+        );
     }
 
     #[test]
