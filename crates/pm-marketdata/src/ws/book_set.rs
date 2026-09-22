@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pm_orderbook::{DirtyReason, OrderBook};
@@ -9,8 +9,8 @@ use crate::reference_evidence::{
     ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext, ReferenceDisposition,
     ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceJournalHandle,
     ReferenceJournalRecord, ReferenceLineageDescriptor, ReferenceLineageStatus,
-    ReferenceMutationSource, ReferenceTransition, WsCausalContext,
-    REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    ReferenceMaterializedAnchor, ReferenceMutationSource, ReferenceTransition, WsCausalContext,
+    REFERENCE_JOURNAL_SCHEMA_VERSION,
 };
 
 /// A validated change to the asset ids represented by a [`BookSet`].
@@ -32,6 +32,17 @@ pub(crate) struct RetiredReferenceAsset {
     journal: ReferenceJournalHandle,
     retirement_boundary: ReferenceJournalCheckpoint,
 }
+
+/// Frozen projections and the first real closing record. The live book is already mutated;
+/// only the independent verifier may reconstruct the complete pre-closure book from these inputs.
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedReferencePrefix {
+    pub(crate) prefix: ReferenceLineageDescriptor,
+    pub(crate) closure: ReferenceJournalRecord,
+    pub(crate) journal: ReferenceJournalHandle,
+}
+
+const MAX_PENDING_CLOSED_PREFIXES: usize = 256;
 
 impl RetiredReferenceAsset {
     pub(crate) fn root_causal_seq(&self) -> Option<u64> {
@@ -130,6 +141,8 @@ struct ReferenceEvidenceStore {
     next_causal_seq: u64,
     global_invalidation_epoch: u64,
     lineages: BTreeMap<String, ReferenceLineageDescriptor>,
+    ready_anchors: BTreeMap<(String, u64), ReferenceMaterializedAnchor>,
+    closed_prefixes: VecDeque<ClosedReferencePrefix>,
     // None generation denotes a known disconnected stream awaiting its next subscription.
     transport_replay_stream: Option<(Option<u64>, String, u64)>,
 }
@@ -268,6 +281,72 @@ impl BookSet {
         })
     }
 
+    pub(crate) fn remember_reference_anchor(
+        &mut self,
+        asset_id: &str,
+        root: u64,
+        anchor: ReferenceMaterializedAnchor,
+    ) {
+        let owned = self
+            .reference_evidence
+            .lineages
+            .get(asset_id)
+            .is_some_and(|lineage| lineage.root_causal_seq == Some(root))
+            || self
+                .reference_evidence
+                .closed_prefixes
+                .iter()
+                .any(|closed| {
+                    closed.closure.asset_id == asset_id
+                        && closed.prefix.root_causal_seq == Some(root)
+                });
+        if owned {
+            self.reference_evidence
+                .ready_anchors
+                .insert((asset_id.to_owned(), root), anchor);
+        }
+        self.prune_reference_anchors();
+    }
+
+    fn prune_reference_anchors(&mut self) {
+        self.reference_evidence
+            .ready_anchors
+            .retain(|(asset, root), _| {
+                self.reference_evidence
+                    .lineages
+                    .get(asset)
+                    .is_some_and(|lineage| lineage.root_causal_seq == Some(*root))
+                    || self
+                        .reference_evidence
+                        .closed_prefixes
+                        .iter()
+                        .any(|closed| {
+                            closed.closure.asset_id == *asset
+                                && closed.prefix.root_causal_seq == Some(*root)
+                        })
+            });
+    }
+
+    pub(crate) fn take_closed_reference_prefixes(
+        &mut self,
+    ) -> Vec<(ClosedReferencePrefix, ReferenceMaterializedAnchor)> {
+        let mut ready = Vec::new();
+        for closed in self.reference_evidence.closed_prefixes.drain(..) {
+            let key = (
+                closed.closure.asset_id.clone(),
+                closed.prefix.root_causal_seq.unwrap_or(0),
+            );
+            if let Some(anchor) = self.reference_evidence.ready_anchors.get(&key).cloned() {
+                ready.push((closed, anchor));
+            } else {
+                tracing::warn!(asset_id = %key.0, root_causal_seq = key.1,
+                    event_type = "closed_prefix_anchor_missing", "closed prefix lacks an Applied Ready anchor");
+            }
+        }
+        self.prune_reference_anchors();
+        ready
+    }
+
     /// A normal full WS book can extend an already verified lineage, including metadata that
     /// the wire snapshot omits but the prior book retains. Recovery still establishes a new root.
     pub(crate) fn can_extend_reference_ws_book(
@@ -364,6 +443,7 @@ impl BookSet {
         transition: ReferenceTransition,
     ) {
         let ReferenceTransition {
+            mutation_started_at_ms,
             source,
             disposition,
             connection_generation,
@@ -388,9 +468,10 @@ impl BookSet {
                 .map(ReferenceCausalContext::connection_generation)
         });
         let record = ReferenceJournalRecord {
-            schema_version: REFERENCE_EVIDENCE_SCHEMA_VERSION,
+            schema_version: REFERENCE_JOURNAL_SCHEMA_VERSION,
             run_id: journal.run_id().to_owned(),
             causal_seq,
+            mutation_started_at_ms: Some(mutation_started_at_ms),
             asset_id: asset_id.to_owned(),
             condition_id,
             source,
@@ -401,7 +482,7 @@ impl BookSet {
             after: after.clone(),
             barrier_reason: barrier_reason.clone(),
         };
-        if let Err(error) = journal.try_record(record) {
+        if let Err(error) = journal.try_record(record.clone()) {
             let reason = match error {
                 crate::reference_evidence::ReferenceJournalError::QueueFull => "journal_queue_full",
                 crate::reference_evidence::ReferenceJournalError::WriterClosed => {
@@ -421,6 +502,44 @@ impl BookSet {
                 "causal journal gap invalidated every reference lineage"
             );
             return;
+        }
+
+        if mutation_started_at_ms > 0
+            && barrier_reason.as_deref() != Some("asset_retired")
+            && (matches!(
+                disposition,
+                ReferenceDisposition::VerifiedRoot | ReferenceDisposition::Barrier
+            ) || barrier_reason.is_some())
+        {
+            if let Some(prefix) = self
+                .reference_evidence
+                .lineages
+                .get(asset_id)
+                .filter(|lineage| {
+                    lineage.is_complete()
+                        && lineage.root_causal_seq.is_some_and(|root| root > 0)
+                        && lineage.tail_state.as_ref() == Some(&before)
+                        && lineage.run_id == journal.run_id()
+                })
+                .cloned()
+            {
+                if self.reference_evidence.closed_prefixes.len() < MAX_PENDING_CLOSED_PREFIXES {
+                    self.reference_evidence
+                        .closed_prefixes
+                        .push_back(ClosedReferencePrefix {
+                            prefix,
+                            closure: record,
+                            journal: journal.clone(),
+                        });
+                } else {
+                    tracing::error!(
+                        asset_id,
+                        causal_seq,
+                        event_type = "closed_prefix_capture_overflow",
+                        "closed prefix cannot be archived; bounded capture queue is full"
+                    );
+                }
+            }
         }
 
         if disposition == ReferenceDisposition::VerifiedRoot {
@@ -516,11 +635,13 @@ impl BookSet {
         before: ReferenceBookState,
         after: ReferenceBookState,
         reason: impl Into<String>,
+        mutation_started_at_ms: u64,
     ) {
         let reason = reason.into();
         self.record_reference_ws_mutation(
             asset_id,
             ReferenceTransition {
+                mutation_started_at_ms,
                 source,
                 disposition: ReferenceDisposition::Barrier,
                 connection_generation: None,
@@ -538,6 +659,7 @@ impl BookSet {
         source: ReferenceMutationSource,
         reason: &str,
     ) {
+        let mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         self.bump_reference_global_invalidation_epoch();
         let states = self
             .books
@@ -545,7 +667,14 @@ impl BookSet {
             .map(|(asset_id, book)| (asset_id.clone(), ReferenceBookState::capture(book)))
             .collect::<Vec<_>>();
         for (asset_id, state) in states {
-            self.record_reference_barrier(&asset_id, source, state.clone(), state, reason);
+            self.record_reference_barrier(
+                &asset_id,
+                source,
+                state.clone(),
+                state,
+                reason,
+                mutation_started_at_ms,
+            );
         }
     }
 
@@ -706,6 +835,7 @@ impl BookSet {
         &mut self,
         generation: u64,
     ) -> Vec<String> {
+        let mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let current = self.current_raw_stream();
         let trusted_stream = self
             .reference_evidence
@@ -743,6 +873,7 @@ impl BookSet {
                 before,
                 after,
                 "main_ws_disconnected",
+                mutation_started_at_ms,
             );
         }
         assets
@@ -766,6 +897,7 @@ impl BookSet {
         source: ReferenceMutationSource,
         barrier_reason: &str,
     ) -> Vec<String> {
+        let mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let before = self
             .books
             .iter()
@@ -782,7 +914,14 @@ impl BookSet {
             let Some(after) = self.books.get(asset_id).map(ReferenceBookState::capture) else {
                 continue;
             };
-            self.record_reference_barrier(asset_id, source, before, after, barrier_reason);
+            self.record_reference_barrier(
+                asset_id,
+                source,
+                before,
+                after,
+                barrier_reason,
+                mutation_started_at_ms,
+            );
         }
         affected
     }
@@ -838,6 +977,7 @@ impl BookSet {
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
+        let mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let asset_ids = asset_ids
             .into_iter()
             .map(|asset_id| asset_id.as_ref().to_owned())
@@ -858,7 +998,14 @@ impl BookSet {
             let Some(after) = self.books.get(asset_id).map(ReferenceBookState::capture) else {
                 continue;
             };
-            self.record_reference_barrier(asset_id, source, before, after, barrier_reason);
+            self.record_reference_barrier(
+                asset_id,
+                source,
+                before,
+                after,
+                barrier_reason,
+                mutation_started_at_ms,
+            );
         }
         affected
     }
@@ -960,6 +1107,7 @@ impl BookSet {
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
+        let mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         self.mark_assets_dirty(&removed_assets, DirtyReason::Disconnected);
 
         if let Some(journal) = self.reference_evidence.journal.clone() {
@@ -976,6 +1124,7 @@ impl BookSet {
                     before,
                     after,
                     "asset_retired",
+                    mutation_started_at_ms,
                 );
             }
             next.reference_evidence.journal = Some(journal.clone());
@@ -984,6 +1133,10 @@ impl BookSet {
             next.reference_evidence.next_causal_seq = self.reference_evidence.next_causal_seq;
             next.reference_evidence.global_invalidation_epoch =
                 self.reference_evidence.global_invalidation_epoch;
+            next.reference_evidence.closed_prefixes =
+                std::mem::take(&mut self.reference_evidence.closed_prefixes);
+            next.reference_evidence.ready_anchors =
+                std::mem::take(&mut self.reference_evidence.ready_anchors);
             next.reference_evidence.lineages = next_assets
                 .iter()
                 .map(|asset_id| {

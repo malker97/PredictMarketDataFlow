@@ -926,6 +926,9 @@ fn reference_evidence_manifest_matches(
     decided_at_ms: u64,
 ) -> bool {
     let manifest = &proof.evidence_manifest;
+    if manifest.schema_version == 4 {
+        return crate::reconciliation::closed_manifest_matches(candidate, proof, decided_at_ms);
+    }
     let Ok(gate_first) =
         serde_json::from_value::<ReferenceEvidenceGate>(manifest.gate_first.clone())
     else {
@@ -956,6 +959,12 @@ fn reference_evidence_manifest_matches(
     let Some(archive) = asset_first.retired_archive.as_ref() else {
         return false;
     };
+    if asset_first.closed_prefix.is_some()
+        || asset_second.closed_prefix.is_some()
+        || manifest.closed_prefix_anchor.is_some()
+    {
+        return false;
+    }
     let (Some(root_state), Some(tail_state)) = (
         evidence.lineage.root_state.as_ref(),
         evidence.lineage.tail_state.as_ref(),
@@ -1125,7 +1134,7 @@ fn reference_evidence_manifest_matches(
         && manifest.raw_index_retained_mapping_records > 0
         && manifest.raw_index_retained_target_records > 0
         && manifest.journal_retained_target_records > 0
-        && manifest.raw_index_retained_target_records <= manifest.raw_index_retained_mapping_records
+        && manifest.raw_index_retained_target_records <= manifest.journal_retained_target_records
         && manifest.raw_index_retained_mapping_records
             <= manifest
                 .raw_index_scanned_through
@@ -1489,6 +1498,7 @@ mod tests {
             },
         };
         let asset = ReferenceAssetRead {
+            closed_prefix: None,
             retired_archive: Some(crate::reconciliation::ReferenceRetiredArchiveIdentity {
                 schema_version: 1,
                 source: "crypto-hourly".to_owned(),
@@ -1527,6 +1537,7 @@ mod tests {
             second_range_sha256: "1".repeat(64),
         };
         let evidence_manifest = ReferenceForkEvidenceManifest {
+            closed_prefix_anchor: None,
             schema_version: 3,
             epoch_scoped: false,
             source: "crypto-hourly".to_owned(),

@@ -264,6 +264,7 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         connection_generation: GENERATION,
     });
     let mut journal = vec![ReferenceJournalRecord {
+        mutation_started_at_ms: None,
         schema_version: 1,
         run_id: RUN.to_owned(),
         causal_seq: 1,
@@ -280,6 +281,7 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
     for (ordinal, (before, after)) in transitions.into_iter().enumerate() {
         let id = u64::try_from(ordinal).expect("small fixture") + 2;
         journal.push(ReferenceJournalRecord {
+            mutation_started_at_ms: None,
             schema_version: 1,
             run_id: RUN.to_owned(),
             causal_seq: id,
@@ -302,6 +304,7 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         journal.insert(
             insert_at,
             ReferenceJournalRecord {
+                mutation_started_at_ms: None,
                 schema_version: 1,
                 run_id: RUN.to_owned(),
                 causal_seq: u64::try_from(insert_at).expect("small fixture") + 1,
@@ -411,6 +414,7 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         },
     };
     let asset = ReferenceAssetRead {
+        closed_prefix: None,
         retired_archive: Some(ReferenceRetiredArchiveIdentity {
             schema_version: 1,
             source: "crypto-hourly".to_owned(),
@@ -634,6 +638,7 @@ fn repeat_candidate_state_with_quiet_finalize(input: &mut ReferenceForkVerificat
     input.scan.journal.insert(
         2,
         ReferenceJournalRecord {
+            mutation_started_at_ms: None,
             schema_version: 1,
             run_id: RUN.to_owned(),
             causal_seq: 3,

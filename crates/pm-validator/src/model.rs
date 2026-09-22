@@ -401,6 +401,8 @@ pub(crate) fn raw_ranges_valid(
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReferenceForkEvidenceManifest {
     pub schema_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_prefix_anchor: Option<ClosedPrefixAnchorWitness>,
     pub epoch_scoped: bool,
     pub source: String,
     pub verified_at_ms: u64,
@@ -423,6 +425,16 @@ pub struct ReferenceForkEvidenceManifest {
     pub journal_scanned_from: u64,
     pub journal_sequence_complete: bool,
     pub journal_retained_target_records: u64,
+}
+
+/// Independent replay at S, used to check the immutable materialized anchor in manifest4.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedPrefixAnchorWitness {
+    pub causal_seq: u64,
+    pub journal_record: Value,
+    pub book: OrderBookResponse,
+    pub verified_ws_hash_chain: Vec<VerifiedWsHashEntry>,
 }
 
 /// One replay state that matched the immutable candidate's timestamp and WS hash.

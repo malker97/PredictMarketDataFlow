@@ -417,6 +417,7 @@ where
             return;
         }
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let (recovery_token, state_before, state_after) = {
             let Some(book) = books.get_mut(&capture.asset_id) else {
                 self.record_obsolete(report, &capture, "asset_removed");
@@ -446,6 +447,7 @@ where
             state_before,
             state_after,
             "persistent_rest_mismatch",
+            _mutation_started_at_ms,
         );
         drop(books);
         drop(connection);

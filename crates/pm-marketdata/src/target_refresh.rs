@@ -520,6 +520,8 @@ fn commit_snapshot(
     }
 
     let mut books = books.write();
+
+    let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
     let Some(book) = books.get_mut(&request.asset_id) else {
         record_stale(metrics, request, "asset_retired");
         return CommitOutcome::Stale;
@@ -562,6 +564,7 @@ fn commit_snapshot(
         state_before,
         state_after,
         "isolated_target_refresh_commit",
+        _mutation_started_at_ms,
     );
     drop(books);
     drop(connection);

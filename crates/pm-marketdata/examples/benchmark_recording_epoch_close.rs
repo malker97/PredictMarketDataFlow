@@ -92,6 +92,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         raw.try_record(line)?;
         let record = ReferenceJournalRecord {
+            mutation_started_at_ms: None,
             schema_version: 1,
             run_id: run.to_owned(),
             causal_seq: sequence,

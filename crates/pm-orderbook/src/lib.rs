@@ -820,6 +820,24 @@ impl OrderBook {
         &mut self,
         snapshot: &(impl BookSnapshot + ?Sized),
     ) -> ApplyOutcome {
+        self.apply_book_snapshot_checked_inner(snapshot, None)
+    }
+
+    /// Live snapshot application with a recorded processing time for implicit batch finalization.
+    #[must_use]
+    pub fn apply_book_snapshot_checked_at(
+        &mut self,
+        snapshot: &(impl BookSnapshot + ?Sized),
+        processed_at_ms: u64,
+    ) -> ApplyOutcome {
+        self.apply_book_snapshot_checked_inner(snapshot, Some(processed_at_ms))
+    }
+
+    fn apply_book_snapshot_checked_inner(
+        &mut self,
+        snapshot: &(impl BookSnapshot + ?Sized),
+        processed_at_ms: Option<u64>,
+    ) -> ApplyOutcome {
         if matches!(
             self.sync_state,
             SyncState::Dirty { .. } | SyncState::Resyncing { .. }
@@ -841,7 +859,7 @@ impl OrderBook {
         }
 
         if matches!(self.sync_state, SyncState::Pending { .. }) {
-            let _ = self.finalize_pending_batch();
+            let _ = self.finalize_pending_batch_inner(processed_at_ms);
             if !self.sync_state.is_synced() {
                 return self.reject_not_synced();
             }
@@ -867,13 +885,25 @@ impl OrderBook {
     /// replay after the REST snapshot while the public outcome remains fail-closed NotSynced.
     #[must_use]
     pub fn apply_price_change_checked(&mut self, event: &PriceChangeEvent) -> ApplyOutcome {
-        self.apply_price_change_checked_inner(event, true)
+        self.apply_price_change_checked_inner(event, true, None)
+    }
+
+    /// Apply at a recorded processing instant so retrospective replay preserves prefix deadlines.
+    /// Exchange timestamps and the fixed prefix lifetime are unchanged.
+    #[must_use]
+    pub fn apply_price_change_checked_at(
+        &mut self,
+        event: &PriceChangeEvent,
+        processed_at_ms: u64,
+    ) -> ApplyOutcome {
+        self.apply_price_change_checked_inner(event, true, Some(processed_at_ms))
     }
 
     fn apply_price_change_checked_inner(
         &mut self,
         event: &PriceChangeEvent,
         allow_intra_batch_prefix_proof: bool,
+        processed_at_ms: Option<u64>,
     ) -> ApplyOutcome {
         if event.market != self.market {
             return ApplyOutcome::Ignored;
@@ -897,7 +927,8 @@ impl OrderBook {
         if !allow_intra_batch_prefix_proof {
             self.provisional_ws_prefixes.clear();
         }
-        let prefix_proof_created_at_ms = allow_intra_batch_prefix_proof.then(unix_timestamp_ms);
+        let prefix_proof_created_at_ms = allow_intra_batch_prefix_proof
+            .then(|| processed_at_ms.unwrap_or_else(unix_timestamp_ms));
 
         if self.timestamp_is_before_or_unordered(&event.timestamp, self.timestamp.as_deref()) {
             let reason = DirtyReason::StaleEvent {
@@ -970,7 +1001,7 @@ impl OrderBook {
                     };
                 }
             }
-            let _ = self.settle_pending_batch(allow_intra_batch_prefix_proof);
+            let _ = self.settle_pending_batch(allow_intra_batch_prefix_proof, processed_at_ms);
             if !self.sync_state.is_synced() {
                 return self.buffer_resync_delta(event);
             }
@@ -1048,6 +1079,7 @@ impl OrderBook {
                         &event.timestamp,
                         selected_last_trade_price,
                         &hash,
+                        processed_at_ms,
                     );
                 }
                 self.set_synced(hash, VerificationOrigin::WsDelta);
@@ -1097,6 +1129,23 @@ impl OrderBook {
     /// depth timestamp and immediately marks the book Dirty(MissingHash); recovery succeeds only
     /// after a hash-verified snapshot proves it covers the announcement timestamp and value.
     pub fn apply_tick_size_change(&mut self, event: &TickSizeChangeEvent) -> bool {
+        self.apply_tick_size_change_inner(event, None)
+    }
+
+    /// Tick-size application with a recorded processing time for implicit batch finalization.
+    pub fn apply_tick_size_change_at(
+        &mut self,
+        event: &TickSizeChangeEvent,
+        processed_at_ms: u64,
+    ) -> bool {
+        self.apply_tick_size_change_inner(event, Some(processed_at_ms))
+    }
+
+    fn apply_tick_size_change_inner(
+        &mut self,
+        event: &TickSizeChangeEvent,
+        processed_at_ms: Option<u64>,
+    ) -> bool {
         if event.asset_id != self.asset_id || event.market != self.market {
             return false;
         }
@@ -1122,7 +1171,7 @@ impl OrderBook {
         }
 
         if matches!(self.sync_state, SyncState::Pending { .. }) {
-            let _ = self.finalize_pending_batch();
+            let _ = self.finalize_pending_batch_inner(processed_at_ms);
             if !self.sync_state.is_synced() {
                 self.counters.rejected_events += 1;
                 return false;
@@ -1192,11 +1241,24 @@ impl OrderBook {
     /// batch boundary.
     #[must_use]
     pub fn finalize_pending_batch(&mut self) -> BatchFinalizeOutcome {
+        self.finalize_pending_batch_inner(None)
+    }
+
+    /// Finalize using the original processing instant, including exclusive prefix expiry.
+    #[must_use]
+    pub fn finalize_pending_batch_at(&mut self, processed_at_ms: u64) -> BatchFinalizeOutcome {
+        self.finalize_pending_batch_inner(Some(processed_at_ms))
+    }
+
+    fn finalize_pending_batch_inner(
+        &mut self,
+        processed_at_ms: Option<u64>,
+    ) -> BatchFinalizeOutcome {
         if !matches!(self.sync_state, SyncState::Pending { .. }) {
             return BatchFinalizeOutcome::NoPending;
         }
         self.counters.pending_batch_flushes += 1;
-        self.settle_pending_batch(true)
+        self.settle_pending_batch(true, processed_at_ms)
     }
 
     /// Returns how long the current batch has been quiet, or `None` when no batch is pending.
@@ -2017,13 +2079,13 @@ impl OrderBook {
                         if index <= cutoff {
                             continue;
                         }
-                        self.apply_price_change_checked_inner(event, false)
+                        self.apply_price_change_checked_inner(event, false, None)
                     } else {
                         match compare_timestamps(&event.timestamp, &snapshot_timestamp) {
                             Some(Ordering::Less) => continue,
                             Some(Ordering::Equal) if snapshot_matches_observed_hash => continue,
                             Some(Ordering::Equal | Ordering::Greater) => {
-                                self.apply_price_change_checked_inner(event, false)
+                                self.apply_price_change_checked_inner(event, false, None)
                             }
                             None => unreachable!("unknown timestamp order was rejected above"),
                         }
@@ -2046,7 +2108,7 @@ impl OrderBook {
 
         if rollback_replay_target.is_some() && matches!(self.sync_state, SyncState::Pending { .. })
         {
-            let _ = self.settle_pending_batch(false);
+            let _ = self.settle_pending_batch(false, None);
         }
 
         if matches!(self.sync_state, SyncState::Dirty { .. }) {
@@ -2273,12 +2335,12 @@ impl OrderBook {
             last_update: Instant::now(),
         };
         if !matches!(
-            candidate.apply_price_change_checked_inner(event, false),
+            candidate.apply_price_change_checked_inner(event, false, None),
             ApplyOutcome::Applied { .. }
         ) {
             return None;
         }
-        let _ = candidate.settle_pending_batch(false);
+        let _ = candidate.settle_pending_batch(false, None);
         (candidate.timestamp.as_deref() == Some(event.timestamp.as_str())
             && matches!(&candidate.sync_state, SyncState::Synced { last_verified_hash } if last_verified_hash == expected_hash)
             && candidate.calculate_hash().as_deref() == Ok(expected_hash)).then_some(candidate)
@@ -2339,6 +2401,7 @@ impl OrderBook {
     fn settle_pending_batch(
         &mut self,
         allow_intra_batch_prefix_proof: bool,
+        processed_at_ms: Option<u64>,
     ) -> BatchFinalizeOutcome {
         let (timestamp, expected_hash) = match &self.sync_state {
             SyncState::Pending {
@@ -2365,6 +2428,7 @@ impl OrderBook {
                         &timestamp,
                         selected_last_trade_price,
                         &hash,
+                        processed_at_ms,
                     );
                 } else {
                     self.provisional_ws_prefixes.clear();
@@ -2706,12 +2770,13 @@ impl OrderBook {
         timestamp: &str,
         selected_last_trade_price: Option<LastTradePrice>,
         final_hash: &str,
+        processed_at_ms: Option<u64>,
     ) {
         let prefixes = std::mem::take(&mut self.provisional_ws_prefixes);
         let Some(selected_last_trade_price) = selected_last_trade_price else {
             return;
         };
-        let now_ms = unix_timestamp_ms();
+        let now_ms = processed_at_ms.unwrap_or_else(unix_timestamp_ms);
         for prefix in prefixes {
             if prefix.timestamp != timestamp
                 || now_ms < prefix.proof_created_at_ms
@@ -3678,7 +3743,7 @@ mod tests {
         let mut recovery_replay = pending.clone();
         assert!(
             !matches!(
-                recovery_replay.apply_price_change_checked_inner(&deltas[2], false),
+                recovery_replay.apply_price_change_checked_inner(&deltas[2], false, None),
                 ApplyOutcome::Applied { verified: true, .. }
             ),
             "resync replay must not use the live Pending successor exception"
@@ -4006,6 +4071,76 @@ mod tests {
             &final_hash,
             first_valid_until,
         ));
+    }
+
+    #[test]
+    fn recorded_processing_time_preserves_prefixes_during_delayed_replay() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut pending = OrderBook::from_book_snapshot(&snapshot);
+        let mut authority = pending.clone();
+        let mut first = change("110", "0.4", "11", Side::Buy, None);
+        let mut second = change("110", "0.6", "31", Side::Sell, None);
+        apply_unchecked(&mut authority, &first);
+        let prefix = authority.calculate_hash().unwrap();
+        apply_unchecked(&mut authority, &second);
+        let final_hash = authority.calculate_hash().unwrap();
+        first.price_changes[0].hash = Some(final_hash.clone());
+        second.price_changes[0].hash = Some(final_hash.clone());
+        let _ = pending.apply_price_change_checked_at(&first, 1_000);
+        let _ = pending.apply_price_change_checked_at(&second, 1_001);
+        assert_eq!(pending.sync_state().kind(), SyncStateKind::Pending);
+
+        // The wall clock is decades later. Minting and both promotion paths must
+        // use the recorded processing instant, without extending the original TTL.
+        let mut quiet = pending.clone();
+        assert!(matches!(
+            quiet.finalize_pending_batch_at(1_002),
+            BatchFinalizeOutcome::Verified { .. }
+        ));
+        let chain = quiet.verified_ws_hash_chain();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].hash, prefix);
+        assert_eq!(chain[0].proof_created_at_ms, Some(1_000));
+        assert_eq!(chain[0].valid_until_ms, Some(6_000));
+        assert!(quiet.rest_hash_is_prior_verified_ws_state_at("110", &prefix, &final_hash, 5_999));
+        assert!(!quiet.rest_hash_is_prior_verified_ws_state_at("110", &prefix, &final_hash, 6_000));
+        let mut expired = pending.clone();
+        let _ = expired.finalize_pending_batch_at(6_000);
+        assert!(!expired
+            .verified_ws_hash_chain()
+            .iter()
+            .any(|entry| entry.hash == prefix));
+
+        let mut next = change("120", "0.5", "12", Side::Buy, None);
+        apply_unchecked(&mut authority, &next);
+        next.price_changes[0].hash = Some(authority.calculate_hash().unwrap());
+        let mut boundary = pending.clone();
+        let _ = boundary.apply_price_change_checked_at(&next, 1_002);
+        assert!(boundary.sync_state().is_synced());
+        // A newer exchange timestamp deliberately starts a fresh chain.
+        assert_eq!(
+            boundary.calculate_hash().unwrap(),
+            authority.calculate_hash().unwrap()
+        );
+
+        let mut snapshot_book = pending.clone();
+        let replacement =
+            signed_snapshot("120", vec![level("0.5", "50")], vec![level("0.6", "60")]);
+        assert!(matches!(
+            snapshot_book.apply_book_snapshot_checked_at(&replacement, 1_002),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert_eq!(snapshot_book.counters().pending_batch_flushes, 1);
+        assert!(snapshot_book.verified_ws_hash_chain().is_empty());
+        let tick = TickSizeChangeEvent {
+            asset_id: "asset-a".to_owned(),
+            market: "market-a".to_owned(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "120".to_owned(),
+        };
+        assert!(pending.apply_tick_size_change_at(&tick, 1_002));
+        assert_eq!(pending.counters().pending_batch_flushes, 1);
     }
 
     #[test]

@@ -181,6 +181,8 @@ pub struct ReferenceEvidenceDocument {
 pub struct ReferenceAssetRead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_archive: Option<ReferenceRetiredArchiveIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_prefix: Option<ReferenceClosedPrefixArchive>,
     pub top: Option<ViewTopDocument>,
     pub snapshot: Option<ViewSnapshotDocument>,
     pub evidence: Option<ReferenceEvidenceDocument>,
@@ -197,6 +199,31 @@ pub struct ReferenceRetiredArchiveIdentity {
     pub root_causal_seq: u64,
     /// SHA-256 of the exact outer archive JSON returned by Redis.
     pub payload_sha256: String,
+}
+
+/// Separately typed closed-prefix authority. Top/snapshot/evidence remain the original anchor S.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceClosedPrefixArchive {
+    pub schema_version: u8,
+    pub kind: String,
+    pub source: String,
+    pub producer_instance_id: String,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub root_causal_seq: u64,
+    pub prefix: ReferenceLineageDescriptor,
+    pub closure: ReferenceJournalRecord,
+    pub seal: ReferenceClosedPrefixSeal,
+    pub payload_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceClosedPrefixSeal {
+    pub archived_at_ms: u64,
+    pub archive_revision: u64,
+    pub global_invalidation_epoch: u64,
+    pub ingress_fence: ReferenceIngressFence,
+    pub journal: ReferenceJournalCheckpoint,
 }
 
 /// Sidecar mapping from a run-local raw id to one exact physical raw JSON line.
@@ -301,15 +328,30 @@ pub struct ReferenceJournalRecord {
     pub schema_version: u8,
     pub run_id: String,
     pub causal_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_started_at_ms: Option<u64>,
     pub asset_id: String,
     pub condition_id: String,
     pub source: ReferenceMutationSource,
     pub disposition: ReferenceDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ReferenceCausalContext>,
     pub before: ReferenceBookState,
     pub after: ReferenceBookState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub barrier_reason: Option<String>,
+}
+
+pub(crate) fn journal_schema_valid(record: &ReferenceJournalRecord) -> bool {
+    match record.schema_version {
+        1 => record.mutation_started_at_ms.is_none(),
+        2 => record
+            .mutation_started_at_ms
+            .is_some_and(|started| started > 0),
+        _ => false,
+    }
 }
 
 /// Streaming-scanner proof that a run-local sequence was checked through a checkpoint.
@@ -419,6 +461,8 @@ pub enum ReconciliationFailureReason {
     MissingEvidence,
     AwaitingRetiredEvidence,
     RetiredEvidenceInvalid,
+    ClosedPrefixInvalid,
+    ConvergenceAfterClosure,
     UnsupportedSchema,
     GateNotReady,
     GateChanged,
@@ -471,6 +515,8 @@ impl ReconciliationFailureReason {
             Self::MissingEvidence => "missing_evidence",
             Self::AwaitingRetiredEvidence => "awaiting_retired_evidence",
             Self::RetiredEvidenceInvalid => "retired_evidence_invalid",
+            Self::ClosedPrefixInvalid => "closed_prefix_invalid",
+            Self::ConvergenceAfterClosure => "convergence_after_closure",
             Self::UnsupportedSchema => "unsupported_schema",
             Self::GateNotReady => "gate_not_ready",
             Self::GateChanged => "gate_changed",
@@ -563,6 +609,7 @@ struct ReplayResult {
     candidates: Vec<CandidateReplayMatch>,
     convergence_causal_seq: Option<u64>,
     tail_book: OrderBook,
+    anchor_book: Option<OrderBook>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,7 +640,7 @@ pub fn preflight_reference_fork(
         gate_first,
         proof_end_ms,
     )?;
-    validate_retired_archive(
+    validate_archive(
         input.asset_first,
         input.source,
         &input.observation.asset_id,
@@ -602,13 +649,17 @@ pub fn preflight_reference_fork(
         input.expected_root_causal_seq,
         gate_token,
     )?;
-    let (_, _, evidence, lineage) = validate_asset_read(
+    let _ = validate_asset_read(
         input.asset_first,
         &input.observation.asset_id,
         &input.observation.condition_id,
         input.expected_producer_instance_id,
         gate_token,
     )?;
+    let authority = proof_evidence(input.asset_first)?;
+    let evidence = authority.as_ref();
+    let lineage = validate_lineage(evidence, gate_token)?;
+    validate_closure_time(input.asset_first, proof_end_ms)?;
     validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
     validate_candidate_input(input.observation)?;
     validate_candidate_classification_input(input.observation)?;
@@ -660,7 +711,7 @@ fn verify_reference_fork_inner(
     if input.asset_first != input.asset_second {
         return Err(ReconciliationFailureReason::AssetReadChanged);
     }
-    validate_retired_archive(
+    validate_archive(
         &input.asset_first,
         &input.source,
         &input.observation.asset_id,
@@ -669,19 +720,52 @@ fn verify_reference_fork_inner(
         input.expected_root_causal_seq,
         gate_token,
     )?;
-    let (top, snapshot, evidence, lineage) = validate_asset_read(
+    let (top, snapshot, anchor, anchor_lineage) = validate_asset_read(
         &input.asset_first,
         &input.observation.asset_id,
         &input.observation.condition_id,
         &input.expected_producer_instance_id,
         gate_token,
     )?;
+    let authority = proof_evidence(&input.asset_first)?;
+    let evidence = authority.as_ref();
+    let lineage = validate_lineage(evidence, gate_token)?;
+    validate_closure_time(&input.asset_first, proof_end_ms)?;
     validate_evidence_gate_time(evidence, gate_first, proof_end_ms)?;
     validate_evidence_gate_time(evidence, gate_second, proof_end_ms)?;
     validate_stable_prefixes(&input.scan)?;
-    let raw = validate_raw_evidence(&input.scan, evidence, lineage, stop)?;
-    let journal = validate_journal(&input.scan, evidence, lineage, stop)?;
-    validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage, stop)?;
+    let closed = input.asset_first.closed_prefix.as_ref();
+    let raw_from = if closed.is_some() {
+        input
+            .scan
+            .journal
+            .iter()
+            .filter_map(|record| {
+                record
+                    .context
+                    .as_ref()
+                    .map(|context| context.raw().raw_record_id)
+            })
+            .min()
+            .unwrap_or(lineage.root_raw_id)
+            .min(lineage.root_raw_id)
+    } else {
+        lineage.root_raw_id
+    };
+    let raw = validate_raw_evidence(&input.scan, evidence, lineage, raw_from, stop)?;
+    let journal = validate_journal(&input.scan, evidence, lineage, closed, stop)?;
+    if let Some(closed) = closed {
+        validate_closed_raw_completeness(
+            &input.scan,
+            &raw,
+            evidence,
+            closed,
+            input.convergence.checked_at_ms,
+            stop,
+        )?;
+    } else {
+        validate_raw_to_journal_completeness(&input.scan, &journal, evidence, lineage, stop)?;
+    }
     validate_candidate_input(&input.observation)?;
     validate_candidate_classification_input(&input.observation)?;
     validate_convergence_input(
@@ -690,17 +774,41 @@ fn verify_reference_fork_inner(
         evidence.view_version,
     )?;
 
-    let replay = replay_lineage(raw, &journal, evidence, lineage, input, stop)?;
-    let tail_is_ws_book_mutation = journal.last().is_some_and(|record| {
-        record.source == ReferenceMutationSource::WsBook
-            && record.disposition == ReferenceDisposition::VerifiedMutation
-    });
+    let anchor_seq = input
+        .asset_first
+        .closed_prefix
+        .as_ref()
+        .map(|_| anchor_lineage.tail_seq);
+    let replay = replay_lineage(raw, &journal, evidence, lineage, input, anchor_seq, stop)?;
+    if anchor_seq.is_some() && replay.anchor_book.is_none() {
+        return Err(ReconciliationFailureReason::ClosedPrefixInvalid);
+    }
+    if let Some(book) = &replay.anchor_book {
+        if replay_chain(book) != snapshot.verified_ws_hash_chain
+            || !materialized_chain_valid(
+                &snapshot.verified_ws_hash_chain,
+                &snapshot.timestamp,
+                &snapshot.last_verified_hash,
+                snapshot.published_at_ms,
+            )
+        {
+            return Err(ReconciliationFailureReason::ReplayVerifiedChainMismatch);
+        }
+    }
+    let materialized_tail_seq = anchor_seq.unwrap_or(lineage.tail_seq);
+    let tail_is_ws_book_mutation = journal
+        .iter()
+        .find(|record| record.causal_seq == materialized_tail_seq)
+        .is_some_and(|record| {
+            record.source == ReferenceMutationSource::WsBook
+                && record.disposition == ReferenceDisposition::VerifiedMutation
+        });
     validate_materialized_tail(
         top,
         snapshot,
-        evidence,
-        lineage,
-        &replay.tail_book,
+        anchor,
+        anchor_lineage,
+        replay.anchor_book.as_ref().unwrap_or(&replay.tail_book),
         tail_is_ws_book_mutation,
     )?;
     let evidence_tail_book = replay_orderbook_response(&replay.tail_book, evidence)?;
@@ -715,7 +823,29 @@ fn verify_reference_fork_inner(
         .convergence_causal_seq
         .ok_or(ReconciliationFailureReason::ConvergenceNotAtTail)?;
     let evidence_manifest = ReferenceForkEvidenceManifest {
-        schema_version: PROOF_MANIFEST_SCHEMA_VERSION,
+        schema_version: if input.asset_first.closed_prefix.is_some() {
+            4
+        } else {
+            PROOF_MANIFEST_SCHEMA_VERSION
+        },
+        closed_prefix_anchor: replay
+            .anchor_book
+            .as_ref()
+            .map(|book| {
+                Ok::<_, ReconciliationFailureReason>(crate::model::ClosedPrefixAnchorWitness {
+                    causal_seq: anchor_lineage.tail_seq,
+                    journal_record: serde_json::to_value(
+                        journal
+                            .iter()
+                            .find(|record| record.causal_seq == anchor_lineage.tail_seq)
+                            .ok_or(ReconciliationFailureReason::ClosedPrefixInvalid)?,
+                    )
+                    .map_err(|_| ReconciliationFailureReason::ClosedPrefixInvalid)?,
+                    book: replay_orderbook_response(book, anchor)?,
+                    verified_ws_hash_chain: replay_chain(book),
+                })
+            })
+            .transpose()?,
         epoch_scoped: input.scan.epoch_scoped,
         source: input.source.clone(),
         verified_at_ms: input.verified_at_ms,
@@ -1145,6 +1275,353 @@ fn validate_gate<'a>(
     })
 }
 
+fn validate_closure_time(
+    read: &ReferenceAssetRead,
+    proof_end_ms: u64,
+) -> Result<(), ReconciliationFailureReason> {
+    if read.closed_prefix.as_ref().is_some_and(|closed| {
+        closed
+            .closure
+            .mutation_started_at_ms
+            .is_none_or(|started| started <= proof_end_ms)
+    }) {
+        return Err(ReconciliationFailureReason::ConvergenceAfterClosure);
+    }
+    Ok(())
+}
+
+/// Report projection revalidates the new archive domain; legacy manifest3 never enters this path.
+pub(crate) fn closed_manifest_matches(
+    candidate: &crate::model::ReferenceForkCandidate,
+    proof: &ReferenceForkProof,
+    decided_at_ms: u64,
+) -> bool {
+    fn checked(
+        candidate: &crate::model::ReferenceForkCandidate,
+        proof: &ReferenceForkProof,
+        decided_at_ms: u64,
+    ) -> Option<()> {
+        let m = &proof.evidence_manifest;
+        let first: ReferenceAssetRead = serde_json::from_value(m.asset_first.clone()).ok()?;
+        let second: ReferenceAssetRead = serde_json::from_value(m.asset_second.clone()).ok()?;
+        let g1: ReferenceEvidenceGate = serde_json::from_value(m.gate_first.clone()).ok()?;
+        let g2: ReferenceEvidenceGate = serde_json::from_value(m.gate_second.clone()).ok()?;
+        let closed = first.closed_prefix.as_ref()?;
+        let anchor_witness = m.closed_prefix_anchor.as_ref()?;
+        let anchor_top = first.top.as_ref()?;
+        let anchor_snapshot = first.snapshot.as_ref()?;
+        let anchor_evidence = first.evidence.as_ref()?;
+        let anchor_record: ReferenceJournalRecord =
+            serde_json::from_value(anchor_witness.journal_record.clone()).ok()?;
+        let classification_chains = match &proof.classification {
+            ReferenceForkClassification::UpstreamReferenceFork(chains) => chains,
+            ReferenceForkClassification::ExpiredAuthorizedPrefix(witness) => &witness.chains,
+        };
+        if anchor_witness.causal_seq == proof.candidate_causal_seq
+            && !classification_chains
+                .replay_candidate_states
+                .iter()
+                .any(|state| {
+                    state.causal_seq == anchor_witness.causal_seq
+                        && state.verified_ws_hash_chain == anchor_witness.verified_ws_hash_chain
+                })
+        {
+            return None;
+        }
+        if m.schema_version != 4
+            || first != second
+            || m.asset_first != m.asset_second
+            || m.gate_freshness_ms == 0
+            || m.gate_second_read_at_ms < m.gate_first_read_at_ms
+            || m.verified_at_ms < m.gate_second_read_at_ms
+            || decided_at_ms < m.verified_at_ms
+            || g2.published_at_ms < g1.published_at_ms
+            || candidate.reference_producer_instance_id.as_deref()
+                != Some(&proof.producer_instance_id)
+            || candidate.reference_root_causal_seq != Some(proof.root_causal_seq)
+            || Some(anchor_witness.causal_seq) != anchor_evidence.lineage.tail_causal_seq
+            || anchor_witness.book.asset_id != candidate.asset_id
+            || anchor_witness.book.market != candidate.condition_id
+            || anchor_witness.book.timestamp != anchor_evidence.timestamp
+            || anchor_witness.book.hash != anchor_evidence.last_verified_hash
+            || generate_orderbook_summary_hash(&anchor_witness.book)
+                .ok()
+                .as_deref()
+                != Some(anchor_evidence.last_verified_hash.as_str())
+            || anchor_snapshot.bids != anchor_witness.book.bids
+            || anchor_snapshot.asks != anchor_witness.book.asks
+            || anchor_top.best_bid != anchor_witness.book.bids.first().cloned()
+            || anchor_top.best_ask != anchor_witness.book.asks.first().cloned()
+            || anchor_snapshot.verified_ws_hash_chain != anchor_witness.verified_ws_hash_chain
+            || !materialized_chain_valid(
+                &anchor_witness.verified_ws_hash_chain,
+                &anchor_evidence.timestamp,
+                &anchor_evidence.last_verified_hash,
+                anchor_evidence.published_at_ms,
+            )
+            || !journal_schema_valid(&anchor_record)
+            || anchor_record.causal_seq != anchor_witness.causal_seq
+            || anchor_record.run_id != proof.producer_instance_id
+            || anchor_record.asset_id != candidate.asset_id
+            || anchor_record.condition_id != candidate.condition_id
+            || Some(&anchor_record.after) != anchor_evidence.lineage.tail_state.as_ref()
+            || (matches!(
+                (anchor_record.source, anchor_record.disposition),
+                (
+                    ReferenceMutationSource::WsBook,
+                    ReferenceDisposition::VerifiedRoot | ReferenceDisposition::VerifiedMutation
+                ) | (
+                    ReferenceMutationSource::RestResync,
+                    ReferenceDisposition::VerifiedRoot
+                )
+            ) && !anchor_witness.verified_ws_hash_chain.is_empty())
+        {
+            return None;
+        }
+        let token = validate_gate(
+            &m.source,
+            m.gate_first_read_at_ms,
+            m.gate_freshness_ms,
+            &g1,
+            proof.convergence_checked_at_ms,
+        )
+        .ok()?;
+        let second_token = validate_gate(
+            &m.source,
+            m.gate_second_read_at_ms,
+            m.gate_freshness_ms,
+            &g2,
+            proof.convergence_checked_at_ms,
+        )
+        .ok()?;
+        if token.producer_instance_id != second_token.producer_instance_id
+            || token.global_invalidation_epoch != second_token.global_invalidation_epoch
+            || token.raw_gap_epoch != second_token.raw_gap_epoch
+        {
+            return None;
+        }
+        validate_archive(
+            &first,
+            &m.source,
+            &candidate.asset_id,
+            &candidate.condition_id,
+            &proof.producer_instance_id,
+            proof.root_causal_seq,
+            token,
+        )
+        .ok()?;
+        validate_asset_read(
+            &first,
+            &candidate.asset_id,
+            &candidate.condition_id,
+            &proof.producer_instance_id,
+            token,
+        )
+        .ok()?;
+        validate_closure_time(&first, proof.convergence_checked_at_ms).ok()?;
+        let effective = proof_evidence(&first).ok()?;
+        let e = effective.as_ref();
+        let lineage = validate_lineage(e, token).ok()?;
+        validate_evidence_gate_time(e, &g1, proof.convergence_checked_at_ms).ok()?;
+        validate_evidence_gate_time(e, &g2, proof.convergence_checked_at_ms).ok()?;
+        let raw = &e.journal.raw;
+        let raw_name = format!("{}.jsonl", m.source);
+        let index_name = format!("{}.jsonl.index.jsonl", m.source);
+        let journal_name = format!("{}.reference-journal-v1.jsonl", m.source);
+        if m.source.is_empty()
+            || m.source.len() > 64
+            || !m
+                .source
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !raw.base_path.is_absolute()
+            || !raw.index_path.is_absolute()
+            || !e.journal.path.is_absolute()
+            || raw.base_path.parent() != raw.index_path.parent()
+            || raw.base_path.parent() != e.journal.path.parent()
+            || raw.base_path.file_name().and_then(|v| v.to_str()) != Some(&raw_name)
+            || raw.index_path.file_name().and_then(|v| v.to_str()) != Some(&index_name)
+            || e.journal.path.file_name().and_then(|v| v.to_str()) != Some(&journal_name)
+            || (m.epoch_scoped && !managed_epoch_path(&raw.base_path, &proof.producer_instance_id))
+            || e.view_version != proof.evidence_view_version
+            || e.view_version <= proof.convergence_view_version
+            || e.global_invalidation_epoch != proof.global_invalidation_epoch
+            || e.timestamp != proof.evidence_tail_timestamp
+            || e.last_verified_hash != proof.evidence_tail_hash
+            || lineage.root_seq != proof.root_causal_seq
+            || lineage.tail_seq != proof.evidence_tail_causal_seq
+            || lineage.root_raw_id != proof.root_raw_record_id
+            || lineage.tail_raw_id != proof.evidence_tail_raw_record_id
+            || lineage.max_raw_id != proof.max_raw_record_id
+            || lineage.raw_gap_epoch != proof.raw_gap_epoch
+            || e.recovery_token.incarnation != proof.recovery_incarnation
+            || e.recovery_token.revision != proof.recovery_revision
+            || raw.persisted_record_id != m.raw_index_scanned_through
+            || e.journal.persisted_causal_seq != m.journal_scanned_through
+            || !m.raw_index_sequence_complete
+            || !m.journal_sequence_complete
+            || m.raw_index_retained_mapping_records == 0
+            || m.raw_index_retained_target_records == 0
+            || m.journal_retained_target_records < 2
+            || m.raw_index_retained_target_records > m.journal_retained_target_records
+            || m.raw_index_retained_mapping_records
+                > m.raw_index_scanned_through
+                    .saturating_sub(m.raw_index_scanned_from)
+                    .saturating_add(1)
+            || m.journal_retained_target_records
+                > m.journal_scanned_through
+                    .saturating_sub(m.journal_scanned_from)
+                    .saturating_add(1)
+            || m.raw_index_scanned_from == 0
+            || m.raw_index_scanned_from > lineage.root_raw_id
+            || closed
+                .closure
+                .context
+                .as_ref()
+                .is_some_and(|context| m.raw_index_scanned_from > context.raw().raw_record_id)
+            || !m.raw_index_range.covers_sequence(
+                m.raw_index_scanned_from,
+                m.raw_index_scanned_through,
+                m.raw_index_scanned_from,
+                m.epoch_scoped,
+            )
+            || !m.journal_range.covers_sequence(
+                m.journal_scanned_from,
+                m.journal_scanned_through,
+                lineage.root_seq,
+                m.epoch_scoped,
+            )
+            || !crate::model::raw_ranges_valid(&m.raw_segment_ranges, m.epoch_scoped)
+        {
+            return None;
+        }
+        Some(())
+    }
+    checked(candidate, proof, decided_at_ms).is_some()
+}
+
+fn validate_archive(
+    read: &ReferenceAssetRead,
+    source: &str,
+    asset: &str,
+    condition: &str,
+    producer: &str,
+    root: u64,
+    gate: SemanticGate<'_>,
+) -> Result<(), ReconciliationFailureReason> {
+    let Some(closed) = &read.closed_prefix else {
+        return validate_retired_archive(read, source, asset, condition, producer, root, gate);
+    };
+    let anchor = read
+        .evidence
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let prefix = &closed.prefix;
+    let closure = &closed.closure;
+    let seal = &closed.seal;
+    let started = closure
+        .mutation_started_at_ms
+        .ok_or(ReconciliationFailureReason::GateTimeInvalid)?;
+    if read.retired_archive.is_some()
+        || closed.schema_version != 1
+        || closed.kind != "closed_prefix_v1"
+        || closed.source != source
+        || closed.producer_instance_id != producer
+        || closed.asset_id != asset
+        || closed.condition_id != condition
+        || root == 0
+        || closed.root_causal_seq != root
+        || prefix.root_causal_seq != Some(root)
+        || anchor.lineage.root_causal_seq != Some(root)
+        || prefix.root_state != anchor.lineage.root_state
+        || prefix.root_raw_record_id != anchor.lineage.root_raw_record_id
+        || prefix.connection_generation != anchor.lineage.connection_generation
+        || prefix.raw_gap_epoch != anchor.lineage.raw_gap_epoch
+        || anchor
+            .lineage
+            .tail_causal_seq
+            .zip(prefix.tail_causal_seq)
+            .is_none_or(|(s, t)| s > t)
+        || prefix.tail_state.as_ref() != Some(&closure.before)
+        || prefix
+            .tail_causal_seq
+            .is_none_or(|tail| tail >= closure.causal_seq)
+        || closure.schema_version != 2
+        || closure.run_id != producer
+        || closure.asset_id != asset
+        || closure.condition_id != condition
+        || !(matches!(
+            closure.disposition,
+            ReferenceDisposition::Barrier | ReferenceDisposition::VerifiedRoot
+        ) || closure.barrier_reason.is_some())
+        || closure.barrier_reason.as_deref() == Some("asset_retired")
+        || anchor.view_version == 0
+        || anchor.ingress_fence.started_at_ms == 0
+        || anchor.published_at_ms < anchor.ingress_fence.started_at_ms
+        || anchor.published_at_ms > seal.archived_at_ms
+        || started == 0
+        || started < anchor.ingress_fence.started_at_ms
+        || seal.ingress_fence.started_at_ms < started
+        || seal.archived_at_ms < seal.ingress_fence.started_at_ms
+        || seal.archive_revision <= anchor.view_version
+        || seal.journal.persisted_causal_seq < closure.causal_seq
+        || closure.context.as_ref().is_some_and(|context| {
+            context.raw().raw_record_id > seal.journal.raw.persisted_record_id
+        })
+        || anchor.global_invalidation_epoch > seal.global_invalidation_epoch
+        || seal.global_invalidation_epoch != gate.global_invalidation_epoch
+        || seal.journal.raw.gap_epoch != gate.raw_gap_epoch
+        || prefix.raw_gap_epoch != Some(gate.raw_gap_epoch)
+        || anchor.journal.path != seal.journal.path
+        || anchor.journal.raw.base_path != seal.journal.raw.base_path
+        || anchor.journal.raw.index_path != seal.journal.raw.index_path
+        || anchor.journal.accepted_causal_seq > seal.journal.accepted_causal_seq
+        || anchor.journal.raw.accepted_record_id > seal.journal.raw.accepted_record_id
+        || !valid_sha256_hex(&closed.payload_sha256)
+    {
+        return Err(ReconciliationFailureReason::ClosedPrefixInvalid);
+    }
+    Ok(())
+}
+
+/// Derived replay authority, not a rewritten materialized anchor or a Redis view.
+pub(crate) fn proof_evidence(
+    read: &ReferenceAssetRead,
+) -> Result<std::borrow::Cow<'_, ReferenceEvidenceDocument>, ReconciliationFailureReason> {
+    let anchor = read
+        .evidence
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    let Some(closed) = &read.closed_prefix else {
+        return Ok(std::borrow::Cow::Borrowed(anchor));
+    };
+    let tail = closed
+        .prefix
+        .tail_state
+        .as_ref()
+        .ok_or(ReconciliationFailureReason::LineageIncomplete)?;
+    let mut authority = anchor.clone();
+    authority.view_version = closed.seal.archive_revision;
+    authority.published_at_ms = closed.seal.archived_at_ms;
+    authority.ingress_fence = closed.seal.ingress_fence;
+    authority.journal = closed.seal.journal.clone();
+    authority.lineage = closed.prefix.clone();
+    authority.global_invalidation_epoch = closed.seal.global_invalidation_epoch;
+    authority.timestamp = tail
+        .timestamp
+        .clone()
+        .ok_or(ReconciliationFailureReason::LineageIncomplete)?;
+    authority.last_verified_hash = tail
+        .verified_hash()
+        .ok_or(ReconciliationFailureReason::LineageIncomplete)?
+        .to_owned();
+    authority.recovery_token = ReferenceRecoveryToken {
+        incarnation: tail.recovery_incarnation,
+        revision: tail.recovery_revision,
+    };
+    Ok(std::borrow::Cow::Owned(authority))
+}
+
 fn validate_retired_archive(
     read: &ReferenceAssetRead,
     source: &str,
@@ -1154,6 +1631,9 @@ fn validate_retired_archive(
     expected_root_causal_seq: u64,
     gate: SemanticGate<'_>,
 ) -> Result<(), ReconciliationFailureReason> {
+    if read.closed_prefix.is_some() {
+        return Err(ReconciliationFailureReason::ClosedPrefixInvalid);
+    }
     let archive = read
         .retired_archive
         .as_ref()
@@ -1240,6 +1720,17 @@ fn validate_asset_read<'a>(
         .evidence
         .as_ref()
         .ok_or(ReconciliationFailureReason::MissingEvidence)?;
+    // The original Applied anchor was captured at S. Its identity/fence is checked as S;
+    // the separate closed-prefix seal is the later authority, never substituted into these views.
+    let gate = if read.closed_prefix.is_some() {
+        SemanticGate {
+            producer_instance_id: gate.producer_instance_id,
+            global_invalidation_epoch: evidence.global_invalidation_epoch,
+            raw_gap_epoch: gate.raw_gap_epoch,
+        }
+    } else {
+        gate
+    };
     if top.schema_version != VIEW_SCHEMA_VERSION
         || snapshot.schema_version != VIEW_SCHEMA_VERSION
         || evidence.schema_version != EVIDENCE_SCHEMA_VERSION
@@ -1283,6 +1774,14 @@ fn validate_asset_read<'a>(
     {
         return Err(ReconciliationFailureReason::GateChanged);
     }
+    let lineage = validate_lineage(evidence, gate)?;
+    Ok((top, snapshot, evidence, lineage))
+}
+
+fn validate_lineage<'a>(
+    evidence: &'a ReferenceEvidenceDocument,
+    gate: SemanticGate<'_>,
+) -> Result<CompleteLineage<'a>, ReconciliationFailureReason> {
     let descriptor = &evidence.lineage;
     if !matches!(descriptor.status, ReferenceLineageStatus::Complete)
         || descriptor.lineage_truncated
@@ -1358,7 +1857,7 @@ fn validate_asset_read<'a>(
     {
         return Err(ReconciliationFailureReason::LineageIncomplete);
     }
-    Ok((top, snapshot, evidence, lineage))
+    Ok(lineage)
 }
 
 fn validate_stable_prefixes(
@@ -1377,6 +1876,7 @@ fn validate_raw_evidence(
     scan: &ReferenceEvidenceScan,
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
+    raw_from: u64,
     stop: &ProofCancellation,
 ) -> Result<BTreeMap<u64, DecodedRawRecord>, ReconciliationFailureReason> {
     let coverage = &scan.raw_index_coverage;
@@ -1395,7 +1895,7 @@ fn validate_raw_evidence(
         || !scan.raw_index_range.covers_sequence(
             coverage.scanned_from,
             coverage.scanned_through,
-            lineage.root_raw_id,
+            raw_from,
             scan.epoch_scoped,
         )
         || coverage.retained_mapping_records
@@ -1510,6 +2010,7 @@ fn validate_journal<'a>(
     scan: &'a ReferenceEvidenceScan,
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
+    closed: Option<&ReferenceClosedPrefixArchive>,
     stop: &ProofCancellation,
 ) -> Result<Vec<&'a ReferenceJournalRecord>, ReconciliationFailureReason> {
     let coverage = &scan.journal_coverage;
@@ -1530,7 +2031,7 @@ fn validate_journal<'a>(
     let mut seen_sequences = BTreeSet::new();
     for record in &scan.journal {
         check_verification_stop(stop)?;
-        if record.schema_version != EVIDENCE_SCHEMA_VERSION {
+        if !journal_schema_valid(record) {
             return Err(ReconciliationFailureReason::UnsupportedSchema);
         }
         if record.run_id != evidence.producer_instance_id
@@ -1550,12 +2051,30 @@ fn validate_journal<'a>(
                 && record.causal_seq <= lineage.tail_seq
         })
         .collect::<Vec<_>>();
-    if target.len() != scan.journal.len()
+    if (closed.is_none() && target.len() != scan.journal.len())
         || target
             .windows(2)
             .any(|pair| pair[0].causal_seq >= pair[1].causal_seq)
     {
         return Err(ReconciliationFailureReason::JournalInvalid);
+    }
+    if let Some(closed) = closed {
+        if scan.journal.iter().any(|record| {
+            record.asset_id != evidence.asset_id
+                || record.condition_id != evidence.condition_id
+                || record.causal_seq < lineage.root_seq
+        }) || scan
+            .journal
+            .windows(2)
+            .any(|pair| pair[0].causal_seq >= pair[1].causal_seq)
+            || scan
+                .journal
+                .iter()
+                .find(|record| record.causal_seq > lineage.tail_seq)
+                != Some(&closed.closure)
+        {
+            return Err(ReconciliationFailureReason::ClosedPrefixInvalid);
+        }
     }
     if target.first().map(|record| record.causal_seq) != Some(lineage.root_seq)
         || target.last().map(|record| record.causal_seq) != Some(lineage.tail_seq)
@@ -1639,6 +2158,186 @@ fn validate_journal<'a>(
         return Err(ReconciliationFailureReason::JournalContinuityMismatch);
     }
     Ok(target)
+}
+
+fn validate_closed_raw_completeness(
+    scan: &ReferenceEvidenceScan,
+    raw: &BTreeMap<u64, DecodedRawRecord>,
+    evidence: &ReferenceEvidenceDocument,
+    closed: &ReferenceClosedPrefixArchive,
+    convergence_checked_at_ms: u64,
+    stop: &ProofCancellation,
+) -> Result<(), ReconciliationFailureReason> {
+    let mut mapped = BTreeMap::new();
+    let mut frames = BTreeMap::new();
+    let mut frame_ids = BTreeMap::new();
+    let mut ws_positions = BTreeMap::new();
+    let mut rest_receipts = BTreeSet::new();
+    for record in &scan.journal {
+        check_verification_stop(stop)?;
+        let Some(context) = &record.context else {
+            continue;
+        };
+        let receipt = context.raw();
+        if receipt.run_id != evidence.producer_instance_id
+            || receipt.gap_epoch != evidence.journal.raw.gap_epoch
+            || receipt.raw_record_id == 0
+            || record
+                .connection_generation
+                .is_some_and(|generation| generation != context.connection_generation())
+        {
+            return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+        }
+        let input = raw
+            .get(&receipt.raw_record_id)
+            .ok_or(ReconciliationFailureReason::RawMappingMissing)?;
+        // C is an explicitly timed boundary. A later target input cannot be excluded just because
+        // its causal commit followed C if it had already arrived during the observation window.
+        if record.causal_seq > closed.closure.causal_seq
+            && input.line.recv_ts_us <= checked_at_cutoff_us(convergence_checked_at_ms)
+        {
+            return Err(ReconciliationFailureReason::ConvergenceAfterClosure);
+        }
+        match context {
+            ReferenceCausalContext::Ws(context) => {
+                let position = (context.frame_ordinal, context.event_ordinal);
+                if context.frame_ordinal == 0
+                    || ws_positions
+                        .insert(context.connection_generation, position)
+                        .is_some_and(|previous| previous >= position)
+                {
+                    return Err(ReconciliationFailureReason::JournalContinuityMismatch);
+                }
+                let event = ws_event_at(input, context.event_ordinal)?;
+                if !event_requires_target_journal(
+                    &event,
+                    &evidence.asset_id,
+                    &evidence.condition_id,
+                ) {
+                    return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+                }
+                if !matches!(
+                    (record.source, &event),
+                    (ReferenceMutationSource::WsBook, MarketEvent::Book(_))
+                        | (
+                            ReferenceMutationSource::WsPriceChange,
+                            MarketEvent::PriceChange(_)
+                        )
+                        | (
+                            ReferenceMutationSource::WsTickSize,
+                            MarketEvent::TickSizeChange(_)
+                        )
+                        | (
+                            ReferenceMutationSource::WsLastTradePrice,
+                            MarketEvent::LastTradePrice(_)
+                        )
+                        | (
+                            ReferenceMutationSource::WsContinuityBarrier,
+                            MarketEvent::MarketResolved(_)
+                        )
+                ) {
+                    return Err(ReconciliationFailureReason::RawMappingMissing);
+                }
+                let expected_ordinal = match &event {
+                    MarketEvent::PriceChange(change) => Some(
+                        change
+                            .price_changes
+                            .iter()
+                            .map(|change| &change.asset_id)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .position(|asset| asset == &evidence.asset_id)
+                            .ok_or(ReconciliationFailureReason::AssetIdentityMismatch)?,
+                    ),
+                    MarketEvent::Book(_) | MarketEvent::TickSizeChange(_) => Some(0),
+                    MarketEvent::MarketResolved(event) if !event.assets_ids.is_empty() => Some(
+                        event
+                            .assets_ids
+                            .iter()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .position(|asset| asset == &evidence.asset_id)
+                            .ok_or(ReconciliationFailureReason::AssetIdentityMismatch)?,
+                    ),
+                    MarketEvent::LastTradePrice(_) if context.asset_ordinal > 1 => {
+                        return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+                    }
+                    _ => None,
+                };
+                if expected_ordinal.is_some_and(|ordinal| {
+                    usize::try_from(context.asset_ordinal).ok() != Some(ordinal)
+                }) {
+                    return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+                }
+                let frame_key = (context.connection_generation, receipt.raw_record_id);
+                if frames
+                    .insert(frame_key, context.frame_ordinal)
+                    .is_some_and(|previous| previous != context.frame_ordinal)
+                    || frame_ids
+                        .insert(
+                            (context.connection_generation, context.frame_ordinal),
+                            receipt.raw_record_id,
+                        )
+                        .is_some_and(|previous| previous != receipt.raw_record_id)
+                    || mapped
+                        .insert(
+                            RawTargetEvent {
+                                raw_record_id: receipt.raw_record_id,
+                                event_ordinal: context.event_ordinal,
+                            },
+                            record.causal_seq,
+                        )
+                        .is_some()
+                {
+                    return Err(ReconciliationFailureReason::RawEventUnjournaled);
+                }
+            }
+            ReferenceCausalContext::Rest(_) => {
+                if input.line.kind != RecordingKind::RestBook
+                    || record.source != ReferenceMutationSource::RestResync
+                    || !rest_receipts.insert(receipt.raw_record_id)
+                {
+                    return Err(ReconciliationFailureReason::RawMappingMissing);
+                }
+                let snapshot: OrderBookResponse =
+                    serde_json::from_value(input.line.payload.clone())
+                        .map_err(|_| ReconciliationFailureReason::RawIndexInvalid)?;
+                if snapshot.asset_id != evidence.asset_id
+                    || snapshot.market != evidence.condition_id
+                {
+                    return Err(ReconciliationFailureReason::AssetIdentityMismatch);
+                }
+            }
+        }
+    }
+    let events = scan
+        .target_raw_events
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if events.len() != scan.target_raw_events.len() || events != mapped.keys().copied().collect() {
+        return Err(ReconciliationFailureReason::RawEventUnjournaled);
+    }
+    // Re-decode every retained payload; a scanner cannot hide a sibling ordinal inside a frame.
+    for (raw_id, input) in raw {
+        check_verification_stop(stop)?;
+        if input.line.kind != RecordingKind::WsEvent {
+            continue;
+        }
+        let frame: MarketEventFrame = serde_json::from_value(input.line.payload.clone())
+            .map_err(|_| ReconciliationFailureReason::RawIndexInvalid)?;
+        for (ordinal, event) in frame_events(&frame).into_iter().enumerate() {
+            if event_requires_target_journal(event, &evidence.asset_id, &evidence.condition_id)
+                && !events.contains(&RawTargetEvent {
+                    raw_record_id: *raw_id,
+                    event_ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
+                })
+            {
+                return Err(ReconciliationFailureReason::RawEventUnjournaled);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_raw_to_journal_completeness(
@@ -1746,6 +2445,7 @@ fn replay_lineage(
     evidence: &ReferenceEvidenceDocument,
     lineage: CompleteLineage<'_>,
     input: &ReferenceForkVerificationInput,
+    anchor_causal_seq: Option<u64>,
     stop: &ProofCancellation,
 ) -> Result<ReplayResult, ReconciliationFailureReason> {
     let root = journal
@@ -1769,6 +2469,7 @@ fn replay_lineage(
         &mut convergence_causal_seq,
     )?;
     let mut tail_causal_seq = root.causal_seq;
+    let mut anchor_book = (anchor_causal_seq == Some(root.causal_seq)).then(|| book.clone());
     for record in journal.iter().skip(1) {
         check_verification_stop(stop)?;
         if !state_matches_book(&record.before, &book) {
@@ -1790,6 +2491,9 @@ fn replay_lineage(
             &mut convergence_causal_seq,
         )?;
         tail_causal_seq = record.causal_seq;
+        if anchor_causal_seq == Some(record.causal_seq) {
+            anchor_book = Some(book.clone());
+        }
     }
     if tail_causal_seq != lineage.tail_seq {
         return Err(ReconciliationFailureReason::ReplayFailed);
@@ -1798,6 +2502,7 @@ fn replay_lineage(
         candidates,
         convergence_causal_seq,
         tail_book: book,
+        anchor_book,
     })
 }
 
@@ -1912,7 +2617,11 @@ fn apply_record(
         if record.context.is_some() {
             return Err(ReconciliationFailureReason::ReplayFailed);
         }
-        let _ = book.finalize_pending_batch();
+        let _ = if let Some(started) = record.mutation_started_at_ms {
+            book.finalize_pending_batch_at(started)
+        } else {
+            book.finalize_pending_batch()
+        };
         return Ok(());
     }
     let ReferenceCausalContext::Ws(context) = record
@@ -1934,7 +2643,11 @@ fn apply_record(
             if record.disposition != ReferenceDisposition::VerifiedMutation
                 || !matches!(book.sync_state(), SyncState::Synced { .. })
                 || !matches!(
-                    book.apply_book_snapshot_checked(&snapshot),
+                    if let Some(started) = record.mutation_started_at_ms {
+                        book.apply_book_snapshot_checked_at(&snapshot, started)
+                    } else {
+                        book.apply_book_snapshot_checked(&snapshot)
+                    },
                     pm_orderbook::ApplyOutcome::Applied { verified: true, .. }
                 )
             {
@@ -1942,10 +2655,18 @@ fn apply_record(
             }
         }
         (ReferenceMutationSource::WsPriceChange, MarketEvent::PriceChange(event)) => {
-            let _ = book.apply_price_change_checked(&event);
+            let _ = if let Some(started) = record.mutation_started_at_ms {
+                book.apply_price_change_checked_at(&event, started)
+            } else {
+                book.apply_price_change_checked(&event)
+            };
         }
         (ReferenceMutationSource::WsTickSize, MarketEvent::TickSizeChange(event)) => {
-            let _ = book.apply_tick_size_change(&event);
+            let _ = if let Some(started) = record.mutation_started_at_ms {
+                book.apply_tick_size_change_at(&event, started)
+            } else {
+                book.apply_tick_size_change(&event)
+            };
         }
         (ReferenceMutationSource::WsLastTradePrice, MarketEvent::LastTradePrice(event)) => {
             let _ = book.observe_last_trade_price(&event);
@@ -2024,6 +2745,46 @@ fn state_matches_book(state: &ReferenceBookState, book: &OrderBook) -> bool {
         | (ReferenceSyncState::Resyncing { .. }, SyncState::Resyncing { .. }) => false,
         _ => false,
     }
+}
+
+fn replay_chain(book: &OrderBook) -> Vec<VerifiedWsHashEntry> {
+    book.verified_ws_hash_chain()
+        .iter()
+        .map(|entry| VerifiedWsHashEntry {
+            timestamp: entry.timestamp.clone(),
+            hash: entry.hash.clone(),
+            proof_created_at_ms: entry.proof_created_at_ms,
+            valid_until_ms: entry.valid_until_ms,
+        })
+        .collect()
+}
+
+fn materialized_chain_valid(
+    chain: &[VerifiedWsHashEntry],
+    timestamp: &str,
+    hash: &str,
+    published: u64,
+) -> bool {
+    if chain.len() > VERIFIED_WS_PREFIX_RETENTION {
+        return false;
+    }
+    for (index, entry) in chain.iter().enumerate() {
+        if entry.timestamp != timestamp
+            || !valid_sha1_hex(&entry.hash)
+            || (index > 0 && chain[index - 1].hash == entry.hash)
+        {
+            return false;
+        }
+        match (entry.proof_created_at_ms, entry.valid_until_ms) {
+            (None, None) => {}
+            (Some(created), Some(until))
+                if created <= published && until.checked_sub(created) == Some(5_000) => {}
+            _ => return false,
+        }
+    }
+    chain.last().is_none_or(|tail| {
+        tail.hash == hash && tail.proof_created_at_ms.is_none() && tail.valid_until_ms.is_none()
+    })
 }
 
 fn validate_materialized_tail(

@@ -21,6 +21,18 @@ use crate::recording_retention::{RecordingFileWriter, RecordingWriterReport};
 /// Schema version of the raw-record sidecar and causal journal.
 pub const REFERENCE_EVIDENCE_SCHEMA_VERSION: u8 = 1;
 
+/// Journal v2 records the actual beginning of a mutation; raw/index and Redis v1 stay unchanged.
+pub const REFERENCE_JOURNAL_SCHEMA_VERSION: u8 = 2;
+
+/// Sample under the book write lock, before the operation whose causal record uses this time.
+pub(crate) fn mutation_started_at_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 /// Creates a cryptographically random 128-bit process/run identity.
 pub fn new_evidence_run_id() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
@@ -459,6 +471,8 @@ pub struct ReferenceJournalRecord {
     pub schema_version: u8,
     pub run_id: String,
     pub causal_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_started_at_ms: Option<u64>,
     pub asset_id: String,
     pub condition_id: String,
     pub source: ReferenceMutationSource,
@@ -476,6 +490,7 @@ pub struct ReferenceJournalRecord {
 /// Lock-scoped transition captured before the journal assigns a causal sequence.
 #[derive(Clone, Debug)]
 pub struct ReferenceTransition {
+    pub mutation_started_at_ms: u64,
     pub source: ReferenceMutationSource,
     pub disposition: ReferenceDisposition,
     pub connection_generation: Option<u64>,
@@ -483,6 +498,41 @@ pub struct ReferenceTransition {
     pub before: ReferenceBookState,
     pub after: ReferenceBookState,
     pub barrier_reason: Option<String>,
+}
+
+/// Exact documents from an Applied, Ready Redis publication. Their times/revisions never change.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceMaterializedAnchor {
+    pub top_json: String,
+    pub snapshot_json: String,
+    pub reference_evidence_json: String,
+}
+
+/// New authority for a closed prefix; this is deliberately not a catalog-retirement document.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceClosedPrefixV1 {
+    pub schema_version: u8,
+    pub kind: String,
+    pub source: String,
+    pub producer_instance_id: String,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub root_causal_seq: u64,
+    pub anchor: ReferenceMaterializedAnchor,
+    pub prefix: ReferenceLineageDescriptor,
+    pub closure: ReferenceJournalRecord,
+    pub seal: ReferenceClosedPrefixSeal,
+}
+
+/// A real post-closure writer/ingress fence and separately allocated archive revision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceClosedPrefixSeal {
+    pub archived_at_ms: u64,
+    pub archive_revision: u64,
+    pub global_invalidation_epoch: u64,
+    pub ingress_fence: ReferenceIngressFence,
+    pub journal: ReferenceJournalCheckpoint,
 }
 
 /// Bounded-journal enqueue failure. Any failure creates a permanent lineage gap.

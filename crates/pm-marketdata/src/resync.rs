@@ -1396,6 +1396,7 @@ where
         }
         let connection_generation = connection.generation;
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let (result, state_before, state_after) = {
             let Some(book) = books.get_mut(&request.asset_id) else {
                 return BeginAttempt::MissingAsset;
@@ -1448,6 +1449,7 @@ where
             state_before,
             state_after,
             "rest_resync_begin",
+            _mutation_started_at_ms,
         );
         if matches!(result, BeginAttempt::Ready { .. }) {
             self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
@@ -1503,6 +1505,7 @@ where
             };
         }
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         // Raw recording can fail during REST I/O before another WS frame observes its gap epoch.
         // Revoke only the finite-gap exception before the unchanged recovery-token CAS below.
         books.validate_transport_replay_stream(connection_generation);
@@ -1688,6 +1691,7 @@ where
         books.record_reference_ws_mutation(
             &request.asset_id,
             ReferenceTransition {
+                mutation_started_at_ms: _mutation_started_at_ms,
                 source: ReferenceMutationSource::RestResync,
                 disposition: if verified_root {
                     ReferenceDisposition::VerifiedRoot
@@ -1776,6 +1780,7 @@ where
             });
         }
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let Some(book) = books.get_mut(&request.asset_id) else {
             return Err(ResyncAssetOutcome::MissingAsset {
                 asset_id: request.asset_id.clone(),
@@ -1816,6 +1821,7 @@ where
             before,
             after,
             barrier_reason,
+            _mutation_started_at_ms,
         );
         drop(books);
         self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);

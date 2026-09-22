@@ -1852,6 +1852,7 @@ async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order
     books.record_reference_ws_mutation(
         ASSET_A_YES,
         ReferenceTransition {
+            mutation_started_at_ms: 1,
             source: ReferenceMutationSource::WsBook,
             disposition: ReferenceDisposition::VerifiedRoot,
             connection_generation: None,
@@ -1864,6 +1865,7 @@ async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order
     books.record_reference_ws_mutation(
         ASSET_A_YES,
         ReferenceTransition {
+            mutation_started_at_ms: 1,
             source: ReferenceMutationSource::WsPriceChange,
             disposition: ReferenceDisposition::VerifiedMutation,
             connection_generation: None,
@@ -2049,6 +2051,7 @@ async fn rest_root_before_fresh_dump_allows_normal_ws_mutation_but_not_a_new_gen
         books.record_reference_ws_mutation(
             ASSET_A_YES,
             ReferenceTransition {
+                mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::RestResync,
                 disposition: ReferenceDisposition::VerifiedRoot,
                 connection_generation: Some(generation),

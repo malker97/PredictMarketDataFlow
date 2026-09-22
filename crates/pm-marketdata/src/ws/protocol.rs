@@ -876,6 +876,7 @@ impl MarketWsProtocol {
         let connection_generation = self.connection_state.snapshot().generation;
         let finalized = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let mut finalized = Vec::new();
             for asset_id in books.asset_ids() {
                 let transition = {
@@ -891,7 +892,7 @@ impl MarketWsProtocol {
                         let state_before = ReferenceBookState::capture(book);
                         let counters_before = book.counters().clone();
                         let before = book.sync_state().kind();
-                        let _ = book.finalize_pending_batch();
+                        let _ = book.finalize_pending_batch_at(_mutation_started_at_ms);
                         let reason = newly_dirty_reason(book, before);
                         metrics.record_orderbook_delta(&counters_before, book.counters());
                         let state_after = ReferenceBookState::capture(book);
@@ -918,6 +919,7 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsQuietFinalize,
                         disposition,
                         connection_generation: Some(connection_generation),
@@ -977,6 +979,7 @@ impl MarketWsProtocol {
         self.connection_state.on_connected();
         let assets = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             books.record_reference_barriers_for_all(
                 ReferenceMutationSource::WsContinuityBarrier,
                 "connection_generation_started",
@@ -1020,6 +1023,7 @@ impl MarketWsProtocol {
         self.fresh_session_snapshot_assets.clear();
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_transport_disconnected_with_reference(previous_generation);
             let requests = capture_resync_requests(
                 &books,
@@ -1058,6 +1062,7 @@ impl MarketWsProtocol {
         self.increment_counter(Counter::WsRecordingFailures);
         {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             books.invalidate_transport_gap_replay();
             books.record_reference_barriers_for_all(
                 ReferenceMutationSource::WsContinuityBarrier,
@@ -1095,6 +1100,7 @@ impl MarketWsProtocol {
         let connection_generation = self.resync_connection_generation();
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
@@ -1211,6 +1217,7 @@ impl MarketWsProtocol {
         let trigger = ResyncTrigger::UnknownEvent(label.to_owned());
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
@@ -1321,6 +1328,8 @@ impl MarketWsProtocol {
                 let context = self.reference_context(0);
                 let (applied, resync_request) = {
                     let mut books = self.books.write();
+                    let _mutation_started_at_ms =
+                        crate::reference_evidence::mutation_started_at_ms();
                     let (applied, dirty_reason, state_before, state_after, resync_request) = {
                         let book = books
                             .get_mut(&asset_id)
@@ -1328,7 +1337,8 @@ impl MarketWsProtocol {
                         let state_before = ReferenceBookState::capture(book);
                         let counters_before = book.counters().clone();
                         let before = book.sync_state().kind();
-                        let applied = book.apply_tick_size_change(&event);
+                        let applied =
+                            book.apply_tick_size_change_at(&event, _mutation_started_at_ms);
                         let dirty_reason = newly_dirty_reason(book, before);
                         self.metrics
                             .record_orderbook_delta(&counters_before, book.counters());
@@ -1360,6 +1370,7 @@ impl MarketWsProtocol {
                     books.record_reference_ws_mutation(
                         &asset_id,
                         ReferenceTransition {
+                            mutation_started_at_ms: _mutation_started_at_ms,
                             source: ReferenceMutationSource::WsTickSize,
                             disposition,
                             connection_generation: None,
@@ -1411,14 +1422,44 @@ impl MarketWsProtocol {
                 if targets.is_empty() {
                     targets = self.books.read().assets_for_market(&event.market);
                 }
+                let raw_context = self.reference_context(0);
                 let (affected, missing, resync_requests) = {
                     let mut books = self.books.write();
-                    let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
-                        &targets,
-                        DirtyReason::ExternalMark,
-                        ReferenceMutationSource::WsContinuityBarrier,
-                        "market_resolved",
-                    );
+                    let _mutation_started_at_ms =
+                        crate::reference_evidence::mutation_started_at_ms();
+                    let mut affected = Vec::new();
+                    for (ordinal, asset) in targets
+                        .iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let Some(book) = books.get_mut(asset) else {
+                            continue;
+                        };
+                        let before = ReferenceBookState::capture(book);
+                        book.invalidate_resync_replay_proof();
+                        book.mark_dirty_preserving_verified_floor(DirtyReason::ExternalMark);
+                        let after = ReferenceBookState::capture(book);
+                        let context = raw_context.clone().map(|mut context| {
+                            context.asset_ordinal = u32::try_from(ordinal).unwrap_or(u32::MAX);
+                            context.into()
+                        });
+                        books.record_reference_ws_mutation(
+                            asset,
+                            ReferenceTransition {
+                                mutation_started_at_ms: _mutation_started_at_ms,
+                                source: ReferenceMutationSource::WsContinuityBarrier,
+                                disposition: ReferenceDisposition::Barrier,
+                                connection_generation: Some(connection_generation),
+                                context,
+                                before,
+                                after,
+                                barrier_reason: Some("market_resolved".to_owned()),
+                            },
+                        );
+                        affected.push(asset.clone());
+                    }
                     let missing = targets
                         .iter()
                         .filter(|asset_id| books.get(asset_id).is_none())
@@ -1465,6 +1506,7 @@ impl MarketWsProtocol {
         });
         let (outcome, transition_error, resync_request) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let (
                 outcome,
                 dirty_reason,
@@ -1496,7 +1538,7 @@ impl MarketWsProtocol {
                     book.complete_resync(&snapshot)
                         .map_err(|error| error.to_string())
                 } else {
-                    Ok(book.apply_book_snapshot_checked(&snapshot))
+                    Ok(book.apply_book_snapshot_checked_at(&snapshot, _mutation_started_at_ms))
                 };
                 let result = match result {
                     Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
@@ -1585,6 +1627,7 @@ impl MarketWsProtocol {
             books.record_reference_ws_mutation(
                 &asset_id,
                 ReferenceTransition {
+                    mutation_started_at_ms: _mutation_started_at_ms,
                     source: ReferenceMutationSource::WsBook,
                     disposition: if verified_mutation {
                         ReferenceDisposition::VerifiedMutation
@@ -1635,6 +1678,7 @@ impl MarketWsProtocol {
             self.increment_counter(Counter::WsParseFailures);
             let (affected, resync_requests) = {
                 let mut books = self.books.write();
+                let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
                 let assets = books.assets_for_market(&event.market);
                 let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                     assets,
@@ -1666,6 +1710,7 @@ impl MarketWsProtocol {
             let context = self.reference_context(u32::try_from(asset_ordinal).unwrap_or(u32::MAX));
             let (outcome, resync_request) = {
                 let mut books = self.books.write();
+                let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
                 let (outcome, dirty_reason, state_before, state_after, resync_request) = {
                     let book = books
                         .get_mut(&asset_id)
@@ -1673,7 +1718,8 @@ impl MarketWsProtocol {
                     let state_before = ReferenceBookState::capture(book);
                     let counters_before = book.counters().clone();
                     let before = book.sync_state().kind();
-                    let outcome = book.apply_price_change_checked(&event);
+                    let outcome =
+                        book.apply_price_change_checked_at(&event, _mutation_started_at_ms);
                     let dirty_reason = newly_dirty_reason(book, before);
                     self.metrics
                         .record_orderbook_delta(&counters_before, book.counters());
@@ -1709,6 +1755,7 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsPriceChange,
                         disposition,
                         connection_generation: None,
@@ -1750,6 +1797,7 @@ impl MarketWsProtocol {
         let mut affected_assets = Vec::new();
         {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             for (asset_ordinal, asset_id) in targets.into_iter().enumerate() {
                 let transition = {
                     let Some(book) = books.get_mut(&asset_id) else {
@@ -1769,6 +1817,7 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsLastTradePrice,
                         // A last-trade notification carries no summary hash. Even when the
                         // currently visible depth remains Synced, candidate staging is authorized
@@ -1831,6 +1880,7 @@ impl MarketWsProtocol {
         let connection_generation = self.resync_connection_generation();
         let resync_request = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             books.mark_assets_dirty_after_continuity_gap_with_reference(
                 [asset_id],
                 DirtyReason::ExternalMark,
@@ -1954,6 +2004,7 @@ impl MarketWsProtocol {
         }
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                 targets,
                 reason,

@@ -15,4 +15,4 @@
 
 一次一个代码任务、每卡通过四项Cargo门禁再提交。可并行只读设计/复核，代码修改保持单writer。原始recording格式、Redis view兼容性、价格定点和官方hash语义保持；proof能力需producer/verifier同时验证，不能删除Barrier/floor/CAS。保留失败归档及75%清理策略，不重启/清空Redis、不APT/reboot或启动交易与daily-temperature。
 
-当前：T3.3c与T3.2f完成。真实338MB原始日志的完整native审计峰值RSS降至20.45MiB，保持REVIEW；499项Rust测试通过。T3.1p停止响应也已完成，507项Rust测试通过；接下来实施T2.3u旧root关闭前缀证明，其余尚未实施。旧批次收尾已完成，但两项P1并未在旧版本修复。本轮以VM完整4h canary为结束点，最终结果必须区分通过、失败及proof路径未覆盖。
+当前：T3.3c、T3.2f、T3.1p、T2.3u 已完成。独立全仓四 Cargo 门禁通过，513 项 Rust 测试通过；真实 Redis 集成实际执行 1 项并通过。旧 root 关闭前缀具备 producer→replay→tracker→native 的完整回归，原始录制回放保持 39912/34/3822/0。下一步实施 T1.4d（含首次启动 genesis、复合 REST 恢复和 journal-native target 来源），随后 T2.3v、发布工具/CI及 VM 完整 4h canary。T1.4d 与 T2.3v 已有只读原型/设计，尚未修改生产代码；VM 仍运行旧版，4h 尚未开始计时。最终结果必须区分通过、失败及真实 proof 路径未覆盖。

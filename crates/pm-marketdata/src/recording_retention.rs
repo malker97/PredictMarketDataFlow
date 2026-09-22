@@ -2839,6 +2839,7 @@ mod tests {
                 .unwrap();
             journal
                 .try_record(ReferenceJournalRecord {
+                    mutation_started_at_ms: None,
                     schema_version: 1,
                     run_id: epoch.started.run_id.clone(),
                     causal_seq: sequence,
