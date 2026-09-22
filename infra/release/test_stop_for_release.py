@@ -34,13 +34,14 @@ def outputs(root):
 
 class StopTests(unittest.TestCase):
     def test_drain_then_stop_order_partial_final_and_full_failures_are_preserved(self):
-        for old_failure in (False, True):
+        for old_failure in (None, 'timeout', 'missing_final'):
             with self.subTest(old_failure=old_failure), tempfile.TemporaryDirectory() as raw:
                 root = Path(raw); outputs(root)
                 (root/'SOAK-VERDICT.txt').write_text('old verdict')
                 (root/'SOAK-VERDICT.txt.lock').mkdir()
                 original = {path.name: path.read_bytes() for path in root.iterdir() if path.is_file()}
                 initial = {VD: state(), stop.MD_UNIT: state('43', MD_INV), stop.DB_UNIT: state('44', 'c' * 32)}
+                initial[VD]['NRestarts'] = '11'
                 current = {name: dict(value) for name, value in initial.items()}
                 timer_states = {name: state(active=active) for name, active in (
                     ('pm-storage.timer', True), ('pm-recording-retention@crypto-hourly.timer', False),
@@ -65,9 +66,11 @@ class StopTests(unittest.TestCase):
 
                     current[name] = state(active=False)
                     if name == VD:
-                        if old_failure:
+                        current[name].update(InvocationID='', ExecMainStartTimestamp='',
+                                             ExecMainStartTimestampMonotonic='0')
+                        if old_failure == 'timeout':
                             current[name]['Result'] = 'timeout'; current[name]['ExecMainStatus'] = '9'
-                        else:
+                        elif old_failure != 'missing_final':
                             for filename, kind in (('validation.jsonl','summary'),('reference-fork.jsonl','reference_fork_summary')):
                                 with (root/filename).open('a') as stream: stream.write(json.dumps(row(kind, True))+'\n')
                 with contextlib.ExitStack() as stack:
@@ -77,7 +80,8 @@ class StopTests(unittest.TestCase):
                     stack.enter_context(patch.object(stop, 'stop_unit', side_effect=stopping))
                     stack.enter_context(patch.object(stop.time, 'sleep'))
                     if old_failure:
-                        with self.assertRaisesRegex(RuntimeError, 'did not stop normally'):
+                        message = 'did not stop normally' if old_failure == 'timeout' else 'missing normal FINAL'
+                        with self.assertRaisesRegex(RuntimeError, message):
                             stop.stop('vm', RUN, MD_INV, root/'receipt')
                     else:
                         receipt = stop.stop('vm', RUN, MD_INV, root/'receipt')
@@ -93,6 +97,10 @@ class StopTests(unittest.TestCase):
                 self.assertEqual([name for name, value in receipt['timers_before'].items() if value['ActiveState']=='active'], ['pm-storage.timer','pm-soak-health.timer'])
                 if not old_failure:
                     self.assertGreaterEqual(timeouts[stop.MD_UNIT],660)
+                    self.assertEqual(receipt['initial'][VD]['NRestarts'], '11')
+                    after = next(event['state'] for event in receipt['events'] if event.get('stopped') == VD)
+                    self.assertEqual(after['NRestarts'], '0')
+                    self.assertEqual(after['InvocationID'], '')
 
                 for name, before in original.items():
                     if name == 'SOAK-VERDICT.txt':
@@ -100,7 +108,25 @@ class StopTests(unittest.TestCase):
                         continue
                     self.assertTrue((root/name).read_bytes().startswith(before))
                     if name.startswith('SOAK-'): self.assertEqual((root/name).read_bytes(),before)
-                if old_failure: self.assertIn('timeout',receipt['error'])
+                if old_failure == 'timeout': self.assertIn('timeout',receipt['error'])
+                if old_failure == 'missing_final': self.assertIn('missing normal FINAL',receipt['error'])
+
+    def test_stopped_rejects_restart_counter_increase(self):
+        initial = state(); initial['NRestarts'] = '11'
+        after = state(active=False); after['NRestarts'] = '12'
+        with patch.object(stop, 'properties', return_value=after):
+            with self.assertRaisesRegex(RuntimeError, 'restarted during stop'):
+                stop.stopped(VD, initial)
+
+    def test_stopped_requires_nonnegative_integer_counters_before_and_after(self):
+        for invalid in ('-1', '1.5', '', None, 0):
+            for invalid_before in (False, True):
+                with self.subTest(invalid=invalid, invalid_before=invalid_before):
+                    initial = state(); after = state(active=False)
+                    (initial if invalid_before else after)['NRestarts'] = invalid
+                    with patch.object(stop, 'properties', return_value=after):
+                        with self.assertRaisesRegex(RuntimeError, 'invalid service restart counter'):
+                            stop.stopped(VD, initial)
 
     def test_identity_refusal_makes_no_system_changes(self):
         with tempfile.TemporaryDirectory() as raw:

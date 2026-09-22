@@ -186,7 +186,13 @@ def stopped(name, initial):
     require(state.get('ActiveState') == 'inactive' and state.get('MainPID') == '0'
             and state.get('Result') == 'success' and state.get('ExecMainStatus') == '0',
             'service did not stop normally (keep all evidence): ' + name + ' ' + repr(state))
-    require(state.get('NRestarts') == initial.get('NRestarts'), 'service restarted during stop: ' + name)
+    before, after = initial.get('NRestarts'), state.get('NRestarts')
+    require(isinstance(before, str) and re.fullmatch('[0-9]+', before)
+            and isinstance(after, str) and re.fullmatch('[0-9]+', after),
+            'invalid service restart counter: ' + name)
+    # systemd may reset accounting after a successful stop. This counter is not
+    # post-stop identity proof; pre-stop identity and the original run's FINALs remain required.
+    require(int(after) <= int(before), 'service restarted during stop: ' + name)
     return state
 
 
