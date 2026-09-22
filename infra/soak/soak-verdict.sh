@@ -171,42 +171,44 @@ def reference_evidence_ranges(path):
     evidence_prefixes = {}
     try:
         with open(path, "r", encoding="utf-8") as source:
-            records = [json.loads(line) for line in source if line.strip()]
+            for line in source:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict) or record.get("status") != "RECONCILED":
+                    continue
+                proof = record.get("proof")
+                manifest = proof.get("evidence_manifest") if isinstance(proof, dict) else None
+                asset = manifest.get("asset_first") if isinstance(manifest, dict) else None
+                evidence = asset.get("evidence") if isinstance(asset, dict) else None
+                journal = evidence.get("journal") if isinstance(evidence, dict) else None
+                raw = journal.get("raw") if isinstance(journal, dict) else None
+                if not isinstance(raw, dict):
+                    continue
+                raw_base = raw.get("base_path")
+                raw_index = raw.get("index_path")
+                journal_path = journal.get("path")
+                for evidence_path, witness in (
+                    (raw_index, manifest.get("raw_index_range")),
+                    (journal_path, manifest.get("journal_range")),
+                ):
+                    if isinstance(evidence_path, str) and os.path.isabs(evidence_path):
+                        witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
+                        evidence_prefixes[(evidence_path, witness_json)] = (witness, False)
+                segments = manifest.get("raw_segment_ranges")
+                if isinstance(raw_base, str) and isinstance(segments, dict):
+                    for segment_key, witness in segments.items():
+                        if not isinstance(segment_key, str) or not segment_key.isdigit():
+                            continue
+                        segment = int(segment_key)
+                        evidence_path = (
+                            raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
+                        )
+                        witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
+                        last_segment = max(int(key) for key in segments if isinstance(key, str) and key.isdigit())
+                        evidence_prefixes[(evidence_path, witness_json)] = (witness, segment != last_segment)
     except (OSError, UnicodeError, TypeError, ValueError):
         return []
-    for record in records:
-        if not isinstance(record, dict) or record.get("status") != "RECONCILED":
-            continue
-        proof = record.get("proof")
-        manifest = proof.get("evidence_manifest") if isinstance(proof, dict) else None
-        asset = manifest.get("asset_first") if isinstance(manifest, dict) else None
-        evidence = asset.get("evidence") if isinstance(asset, dict) else None
-        journal = evidence.get("journal") if isinstance(evidence, dict) else None
-        raw = journal.get("raw") if isinstance(journal, dict) else None
-        if not isinstance(raw, dict):
-            continue
-        raw_base = raw.get("base_path")
-        raw_index = raw.get("index_path")
-        journal_path = journal.get("path")
-        for evidence_path, witness in (
-            (raw_index, manifest.get("raw_index_range")),
-            (journal_path, manifest.get("journal_range")),
-        ):
-            if isinstance(evidence_path, str) and os.path.isabs(evidence_path):
-                witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
-                evidence_prefixes[(evidence_path, witness_json)] = (witness, False)
-        segments = manifest.get("raw_segment_ranges")
-        if isinstance(raw_base, str) and isinstance(segments, dict):
-            for segment_key, witness in segments.items():
-                if not isinstance(segment_key, str) or not segment_key.isdigit():
-                    continue
-                segment = int(segment_key)
-                evidence_path = (
-                    raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
-                )
-                witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
-                last_segment = max(int(key) for key in segments if isinstance(key, str) and key.isdigit())
-                evidence_prefixes[(evidence_path, witness_json)] = (witness, segment != last_segment)
     return [
         (evidence_path, witness_json, *evidence_prefixes[(evidence_path, witness_json)])
         for evidence_path, witness_json in sorted(evidence_prefixes)
@@ -515,9 +517,13 @@ malformed_record_count = 0
 read_failed = False
 validation_snapshot_stable = False
 snapshot_size_bytes = 0
-window_validations = []
+valid_validation_count = 0
+sequence_contiguous = True
+max_validation_round = 0
+latest_round_validations = []
+retirement_validations = []
+validation_by_event_id = {}
 window_round_catalogs = {}
-window_sequences = []
 reference_snapshot_stable = False
 reference_snapshot_size_bytes = 0
 reference_read_failed = False
@@ -1240,21 +1246,46 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     return True
 
 
-def stable_snapshot(snapshot_path):
+def snapshot_boundary(snapshot_path):
+    current = os.stat(snapshot_path)
+    if not stat.S_ISREG(current.st_mode):
+        raise OSError("JSONL snapshot is not a regular file")
+    return {
+        "identity": (current.st_dev, current.st_ino, current.st_size,
+                     current.st_mtime_ns, current.st_ctime_ns),
+        "size_bytes": current.st_size,
+        "sha256": None,
+    }
+
+
+def stable_snapshot(snapshot_path, boundary):
+    """Stream the same complete JSONL prefix twice without retaining its text."""
+    def identity(current):
+        return (current.st_dev, current.st_ino, current.st_size,
+                current.st_mtime_ns, current.st_ctime_ns)
+
+    digest = hashlib.sha256()
+    remaining = boundary["size_bytes"]
+    complete_line = remaining == 0
     with open(snapshot_path, "rb") as source:
-        opened_stat = os.fstat(source.fileno())
-        size_bytes = opened_stat.st_size
-        snapshot_bytes = source.read(size_bytes)
-    path_stat = os.stat(snapshot_path)
-    stable = (
-        len(snapshot_bytes) == size_bytes
-        and path_stat.st_dev == opened_stat.st_dev
-        and path_stat.st_ino == opened_stat.st_ino
-        and path_stat.st_size == size_bytes
-        and (not snapshot_bytes or snapshot_bytes.endswith(b"\n"))
-    )
-    text = snapshot_bytes.decode("utf-8")
-    return text.splitlines(), size_bytes, stable
+        if identity(os.fstat(source.fileno())) != boundary["identity"]:
+            raise OSError("JSONL snapshot changed before reading")
+        while remaining:
+            raw = source.readline(remaining)
+            if not raw:
+                raise OSError("JSONL snapshot was truncated")
+            remaining -= len(raw)
+            digest.update(raw)
+            complete_line = raw.endswith(b"\n")
+            yield raw.decode("utf-8")
+        if identity(os.fstat(source.fileno())) != boundary["identity"]:
+            raise OSError("JSONL snapshot changed during reading")
+    if not complete_line or identity(os.stat(snapshot_path)) != boundary["identity"]:
+        raise OSError("JSONL snapshot has an incomplete or changed boundary")
+    checksum = digest.hexdigest()
+    if boundary["sha256"] is not None and boundary["sha256"] != checksum:
+        raise OSError("JSONL snapshot bytes changed between passes")
+    boundary["sha256"] = checksum
 
 start_ms = None
 if start != "NOT_STARTED":
@@ -1264,12 +1295,70 @@ if start != "NOT_STARTED":
     except ValueError:
         pass
 
+# The first pass discovers only records needed by later proof/catalog checks. The second
+# pass still validates every input row, including rows not retained in memory.
+validation_boundary = None
+reference_boundary = None
+selected_coverage_round = None
+retirement_rounds = set()
+referenced_event_ids = set()
 try:
-    snapshot_lines, snapshot_size_bytes, validation_snapshot_stable = stable_snapshot(path)
-    record_count = str(sum(1 for raw in snapshot_lines if raw.strip()))
-    for index, raw in enumerate(snapshot_lines, start=1):
+    validation_boundary = snapshot_boundary(path)
+    snapshot_size_bytes = validation_boundary["size_bytes"]
+    for raw in stable_snapshot(path, validation_boundary):
+        try:
+            metadata = json.loads(raw, object_pairs_hook=unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        record_type = metadata.get("record_type")
+        timestamp_ms = metadata.get("generated_at_ms" if record_type == "summary" else "checked_at_ms")
+        if type(timestamp_ms) is not int or start_ms is None or timestamp_ms < start_ms:
+            continue
+        if record_type == "summary":
+            coverage = metadata.get("latest_round")
+            selected_coverage_round = coverage.get("round") if isinstance(coverage, dict) else None
+        elif record_type == "validation" and metadata.get("catalog_retirement") is not None:
+            if type(metadata.get("round")) is int:
+                retirement_rounds.add(metadata["round"])
+except (OSError, UnicodeError):
+    read_failed = True
+
+try:
+    reference_boundary = snapshot_boundary(reference_path)
+    reference_snapshot_size_bytes = reference_boundary["size_bytes"]
+    for raw in stable_snapshot(reference_path, reference_boundary):
+        try:
+            metadata = json.loads(raw, object_pairs_hook=unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        record_type = metadata.get("record_type")
+        timestamp_ms = metadata.get("created_at_ms" if record_type == "reference_fork_candidate" else "decided_at_ms")
+        if type(timestamp_ms) is not int or start_ms is None or timestamp_ms < start_ms:
+            continue
+        event_id = None
+        if record_type == "reference_fork_candidate":
+            event_id = metadata.get("original_event_id")
+        elif record_type == "reference_fork_reconciliation" and metadata.get("status") == "RECONCILED":
+            proof = metadata.get("proof")
+            if isinstance(proof, dict):
+                event_id = proof.get("convergence_event_id")
+        if isinstance(event_id, str) and event_id:
+            referenced_event_ids.add(event_id)
+except (OSError, UnicodeError):
+    reference_read_failed = True
+
+try:
+    if read_failed or validation_boundary is None:
+        raise OSError("validation discovery pass failed")
+    record_count = 0
+    for index, raw in enumerate(stable_snapshot(path, validation_boundary), start=1):
             if not raw.strip():
                 continue
+            record_count += 1
             try:
                 record = json.loads(raw, object_pairs_hook=unique_object)
             except (TypeError, ValueError):
@@ -1335,53 +1424,52 @@ try:
                     )
                 )
                 if validation_schema_valid:
-                    window_validations.append(
-                        {
-                            "asset_id": asset_id,
-                            "round": round_number,
-                            "sequence": sequence,
-                            "event_id": event_id,
-                            "checked_at_ms": timestamp_ms,
-                            "verdict": verdict,
-                            "content": content,
-                            "record": record,
-                        }
-                    )
-                    window_sequences.append(sequence)
+                    valid_validation_count += 1
+                    sequence_contiguous = sequence_contiguous and sequence == valid_validation_count
+                    max_validation_round = max(max_validation_round, round_number)
+                    validation = {
+                        "asset_id": asset_id,
+                        "round": round_number,
+                        "sequence": sequence,
+                        "event_id": event_id,
+                        "checked_at_ms": timestamp_ms,
+                        "verdict": verdict,
+                        "content": content,
+                    }
+                    if round_number == selected_coverage_round:
+                        latest_round_validations.append(validation)
+                    if event_id in referenced_event_ids:
+                        if event_id in validation_by_event_id:
+                            malformed_record_count += 1
+                        validation_by_event_id[event_id] = dict(validation, record=record)
+                    if record.get("catalog_retirement") is not None:
+                        retirement_validations.append(record)
                 else:
                     malformed_record_count += 1
             else:
                 coverage = record.get("latest_round")
-                if isinstance(coverage, dict) and type(coverage.get("round")) is int:
+                if (isinstance(coverage, dict) and type(coverage.get("round")) is int
+                        and coverage["round"] in retirement_rounds):
                     window_round_catalogs[coverage["round"]] = coverage.get("expected_asset_ids")
                 latest_summary = record
                 latest_summary_index = index
+    validation_snapshot_stable = True
 except (OSError, UnicodeError):
     read_failed = True
 
-for validation in window_validations:
-    record = validation["record"]
-    if record.get("catalog_retirement") is not None:
-        expected = window_round_catalogs.get(validation["round"])
-        if not isinstance(expected, list) or not valid_catalog_retirement(record, expected):
-            malformed_record_count += 1
-
-validation_by_event_id = {
-    validation["event_id"]: validation for validation in window_validations
-}
-if len(validation_by_event_id) != len(window_validations):
-    malformed_record_count += 1
+for record in retirement_validations:
+    expected = window_round_catalogs.get(record["round"])
+    if not isinstance(expected, list) or not valid_catalog_retirement(record, expected):
+        malformed_record_count += 1
 
 try:
-    reference_lines, reference_snapshot_size_bytes, reference_snapshot_stable = (
-        stable_snapshot(reference_path)
-    )
-    reference_record_count = str(
-        sum(1 for raw in reference_lines if raw.strip())
-    )
-    for index, raw in enumerate(reference_lines, start=1):
+    if reference_read_failed or reference_boundary is None:
+        raise OSError("reference discovery pass failed")
+    reference_record_count = 0
+    for index, raw in enumerate(stable_snapshot(reference_path, reference_boundary), start=1):
         if not raw.strip():
             continue
+        reference_record_count += 1
         try:
             record = json.loads(raw, object_pairs_hook=unique_object)
         except (TypeError, ValueError):
@@ -1779,6 +1867,7 @@ try:
                 continue
             latest_reference_summary = record
             latest_reference_summary_index = index
+    reference_snapshot_stable = True
 except (OSError, UnicodeError):
     reference_read_failed = True
 
@@ -2168,11 +2257,6 @@ else:
         and generated_at_ms <= now_ms
         and now_ms - round_completed_at_ms <= 120_000
     )
-    latest_round_validations = [
-        validation
-        for validation in window_validations
-        if validation["round"] == coverage_round
-    ]
     latest_round_raw_assets = [
         validation["asset_id"] for validation in latest_round_validations
     ]
@@ -2189,9 +2273,8 @@ else:
     raw_round_reconciled = (
         expected_asset_ids_valid
         and type(coverage_round) is int
-        and bool(window_validations)
-        and max(validation["round"] for validation in window_validations)
-        == coverage_round
+        and valid_validation_count > 0
+        and max_validation_round == coverage_round
         and collections.Counter(latest_round_raw_assets)
         == collections.Counter(expected_asset_ids)
         and all(
@@ -2222,8 +2305,8 @@ else:
         )
         and type(summary_total_checks) is int
         and summary_total_checks == window_validation_count
-        and len(window_validations) == window_validation_count
-        and window_sequences == list(range(1, window_validation_count + 1))
+        and valid_validation_count == window_validation_count
+        and sequence_contiguous
         and type(summary_rounds_completed) is int
         and summary_rounds_completed == coverage_round
     )
@@ -2422,8 +2505,7 @@ else:
         "raw reconciliation: round_events={events}  sequence_contiguous={sequence}  "
         "summary_counts_match={counts}".format(
             events=len(latest_round_validations),
-            sequence=window_sequences
-            == list(range(1, window_validation_count + 1)),
+            sequence=(sequence_contiguous and valid_validation_count == window_validation_count),
             counts=summary_counts_reconciled,
         )
     )
