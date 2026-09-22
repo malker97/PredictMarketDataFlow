@@ -41,6 +41,8 @@ pub enum RecordedBookAction {
     },
     /// Invalidate buffered replay authority.
     InvalidateReplay,
+    /// Revoke authority for a newly observed fault, even if replay was already invalidated.
+    InvalidateReplayForNewFault,
     /// Freeze the known transport frontier and discard the prior session's buffer.
     TransportDisconnected,
     /// An explicit reference-only boundary which does not call a book mutator.

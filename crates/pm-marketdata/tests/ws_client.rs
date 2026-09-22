@@ -390,6 +390,8 @@ fn rejected_fresh_session_dump_requeues_only_that_asset_in_current_generation() 
     protocol.on_subscribe_success(Duration::from_secs(2));
     let current_generation = protocol.shared_connection_state().snapshot().generation;
     assert_eq!(current_generation, 3);
+    let reissued = protocol.drain_resync_requests(); // the driver flushes before receiving frames
+    assert_eq!(reissued.len(), 2);
 
     let rollback = signed_snapshot(
         MARKET_A,
@@ -430,7 +432,10 @@ fn rejected_fresh_session_dump_requeues_only_that_asset_in_current_generation() 
     let request = &request[0];
     assert_eq!(request.asset_id, ASSET_A_YES);
     assert_eq!(request.market, MARKET_A);
-    assert_eq!(request.trigger, ResyncTrigger::Disconnected);
+    assert!(matches!(
+        request.trigger,
+        ResyncTrigger::IntegrityFault(DirtyReason::SnapshotRollback { .. })
+    ));
     assert_eq!(request.connection_generation, current_generation);
 
     let books = protocol.books();
@@ -491,6 +496,7 @@ fn invalid_first_dump_preserves_authority_until_one_verified_recovery() {
         let _ = protocol.drain_resync_requests();
         protocol.on_connected(Duration::from_secs(2));
         protocol.on_subscribe_success(Duration::from_secs(2));
+        assert_eq!(protocol.drain_resync_requests().len(), 2);
 
         let mut invalid = signed_snapshot(
             MARKET_A,
@@ -1008,12 +1014,28 @@ impl WsTransport for InMemoryTransport {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
     {
-        if let Some(message) = self.incoming.pop_front() {
-            Box::pin(async move { Ok(Some(message)) })
-        } else {
-            Box::pin(pending())
-        }
+        Box::pin(async move {
+            if let Some(message) = self.incoming.pop_front() {
+                Ok(Some(message))
+            } else {
+                pending().await
+            }
+        })
     }
+}
+
+#[tokio::test]
+async fn unpolled_in_memory_receive_does_not_consume_a_message() {
+    let mut transport = InMemoryTransport {
+        incoming: VecDeque::from([InboundMessage::Text("exact-message".to_owned())]),
+        ..InMemoryTransport::default()
+    };
+    drop(transport.receive());
+    assert_eq!(
+        transport.receive().await.unwrap(),
+        Some(InboundMessage::Text("exact-message".to_owned()))
+    );
+    assert!(transport.incoming.is_empty());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1033,6 +1055,156 @@ struct ControlledTransport {
     stalled: Option<ControlledOperation>,
     operations: mpsc::UnboundedSender<ControlledOperation>,
     incoming: mpsc::UnboundedReceiver<InboundMessage>,
+}
+
+struct SubscribeFlushProbe {
+    inner: ControlledTransport,
+    connections: u32,
+    checked: bool,
+    resync: mpsc::UnboundedReceiver<pm_marketdata::ResyncRequest>,
+    observed: mpsc::UnboundedSender<Vec<pm_marketdata::ResyncRequest>>,
+}
+
+impl WsTransport for SubscribeFlushProbe {
+    fn connect<'a>(
+        &'a mut self,
+        endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        self.connections += 1;
+        self.inner.connect(endpoint)
+    }
+    fn send<'a>(
+        &'a mut self,
+        message: OutboundMessage,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        self.inner.send(message)
+    }
+    fn receive(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            if self.connections == 2 && !self.checked {
+                self.checked = true;
+                let requests =
+                    std::iter::from_fn(|| self.resync.try_recv().ok()).collect::<Vec<_>>();
+                assert_eq!(requests.iter().filter(|r| r.connection_generation == 3).count(), 2,
+                    "current subscription recovery must be delivered before this first receive poll");
+                self.observed.send(requests).unwrap();
+            }
+            self.inner.receive().await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_flushes_current_recovery_before_first_receive() {
+    let (inner, incoming, mut operations) = controlled_transport(None);
+    let (resync_sender, resync) = mpsc::unbounded_channel();
+    let (observed, mut checked) = mpsc::unbounded_channel();
+    let transport = SubscribeFlushProbe {
+        inner,
+        connections: 0,
+        checked: false,
+        resync,
+        observed,
+    };
+    let mut client = MarketWsClient::new(
+        transport,
+        synced_test_books(),
+        MarketWsConfig::default(),
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap()
+    .with_resync_sender(resync_sender);
+    let books = client.protocol().shared_books();
+    let connection = client.protocol().shared_connection_state();
+    let (commands, mut receiver) = mpsc::channel(1);
+    let run = tokio::spawn(async move { client.run(&mut receiver).await });
+    observe_operation(&mut operations, ControlledOperation::Subscribe).await;
+    incoming.send(InboundMessage::Close).unwrap();
+    let requests = checked
+        .recv()
+        .await
+        .expect("second connection must poll receive");
+    let old = requests
+        .iter()
+        .filter(|r| r.connection_generation == 2)
+        .collect::<Vec<_>>();
+    let current = requests
+        .iter()
+        .filter(|r| r.connection_generation == 3)
+        .collect::<Vec<_>>();
+    assert_eq!(old.len(), 2);
+    assert_eq!(connection.snapshot().generation, 3);
+    for request in current {
+        assert_eq!(
+            request.trigger,
+            ResyncTrigger::CurrentSubscribedTransportRecovery {
+                disconnected_generation: 2
+            }
+        );
+        assert_eq!(
+            request.recovery_token,
+            old.iter()
+                .find(|r| r.asset_id == request.asset_id)
+                .unwrap()
+                .recovery_token
+        );
+        assert_eq!(
+            request.recovery_token,
+            books
+                .read()
+                .get(&request.asset_id)
+                .unwrap()
+                .recovery_token()
+        );
+    }
+    // No market message was delivered on the new connection, and no timer is needed to flush.
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
+}
+
+#[test]
+fn actual_fresh_snapshot_rollback_keeps_its_origin_when_dirty_or_resyncing() {
+    for already_resyncing in [false, true] {
+        let mut protocol = protocol_with_market();
+        protocol.on_connected(Duration::ZERO);
+        protocol.on_subscribe_success(Duration::ZERO);
+        install_initial_books(&mut protocol);
+        protocol.on_disconnected(Duration::from_secs(1));
+        protocol.drain_resync_requests();
+        protocol.on_connected(Duration::from_secs(2));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        protocol.drain_resync_requests();
+        if already_resyncing {
+            protocol
+                .shared_books()
+                .write()
+                .get_mut(ASSET_A_YES)
+                .unwrap()
+                .begin_resync("1000")
+                .unwrap();
+        }
+        let snapshot = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            "999",
+            vec![level("0.45", "80")],
+            vec![level("0.55", "90")],
+        );
+        protocol.handle_json_value(book_event_value(&snapshot));
+        let requests = protocol.drain_resync_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].trigger,
+            ResyncTrigger::IntegrityFault(DirtyReason::SnapshotRollback {
+                current_timestamp: "1000".to_owned(),
+                snapshot_timestamp: "999".to_owned(),
+            })
+        );
+    }
 }
 
 impl WsTransport for ControlledTransport {
@@ -1587,14 +1759,17 @@ async fn quiet_timer_finalizes_last_multi_event_batch_without_resync() {
         }],
         timestamp: "1001".to_owned(),
     });
-    let transport = InMemoryTransport {
-        incoming: VecDeque::from([
-            InboundMessage::Text(book_event_value(&initial).to_string()),
-            InboundMessage::Text(serde_json::to_string(&first).unwrap()),
-            InboundMessage::Text(serde_json::to_string(&second).unwrap()),
-        ]),
-        ..InMemoryTransport::default()
-    };
+    let (transport, incoming, _operations) = controlled_transport(None);
+    incoming
+        .send(InboundMessage::Text(book_event_value(&initial).to_string()))
+        .unwrap();
+    // Both mutations belong to this one wire batch. A quiet timer may legitimately run
+    // between separate frames; cancelling a receive must not consume an unhandled frame.
+    incoming
+        .send(InboundMessage::Text(
+            serde_json::to_string(&[first, second]).unwrap(),
+        ))
+        .unwrap();
     let config = MarketWsConfig {
         stable_connection_period: Duration::from_secs(30),
         ping_interval: Duration::from_secs(30),
@@ -1609,13 +1784,33 @@ async fn quiet_timer_finalizes_last_multi_event_batch_without_resync() {
         NoopLatencyObserver,
     )
     .unwrap();
+    let shared_books = client.protocol().shared_books();
     let (commands, mut receiver) = mpsc::channel(1);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let completion = tokio::spawn(async move {
+        let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sample = {
+                    let books = shared_books.read();
+                    let book = books.get(ASSET_A_YES).unwrap();
+                    (
+                        book.sync_state().kind(),
+                        book.counters().pending_batch_flushes,
+                    )
+                };
+                if sample.1 > 0 {
+                    break sample;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        // Always stop the client, including when the observation deadline fails.
         commands.send(WsCommand::Shutdown).await.unwrap();
+        observed.expect("the complete pending batch must reach the quiet finalizer")
     });
 
     client.run(&mut receiver).await.unwrap();
+    assert_eq!(completion.await.unwrap(), (SyncStateKind::Synced, 1));
     let (mut protocol, _, _, _) = client.into_parts();
     {
         let books = protocol.books();

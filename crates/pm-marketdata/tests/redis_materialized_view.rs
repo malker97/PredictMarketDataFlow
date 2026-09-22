@@ -945,6 +945,11 @@ async fn genesis_compound_rest_root_replays_through_real_publisher_and_scanner()
 }
 
 #[tokio::test]
+async fn new_fault_authority_is_recorded_and_independently_replayed_before_compound_root() {
+    continuous_ws_book_proof(false, Some("genesis_new_fault")).await;
+}
+
+#[tokio::test]
 async fn recovery_pending_quiet_finalize_creates_a_real_commit_root() {
     continuous_ws_book_proof(false, Some("recovery_quiet")).await;
 }
@@ -1170,6 +1175,7 @@ async fn continuous_ws_book_proof(pending_successor: bool, closed_mode: Option<&
                     closed_mode,
                     Some(
                         "genesis"
+                            | "genesis_new_fault"
                             | "recovery_quiet"
                             | "target"
                             | "target_missing_metadata"
@@ -1209,6 +1215,9 @@ async fn continuous_ws_book_proof(pending_successor: bool, closed_mode: Option<&
             .to_string();
             seed.bids[0].size = size("9.5");
             seed.hash = generate_orderbook_summary_hash(&seed).unwrap();
+            if closed_mode == Some("genesis_new_fault") {
+                seed = root.clone();
+            }
             let mut initial = seed.clone();
             initial.timestamp = (timestamp - 2).to_string();
             initial.hash = generate_orderbook_summary_hash(&initial).unwrap();
@@ -1231,6 +1240,14 @@ async fn continuous_ws_book_proof(pending_successor: bool, closed_mode: Option<&
                 .unwrap()
                 .unwrap();
             protocol.handle_recorded_json_value(initial, Some(receipt));
+            if closed_mode == Some("genesis_new_fault") {
+                protocol.handle_unsupported_transport_message("new-fault-fixture");
+                let before = books.read().get(YES_ASSET).unwrap().recovery_token();
+                protocol.handle_unsupported_transport_message("new-fault-fixture");
+                let after = books.read().get(YES_ASSET).unwrap().recovery_token();
+                assert_eq!(after.incarnation, before.incarnation);
+                assert_eq!(after.revision, before.revision + 1);
+            }
             assert!(!books
                 .read()
                 .reference_evidence(YES_ASSET)
@@ -1239,7 +1256,10 @@ async fn continuous_ws_book_proof(pending_successor: bool, closed_mode: Option<&
                 .is_complete());
             if !standalone_target {
                 let mut buffered_inputs = Vec::new();
-                if matches!(closed_mode, Some("target" | "target_missing_metadata")) {
+                if matches!(
+                    closed_mode,
+                    Some("target" | "target_missing_metadata" | "genesis_new_fault")
+                ) {
                     buffered_inputs.push(
                     json!({"event_type":"last_trade_price","market":CONDITION,"asset_id":NO_ASSET,
                     "timestamp":(timestamp-1).to_string(),"price":"0.5","size":"1","side":"BUY"}),
@@ -1253,7 +1273,7 @@ async fn continuous_ws_book_proof(pending_successor: bool, closed_mode: Option<&
                         {"asset_id":YES_ASSET,"price":root.asks[0].price,"size":"999","side":"SELL","hash":root.hash}]}));
                     buffered_inputs.push(json!({"event_type":"price_change","market":CONDITION,"timestamp":root.timestamp,
                     "price_changes":[{"asset_id":YES_ASSET,"price":root.asks[0].price,"size":root.asks[0].size,"side":"SELL","hash":root.hash}]}));
-                } else {
+                } else if closed_mode != Some("genesis_new_fault") {
                     buffered_inputs.push(json!({"event_type":"price_change", "market":CONDITION,
                     "timestamp":root.timestamp, "price_changes":[{"asset_id":YES_ASSET,"price":root.bids[0].price,
                         "size":root.bids[0].size,"side":"BUY","hash":root.hash}]}));
@@ -1318,6 +1338,16 @@ async fn continuous_ws_book_proof(pending_successor: bool, closed_mode: Option<&
                 }
             }
             let first_recovery = books.read().reference_evidence(YES_ASSET).unwrap().lineage;
+            if closed_mode == Some("genesis_new_fault") {
+                assert!(
+                    first_recovery
+                        .replay_dependency
+                        .as_ref()
+                        .unwrap()
+                        .origin_causal_seq
+                        < first_recovery.root_causal_seq.unwrap()
+                );
+            }
             if closed_mode == Some("repeat") {
                 for payload in [
                     json!({"event_type":"tick_size_change","market":CONDITION,"asset_id":YES_ASSET,"timestamp":root.timestamp,"old_tick_size":"0.01","new_tick_size":"0.01"}),

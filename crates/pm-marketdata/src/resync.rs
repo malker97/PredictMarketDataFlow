@@ -27,8 +27,8 @@ use crate::reference_evidence::{
 };
 use crate::target_refresh::DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN;
 use crate::ws::{
-    NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet, SharedConnectionState,
-    TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
+    NoopRecordingHook, RecordingHook, ResyncRequest, ResyncTrigger, SharedBookSet,
+    SharedConnectionState, TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
     SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS, SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS,
 };
 
@@ -391,6 +391,7 @@ struct RequestVersion {
     market: String,
     connection_generation: u64,
     recovery_token: RecoveryToken,
+    trigger: ResyncTrigger,
 }
 
 impl RequestVersion {
@@ -399,6 +400,7 @@ impl RequestVersion {
             market: request.market.clone(),
             connection_generation: request.connection_generation,
             recovery_token: request.recovery_token,
+            trigger: request.trigger.clone(),
         }
     }
 
@@ -1649,7 +1651,7 @@ where
                     {
                         request
                             .trigger
-                            .same_generation_live_integrity_fault()
+                            .rollback_stall_origin(connection_generation)
                             .cloned()
                             .zip(observed_watermark)
                             .map(
@@ -2248,7 +2250,7 @@ mod tests {
             cause: ExhaustionReconnectCause::SnapshotRollbackStall,
             generation: 1,
             refresh_cause: TargetRefreshCause::SnapshotRollbackStall {
-                original_trigger: original_trigger.clone(),
+                original_trigger: ResyncTrigger::IntegrityFault(original_trigger.clone()),
                 observed_watermark: "1023".to_owned(),
                 rest_timestamp: "1022".to_owned(),
                 rest_hash: "rest-hash".to_owned(),
@@ -2449,8 +2451,7 @@ mod tests {
             first_seen: Instant::now(),
             homogeneous_rounds: 3,
         });
-        let mut duplicate = tracked.request.clone();
-        duplicate.trigger = ResyncTrigger::UnknownEvent("duplicate-producer".to_owned());
+        let duplicate = tracked.request.clone();
         let ready_at = Instant::now() + Duration::from_secs(300);
         let mut delayed = BTreeMap::from([(
             "asset".to_owned(),
@@ -2487,6 +2488,128 @@ mod tests {
             retained.pending.request.trigger,
             ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn same_token_new_fault_supersedes_active_or_delayed_transport_authority() {
+        for trigger in [
+            ResyncTrigger::UnknownEvent("new".into()),
+            ResyncTrigger::MalformedEvent(None),
+        ] {
+            let (mut tracked, candidate) = rollback_pending();
+            tracked.request.trigger = ResyncTrigger::CurrentSubscribedTransportRecovery {
+                disconnected_generation: 0,
+            };
+            tracked.rollback_stall = Some(RollbackStallEvidence {
+                candidate,
+                first_seen: Instant::now(),
+                homogeneous_rounds: 3,
+            });
+            let mut incoming = tracked.request.clone();
+            incoming.trigger = trigger.clone();
+            let (signal, watcher) = watch::channel(None);
+            let mut active = BTreeMap::from([(
+                "asset".to_owned(),
+                ActiveRequest {
+                    pending: tracked.clone(),
+                    replacement: None,
+                    supersession: signal,
+                },
+            )]);
+            assert_eq!(
+                coalesce_request(
+                    incoming.clone(),
+                    true,
+                    &mut VecDeque::new(),
+                    &mut active,
+                    &mut BTreeMap::new()
+                ),
+                RequestDisposition::CoalescedNewer
+            );
+            let replacement = active["asset"].replacement.as_ref().unwrap();
+            assert_eq!(replacement.request.trigger, trigger);
+            assert!(replacement.rollback_stall.is_none());
+            assert!(watcher.has_changed().unwrap());
+            let mut delayed = BTreeMap::from([(
+                "asset".to_owned(),
+                DelayedRequest {
+                    pending: tracked,
+                    ready_at: Instant::now() + Duration::from_secs(60),
+                },
+            )]);
+            let mut pending = VecDeque::new();
+            assert_eq!(
+                coalesce_request(
+                    incoming,
+                    true,
+                    &mut pending,
+                    &mut BTreeMap::new(),
+                    &mut delayed
+                ),
+                RequestDisposition::CoalescedNewer
+            );
+            assert!(delayed.is_empty());
+            assert_eq!(pending[0].request.trigger, trigger);
+            assert!(pending[0].rollback_stall.is_none());
+        }
+    }
+
+    #[test]
+    fn rollback_stall_changes_restart_the_homogeneous_window() {
+        for change in ["generation", "floor", "hash", "origin"] {
+            let (mut pending, candidate) = rollback_pending();
+            let start = Instant::now();
+            assert!(pending
+                .eligible_target_refresh(Some(candidate.clone()), start)
+                .is_none());
+            assert!(pending
+                .eligible_target_refresh(Some(candidate.clone()), start + Duration::from_secs(7))
+                .is_none());
+            assert!(pending
+                .eligible_target_refresh(Some(candidate.clone()), start + Duration::from_secs(15))
+                .is_some());
+            let mut changed = candidate;
+            if change == "generation" {
+                changed.generation += 1;
+            }
+            if let TargetRefreshCause::SnapshotRollbackStall {
+                observed_watermark,
+                rest_hash,
+                original_trigger,
+                ..
+            } = &mut changed.refresh_cause
+            {
+                match change {
+                    "floor" => {
+                        *observed_watermark = "1024".into();
+                        changed.floor = TargetRefreshFloor::ObservedWatermark {
+                            timestamp: "1024".into(),
+                        };
+                    }
+                    "hash" => *rest_hash = "different-rest-hash".into(),
+                    "origin" => {
+                        *original_trigger = ResyncTrigger::CurrentSubscribedTransportRecovery {
+                            disconnected_generation: 0,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                pending
+                    .eligible_target_refresh(Some(changed), start + Duration::from_secs(30))
+                    .is_none(),
+                "{change}"
+            );
+            assert_eq!(
+                pending.rollback_stall.as_ref().unwrap().homogeneous_rounds,
+                1
+            );
+            assert_eq!(
+                pending.rollback_stall.as_ref().unwrap().first_seen,
+                start + Duration::from_secs(30)
+            );
+        }
     }
 
     #[test]

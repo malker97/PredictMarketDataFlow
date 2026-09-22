@@ -993,7 +993,7 @@ def recovery_action_record_valid(row):
         "rest_resync": {"complete_resync", "begin_resync", "mark_dirty", "noop"},
         "rest_audit_recovery": {"mark_dirty_preserving_floor"},
         "subscription_change": {"mark_dirty", "noop"},
-        "ws_continuity_barrier": {"invalidate_replay", "transport_disconnected", "mark_dirty_preserving_floor", "noop"},
+        "ws_continuity_barrier": {"invalidate_replay", "invalidate_replay_for_new_fault", "transport_disconnected", "mark_dirty_preserving_floor", "noop"},
     }
     for action in actions:
         if not isinstance(action, dict) or action.get("kind") not in allowed.get(row.get("source"), set()):

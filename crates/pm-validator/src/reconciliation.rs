@@ -3210,6 +3210,11 @@ fn apply_journal3_record(
             {
                 book.invalidate_resync_replay_proof()
             }
+            A::InvalidateReplayForNewFault
+                if record.source == ReferenceMutationSource::WsContinuityBarrier =>
+            {
+                book.invalidate_resync_replay_proof_for_new_fault()
+            }
             A::TransportDisconnected
                 if record.source == ReferenceMutationSource::WsContinuityBarrier =>
             {

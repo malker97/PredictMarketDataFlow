@@ -973,6 +973,7 @@ where
             let _ingress = self.recording.begin_ingress();
             self.protocol
                 .on_subscribe_success(self.clock.monotonic_duration());
+            self.flush_resync_requests();
             drop(_ingress);
             self.publish_connection_health();
 

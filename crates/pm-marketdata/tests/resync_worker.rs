@@ -1178,6 +1178,9 @@ async fn rejected_fresh_session_request_recovers_through_current_generation_rest
     protocol.on_connected(Duration::from_secs(2));
     protocol.on_subscribe_success(Duration::from_secs(2));
 
+    let reissued = protocol.drain_resync_requests(); // real driver flushes before the first frame
+    assert_eq!(reissued.len(), 2);
+
     let rollback = signed_snapshot(&condition_id, &target_asset, "99", "0.3");
     let report =
         protocol.handle_json_value(serde_json::to_value(websocket_snapshot(&rollback)).unwrap());
@@ -1203,7 +1206,10 @@ async fn rejected_fresh_session_request_recovers_through_current_generation_rest
     let requests = protocol.drain_resync_requests();
     assert_eq!(requests.len(), 1);
     let request = requests.into_iter().next().unwrap();
-    assert_eq!(request.trigger, ResyncTrigger::Disconnected);
+    assert!(matches!(
+        request.trigger,
+        ResyncTrigger::IntegrityFault(DirtyReason::SnapshotRollback { .. })
+    ));
     assert_eq!(
         request.connection_generation,
         protocol.shared_connection_state().snapshot().generation
@@ -1246,12 +1252,40 @@ async fn rejected_fresh_session_request_recovers_through_current_generation_rest
 
 #[tokio::test(start_paused = true)]
 async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
+    for origin in [
+        "integrity",
+        "snapshot",
+        "transport_success",
+        "transport_unknown",
+        "transport_malformed",
+    ] {
+        rollback_stall_case(origin).await;
+    }
+}
+
+async fn rollback_stall_case(origin: &str) {
+    let transport_origin = origin.starts_with("transport_");
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];
+    let mut protocol = MarketWsProtocol::new_shared(
+        books.clone(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+    let connection = protocol.shared_connection_state();
     let baseline = signed_snapshot(market, asset_id, "1022", "0.4");
-    let original_fault = DirtyReason::HashMismatch {
-        expected: "advertised-1023".to_owned(),
-        actual: "computed-1023".to_owned(),
+    let original_fault = if origin == "snapshot" {
+        DirtyReason::SnapshotRollback {
+            current_timestamp: "1023".to_owned(),
+            snapshot_timestamp: "1022".to_owned(),
+        }
+    } else {
+        DirtyReason::HashMismatch {
+            expected: "advertised-1023".to_owned(),
+            actual: "computed-1023".to_owned(),
+        }
     };
     {
         let mut books_guard = books.write();
@@ -1276,7 +1310,78 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
             timestamp: "1023".to_owned(),
         });
         assert_eq!(book.resync_observed_watermark(), Some("1023"));
+        // Make invalidation idempotent before any request is authorized, not by rewriting
+        // an issued target's token later in the paused-response regression.
+        book.invalidate_resync_replay_proof();
     }
+
+    let mut initial_request = ResyncRequest {
+        asset_id: asset_id.clone(),
+        market: market.clone(),
+        trigger: ResyncTrigger::IntegrityFault(original_fault),
+        connection_generation: connection.snapshot().generation,
+        recovery_token: books.read().get(asset_id).unwrap().recovery_token(),
+    };
+    if transport_origin {
+        protocol.on_disconnected(Duration::from_secs(1));
+        let old = protocol
+            .drain_resync_requests()
+            .into_iter()
+            .find(|r| &r.asset_id == asset_id)
+            .unwrap();
+        assert_eq!(old.connection_generation, 2);
+        let no_calls = MockRestClient::new(BTreeMap::new());
+        let observer = no_calls.clone();
+        let worker = ResyncWorker::new(
+            no_calls,
+            books.clone(),
+            connection.clone(),
+            MemoryRecorder::default(),
+            worker_config(1, 1),
+        )
+        .unwrap();
+        let (old_sender, old_receiver) = mpsc::unbounded_channel();
+        old_sender.send(old.clone()).unwrap();
+        drop(old_sender);
+        let stale = worker.run(old_receiver).await;
+        assert_eq!(stale.requests_stale, 1);
+        assert_eq!(stale.resync_requeued_after_exhaustion, 0);
+        assert_eq!(observer.call_count(), 0);
+        protocol.on_connected(Duration::from_secs(2));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        initial_request = protocol
+            .drain_resync_requests()
+            .into_iter()
+            .find(|r| &r.asset_id == asset_id)
+            .unwrap();
+        assert_eq!(initial_request.connection_generation, 3);
+        assert_eq!(initial_request.recovery_token, old.recovery_token);
+        assert_eq!(
+            initial_request.trigger,
+            ResyncTrigger::CurrentSubscribedTransportRecovery {
+                disconnected_generation: 2
+            }
+        );
+        let worker = ResyncWorker::new(
+            observer.clone(),
+            books.clone(),
+            connection.clone(),
+            MemoryRecorder::default(),
+            worker_config(1, 1),
+        )
+        .unwrap();
+        let (s, r) = mpsc::unbounded_channel();
+        s.send(old).unwrap();
+        drop(s);
+        assert_eq!(worker.run(r).await.requests_stale, 1);
+        assert_eq!(
+            observer.call_count(),
+            0,
+            "old D is still stale in subscribed D+1"
+        );
+    }
+    let expected_origin = initial_request.trigger.clone();
+    let expected_generation = connection.snapshot().generation;
 
     let mut responses = BTreeMap::new();
     responses.insert(
@@ -1284,11 +1389,11 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
         response_queue([
             RestBookPayload::from_snapshot(baseline.clone()),
             RestBookPayload::from_snapshot(baseline.clone()),
+            RestBookPayload::from_snapshot(baseline.clone()),
             RestBookPayload::from_snapshot(baseline),
         ]),
     );
     let metrics = MetricsRegistry::default();
-    let connection = connected_session();
     let (target_sender, mut target_receiver) = mpsc::channel(4);
     let worker = ResyncWorker::new(
         MockRestClient::new(responses),
@@ -1301,15 +1406,7 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
     .with_target_refresh_sender(target_sender)
     .with_metrics(metrics.handle());
     let (sender, receiver) = mpsc::unbounded_channel();
-    sender
-        .send(ResyncRequest {
-            asset_id: asset_id.clone(),
-            market: market.clone(),
-            trigger: ResyncTrigger::IntegrityFault(original_fault.clone()),
-            connection_generation: connection.snapshot().generation,
-            recovery_token: books.read().get(asset_id).unwrap().recovery_token(),
-        })
-        .unwrap();
+    sender.send(initial_request).unwrap();
     let run = tokio::spawn(worker.run(receiver));
 
     while metrics.snapshot().resync.resync_requeued_after_exhaustion < 1 {
@@ -1337,6 +1434,7 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
         tokio::task::yield_now().await;
     }
     let target = target_receiver.try_recv().expect("rollback target refresh");
+    let issued = target.clone();
     assert_eq!(
         target.connection_generation,
         connection.snapshot().generation
@@ -1348,16 +1446,16 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
     assert!(matches!(
         target.cause,
         TargetRefreshCause::SnapshotRollbackStall {
-            original_trigger: DirtyReason::HashMismatch { .. },
+            ref original_trigger,
             ref observed_watermark,
             ref rest_timestamp,
             homogeneous_rounds: 3,
             elapsed_ms,
             ..
-        } if observed_watermark == "1023" && rest_timestamp == "1022" && elapsed_ms >= 15_000
+        } if original_trigger == &expected_origin && observed_watermark == "1023" && rest_timestamp == "1022" && elapsed_ms >= 15_000
     ));
     assert!(target_receiver.try_recv().is_err());
-    assert_eq!(connection.snapshot().generation, 1);
+    assert_eq!(connection.snapshot().generation, expected_generation);
     assert!(matches!(
         books.read().get(asset_id).unwrap().sync_state(),
         SyncState::Dirty {
@@ -1365,6 +1463,122 @@ async fn snapshot_rollback_stall_requires_three_rounds_and_fifteen_seconds() {
             ..
         }
     ));
+
+    if transport_origin || origin == "snapshot" {
+        // This target was authorized by the real three-round/15s worker above.
+        // A new fault during the fetch must revoke it even when replay is already invalidated.
+        use pm_marketdata::{TargetRefreshError, TargetRefreshWorker, TargetSnapshotClient};
+        use tokio::sync::Notify;
+        struct PausedTarget {
+            snapshot: BookEvent,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl TargetSnapshotClient for PausedTarget {
+            fn fetch_snapshot<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<BookEvent, TargetRefreshError>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(self.snapshot.clone())
+                })
+            }
+        }
+        {
+            let mut guard = books.write();
+            let book = guard.get_mut(asset_id).unwrap();
+            book.invalidate_resync_replay_proof();
+            assert_eq!(book.recovery_token(), issued.recovery_token);
+        }
+        let before = books.read().get(asset_id).unwrap().sync_state().clone();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let MarketEvent::Book(fresh) =
+            websocket_snapshot(&signed_snapshot(market, asset_id, "1023", "0.5"))
+        else {
+            unreachable!()
+        };
+        let refresh = TargetRefreshWorker::new(
+            PausedTarget {
+                snapshot: fresh.clone(),
+                started: started.clone(),
+                release: release.clone(),
+                calls: calls.clone(),
+            },
+            books.clone(),
+            connection.clone(),
+        )
+        .with_limits(1, Duration::ZERO, Duration::from_secs(5), Duration::ZERO);
+        let (refresh_sender, refresh_receiver) = mpsc::channel(1);
+        refresh_sender.send(issued.clone()).await.unwrap();
+        drop(refresh_sender);
+        let refresh_run = tokio::spawn(refresh.run(refresh_receiver));
+        started.notified().await;
+        let new_fault = matches!(origin, "transport_unknown" | "transport_malformed");
+        if origin == "transport_unknown" {
+            protocol.handle_json_value(serde_json::json!({"event_type":"unknown_new_fault", "asset_id":asset_id, "market":market}));
+        } else if origin == "transport_malformed" {
+            protocol.handle_json_value(serde_json::json!({"event_type":"price_change", "market":market,
+                "price_changes":[{"asset_id":asset_id,"price":"invalid","size":"1","side":"BUY"}],"timestamp":"1023"}));
+        }
+        if new_fault {
+            assert_ne!(
+                books.read().get(asset_id).unwrap().recovery_token(),
+                issued.recovery_token
+            );
+            assert_eq!(books.read().get(asset_id).unwrap().sync_state(), &before);
+            assert_eq!(
+                books
+                    .read()
+                    .get(asset_id)
+                    .unwrap()
+                    .resync_observed_watermark(),
+                Some("1023")
+            );
+        }
+        release.notify_one();
+        let result = refresh_run.await.unwrap();
+        assert_eq!(
+            (result.succeeded, result.stale),
+            if new_fault { (0, 1) } else { (1, 0) }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(connection.snapshot().generation, expected_generation);
+        let queued_calls = Arc::new(AtomicUsize::new(0));
+        let queued = TargetRefreshWorker::new(
+            PausedTarget {
+                snapshot: fresh,
+                started: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                calls: queued_calls.clone(),
+            },
+            books.clone(),
+            connection.clone(),
+        )
+        .with_limits(1, Duration::ZERO, Duration::from_secs(5), Duration::ZERO);
+        let (s, r) = mpsc::channel(1);
+        s.send(issued).await.unwrap();
+        drop(s);
+        let result = queued.run(r).await;
+        assert_eq!((result.succeeded, result.stale), (0, 1));
+        assert_eq!(queued_calls.load(Ordering::SeqCst), 0);
+    } else {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        while metrics.snapshot().resync.resync_requeued_after_exhaustion < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            target_receiver.try_recv().is_err(),
+            "no repeated target inside the existing 60s cooldown"
+        );
+    }
 
     drop(sender);
     let report = run.await.unwrap();
@@ -1498,7 +1712,7 @@ async fn live_noop_hash_mismatch_to_rollback_stall_keeps_siblings_and_session_un
     assert!(matches!(
         target.cause,
         TargetRefreshCause::SnapshotRollbackStall {
-            original_trigger: DirtyReason::HashMismatch { .. },
+            original_trigger: ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch { .. }),
             ref observed_watermark,
             ref rest_timestamp,
             homogeneous_rounds: 3,
@@ -2892,8 +3106,7 @@ async fn exact_duplicate_preserves_five_then_ten_second_exhaustion_cadence() {
     while metrics.snapshot().resync.resync_requeued_after_exhaustion < 1 {
         tokio::task::yield_now().await;
     }
-    let mut duplicate = request(&books, asset_id, market);
-    duplicate.trigger = ResyncTrigger::UnknownEvent("same-token-duplicate".to_owned());
+    let duplicate = request(&books, asset_id, market);
     sender.send(duplicate).unwrap();
     tokio::time::advance(Duration::from_millis(4_999)).await;
     assert_eq!(observer.call_count(), 1);

@@ -161,6 +161,13 @@ struct ReferenceReplaySpan {
     max_raw: Option<u64>,
 }
 
+/// Recording ownership of a saved transport episode. An unhealthy enabled writer is not Disabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecordingContinuity {
+    Disabled,
+    Enabled { run_id: String, gap_epoch: u64 },
+}
+
 /// Cloneable, synchronized access to the one live [`BookSet`] shared by WS and REST resync.
 ///
 /// Locks are held only while applying in-memory state transitions. In particular, the resync
@@ -952,6 +959,20 @@ impl BookSet {
             .then_some((checkpoint.raw.run_id, checkpoint.raw.gap_epoch))
     }
 
+    pub(crate) fn recording_continuity(&self) -> Option<RecordingContinuity> {
+        let Some(journal) = &self.reference_evidence.journal else {
+            return Some(RecordingContinuity::Disabled);
+        };
+        let checkpoint = journal.checkpoint();
+        (checkpoint.writer_alive
+            && checkpoint.raw.writer_alive
+            && checkpoint.run_id == checkpoint.raw.run_id)
+            .then_some(RecordingContinuity::Enabled {
+                run_id: checkpoint.raw.run_id,
+                gap_epoch: checkpoint.raw.gap_epoch,
+            })
+    }
+
     pub(crate) fn invalidate_transport_gap_replay(&mut self) {
         for asset in self.asset_ids() {
             let started = crate::reference_evidence::mutation_started_at_ms();
@@ -1091,7 +1112,7 @@ impl BookSet {
     pub fn mark_all_dirty_after_continuity_gap(&mut self, reason: DirtyReason) -> Vec<String> {
         let mut affected = Vec::with_capacity(self.books.len());
         for (asset_id, book) in &mut self.books {
-            book.invalidate_resync_replay_proof();
+            book.invalidate_resync_replay_proof_for_new_fault();
             book.mark_dirty_preserving_verified_floor(reason.clone());
             affected.push(asset_id.clone());
         }
@@ -1130,7 +1151,7 @@ impl BookSet {
                 barrier_reason,
                 mutation_started_at_ms,
                 vec![
-                    RecordedBookAction::InvalidateReplay,
+                    RecordedBookAction::InvalidateReplayForNewFault,
                     RecordedBookAction::MarkDirtyPreservingFloor {
                         reason: reason.clone(),
                     },
@@ -1171,7 +1192,7 @@ impl BookSet {
         for asset_id in asset_ids {
             let asset_id = asset_id.as_ref();
             if let Some(book) = self.books.get_mut(asset_id) {
-                book.invalidate_resync_replay_proof();
+                book.invalidate_resync_replay_proof_for_new_fault();
                 book.mark_dirty_preserving_verified_floor(reason.clone());
                 affected.insert(asset_id.to_owned());
             }
@@ -1220,7 +1241,7 @@ impl BookSet {
                 barrier_reason,
                 mutation_started_at_ms,
                 vec![
-                    RecordedBookAction::InvalidateReplay,
+                    RecordedBookAction::InvalidateReplayForNewFault,
                     RecordedBookAction::MarkDirtyPreservingFloor {
                         reason: reason.clone(),
                     },

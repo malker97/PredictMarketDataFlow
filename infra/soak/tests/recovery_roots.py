@@ -14,7 +14,7 @@ from unittest.mock import patch
 from closed_prefix import NATIVE, SOURCE, core, refresh
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "recovery-roots-v3"
-CASES = ("genesis", "normal_quiet", "recovery_quiet", "repeat", "target", "target_missing_metadata", "target_standalone")
+CASES = ("genesis", "genesis_new_fault", "normal_quiet", "recovery_quiet", "repeat", "target", "target_missing_metadata", "target_standalone")
 
 
 class RecoveryFixture:

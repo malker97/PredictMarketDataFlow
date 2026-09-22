@@ -1511,6 +1511,18 @@ impl OrderBook {
         }
     }
 
+    /// Revokes outstanding recovery authority for a distinct observed continuity fault.
+    /// The ordinary invalidation remains idempotent; this call advances the token exactly once
+    /// even when the same Dirty interval already has no replay proof. It preserves its reason,
+    /// start time and observed recovery floor.
+    pub fn invalidate_resync_replay_proof_for_new_fault(&mut self) {
+        let before = self.recovery_token();
+        self.invalidate_resync_replay_proof();
+        if self.recovery_token() == before {
+            self.bump_recovery_revision();
+        }
+    }
+
     /// Starts a controlled resync from Dirty.
     ///
     /// Synced callers must explicitly mark the book dirty first; a second begin while already
@@ -4880,6 +4892,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn distinct_fault_revokes_once_without_restarting_dirty_interval_or_changing_floor() {
+        let snapshot = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let mut book = OrderBook::from_book_snapshot(&snapshot);
+        book.mark_dirty_preserving_verified_floor(DirtyReason::ExternalMark);
+        let state = book.sync_state().clone();
+        let floor = book.resync_observed_watermark().map(str::to_owned);
+        for _ in 0..2 {
+            let token = book.recovery_token();
+            book.invalidate_resync_replay_proof_for_new_fault();
+            assert_eq!(book.recovery_token().incarnation, token.incarnation);
+            assert_eq!(book.recovery_token().revision, token.revision + 1);
+            assert_eq!(book.sync_state(), &state);
+            assert_eq!(book.resync_observed_watermark(), floor.as_deref());
+        }
+        let token = book.recovery_token();
+        book.invalidate_resync_replay_proof();
+        assert_eq!(
+            book.recovery_token(),
+            token,
+            "ordinary invalidation remains idempotent"
+        );
     }
 
     #[test]
