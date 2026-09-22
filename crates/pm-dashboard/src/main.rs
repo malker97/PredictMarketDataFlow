@@ -449,14 +449,19 @@ async fn route(method: &str, path: &str, state: Arc<AppState>) -> HttpResponse {
             Err(error) => api_error(ApiError::unavailable(error)),
         },
         ("GET", path) if path.starts_with("/api/v1/assets/") && path.ends_with("/comparison") => {
-            let asset_id = &path[15..path.len().saturating_sub(11)];
-            if asset_id.is_empty() || !asset_id.bytes().all(|byte| byte.is_ascii_digit()) {
-                api_error(ApiError::not_found("invalid asset id"))
-            } else {
+            if let Some(asset_id) = path
+                .strip_prefix("/api/v1/assets/")
+                .and_then(|tail| tail.strip_suffix("/comparison"))
+                .filter(|asset| {
+                    !asset.is_empty() && asset.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
                 match state.comparison(asset_id).await {
                     Ok(comparison) => json_response(200, &comparison),
                     Err(error) => api_error(error),
                 }
+            } else {
+                api_error(ApiError::not_found("invalid asset id"))
             }
         }
         ("GET", _) => api_error(ApiError::not_found("route not found")),
@@ -833,6 +838,36 @@ mod tests {
                 "active-b",
             ))
             .await;
+    }
+
+    #[tokio::test]
+    async fn comparison_routes_reject_overlapping_or_invalid_asset_paths() {
+        let inspector = StubInspector::immediate(0);
+        let state = test_state(inspector.clone());
+        state
+            .store_catalog(catalog_with_market(
+                unix_timestamp_ms(),
+                "one",
+                "123",
+                "456",
+            ))
+            .await;
+        for path in [
+            "/api/v1/assets/comparison",
+            "/api/v1/assets//comparison",
+            "/api/v1/assets/abc/comparison",
+            "/api/v1/assets/123/extra/comparison",
+        ] {
+            assert_eq!(route("GET", path, Arc::clone(&state)).await.status, 404);
+        }
+        assert_eq!(inspector.calls(), 0);
+        assert_eq!(
+            route("GET", "/api/v1/assets/123/comparison", state)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(inspector.calls(), 1);
     }
 
     #[test]
