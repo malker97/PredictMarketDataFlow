@@ -15,4 +15,4 @@
 
 一次一个代码任务、每卡通过四项Cargo门禁再提交。可并行只读设计/复核，代码修改保持单writer。原始recording格式、Redis view兼容性、价格定点和官方hash语义保持；proof能力需producer/verifier同时验证，不能删除Barrier/floor/CAS。保留失败归档及75%清理策略，不重启/清空Redis、不APT/reboot或启动交易与daily-temperature。
 
-当前：六项代码修复 T3.3c、T3.2f、T3.1p、T2.3u、T1.4d、T2.3v 均完成。最终 T2.3v 在隔离 Linux 执行完整四 Cargo 门禁通过，536 项 Rust 测试通过；另修复真实发现的测试 checkpoint 等待和假 transport 取消吞帧/quiet 定时竞态，原失败日志保留。新旧 native 证明回归通过，固定回放保持 39912/34/3822/0。下一步晋升已验证的发布工具/CI，完成精确 Linux 发布验证与新的完整 VM 4h canary。VM 仍运行旧版，4h 尚未开始计时。最终结果必须区分严格历史数据、native reference-v2、实际 reconciliation 覆盖和完整时长。
+当前：六项代码修复 T3.3c、T3.2f、T3.1p、T2.3u、T1.4d、T2.3v 均完成。最终 T2.3v 在隔离 Linux 执行完整四 Cargo 门禁通过，536 项 Rust 测试通过；另修复真实发现的测试 checkpoint 等待和假 transport 取消吞帧/quiet 定时竞态，原失败日志保留。新旧 native 证明回归通过，固定回放保持 39912/34/3822/0。T3.4l 发布/绑定/回滚/取证工具与 CI 已纳入仓库并通过干净源导出的四 Cargo、39 项工具及外围门禁，真实 Redis 1/1、固定回放通过。下一步为 GitHub CI 与 VM 原生构建、受控发布及新的完整 4h canary。VM 仍运行旧版，4h 尚未开始计时。最终结果必须区分严格历史数据、native reference-v2、实际 reconciliation 覆盖和完整时长。
