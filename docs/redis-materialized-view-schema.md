@@ -214,6 +214,21 @@ checkpoint 都覆盖 tail；两个 writer 仍存活。否则必须在写 top 的
 跨 Dirty/Resyncing、REST recovery、target refresh、disconnect、recording/journal gap 或进程重启
 继续存在。
 
+T1.4d 仍保持 Redis view schema **2**、reference-evidence envelope **1**、main raw/index **1**。
+新 lineage 成对携带 `root_input` 和 `replay_dependency`：两者都缺失才走 legacy 分支；仅有一个
+或未知类型必须 fail closed。`root_input.kind=main_raw` 的 `raw_record_id` 是实际输入 receipt，
+与 `root_raw_record_id` 一致；`kind=journal_commit` 的 `causal_seq` 是真实根提交的 journal 地址，
+此时 `root_raw_record_id=null`，不得借用无关 raw ID。`replay_dependency.origin_causal_seq` 是线性
+bootstrap 起点，`min_raw_record_id` 是 main 依赖下界；它们是扫描边界，不代替 root 输入地址。
+只有最终真实 root 提交起的状态可作为 candidate/convergence。
+
+独立 journal-only 根在尚无 main 依赖时，main 的 min/max/tail raw bounds 为 `null`；满足真实
+journal 持久化及既有 writer/ingress/checkpoint fence 即可 Ready 或 seal，不等待下一条 WS。
+后续 main WS 只推进依赖 bounds，不更换根。恢复动作使用 journal **3**、proof manifest **5**；
+旧消费者遇到新版本必须拒绝解释，不能删除新字段或把 compound root 降格为单 REST 快照。
+新版保留 journal1/2、manifest3/4 的明确兼容分支。详见
+[T1.4d 恢复证明根](tasks/T1.4d-recovery-reference-roots.md)。
+
 ### Producer/lifecycle fence 与退役 archive
 
 publisher 启动后先对 `pm:v2:producer-epoch:<source>` 执行 `INCR`，在本进程的每个 live

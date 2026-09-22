@@ -1852,6 +1852,7 @@ async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order
     books.record_reference_ws_mutation(
         ASSET_A_YES,
         ReferenceTransition {
+            replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::ApplyBook],
             mutation_started_at_ms: 1,
             source: ReferenceMutationSource::WsBook,
             disposition: ReferenceDisposition::VerifiedRoot,
@@ -1865,6 +1866,7 @@ async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order
     books.record_reference_ws_mutation(
         ASSET_A_YES,
         ReferenceTransition {
+            replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::PriceChange],
             mutation_started_at_ms: 1,
             source: ReferenceMutationSource::WsPriceChange,
             disposition: ReferenceDisposition::VerifiedMutation,
@@ -2051,6 +2053,7 @@ async fn rest_root_before_fresh_dump_allows_normal_ws_mutation_but_not_a_new_gen
         books.record_reference_ws_mutation(
             ASSET_A_YES,
             ReferenceTransition {
+                replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::CompleteResync],
                 mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::RestResync,
                 disposition: ReferenceDisposition::VerifiedRoot,
@@ -2640,4 +2643,284 @@ async fn same_session_resync_replay_cannot_replace_lineage_with_snapshot_only_ro
     tokio::fs::remove_file(raw_path).await.unwrap();
     tokio::fs::remove_file(index_path).await.unwrap();
     tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+struct ReplayJournalFixture {
+    root: std::path::PathBuf,
+    protocol: MarketWsProtocol,
+    recorder: pm_marketdata::AsyncJsonlRecorder,
+    journal: ReferenceJournalHandle,
+    raw_writer: tokio::task::JoinHandle<std::io::Result<pm_marketdata::RecordingWriterReport>>,
+    journal_writer: tokio::task::JoinHandle<std::io::Result<pm_marketdata::RecordingWriterReport>>,
+}
+
+impl ReplayJournalFixture {
+    async fn new(label: &str, capacity: usize) -> Self {
+        Self::with_protocol(label, capacity, protocol_with_market()).await
+    }
+
+    async fn with_protocol(label: &str, capacity: usize, mut protocol: MarketWsProtocol) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "pm-replay-journal-{label}-{}-{nonce}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let (recorder, raw_writer) =
+            pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+                root.join("raw.jsonl"),
+                capacity,
+                1024 * 1024,
+                "replay-journal-test",
+            )
+            .await
+            .unwrap();
+        let (journal, journal_writer) =
+            ReferenceJournalHandle::create(root.join("journal.jsonl"), capacity, recorder.status())
+                .await
+                .unwrap();
+        protocol.install_reference_journal(journal.clone());
+        protocol.on_connected(Duration::from_secs(1));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        Self {
+            root,
+            protocol,
+            recorder,
+            journal,
+            raw_writer,
+            journal_writer,
+        }
+    }
+
+    fn record(&mut self, payload: Value) {
+        let _ingress = self.recorder.begin_ingress();
+        let receipt = self
+            .recorder
+            .try_record_with_receipt(RecordingLine::new(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros() as u64,
+                RecordingKind::WsEvent,
+                payload.clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        self.protocol
+            .handle_recorded_json_value(payload, Some(receipt));
+    }
+
+    async fn finish(self) -> Vec<Value> {
+        drop(self.protocol);
+        self.journal.shutdown().await.unwrap();
+        self.journal_writer.await.unwrap().unwrap();
+        drop(self.recorder);
+        self.raw_writer.await.unwrap().unwrap();
+        let records = tokio::fs::read_to_string(self.root.join("journal.jsonl"))
+            .await
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        tokio::fs::remove_dir_all(self.root).await.unwrap();
+        records
+    }
+}
+
+#[tokio::test]
+async fn last_trade_false_overflow_still_records_the_actual_mutation() {
+    let mut f = ReplayJournalFixture::new("last-trade-overflow", 8192).await;
+    let root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "10")],
+        vec![level("0.6", "10")],
+    );
+    let mut missing = book_event_value(&root);
+    for key in [
+        "min_order_size",
+        "tick_size",
+        "neg_risk",
+        "last_trade_price",
+    ] {
+        missing.as_object_mut().unwrap().remove(key);
+    }
+    f.record(missing);
+    let delta = json!({"event_type":"price_change","market":MARKET_A,"timestamp":"1001","price_changes":[{"asset_id":ASSET_A_YES,"price":"0.4","size":"11","side":"BUY","hash":"f".repeat(40)}]});
+    for _ in 0..pm_orderbook::RESYNC_DELTA_BUFFER_CAPACITY {
+        f.record(delta.clone());
+    }
+    let before = f
+        .protocol
+        .books()
+        .get(ASSET_A_YES)
+        .unwrap()
+        .recovery_token();
+    assert_eq!(
+        f.protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .resync_buffered_delta_count(),
+        pm_orderbook::RESYNC_DELTA_BUFFER_CAPACITY
+    );
+    f.record(json!({"event_type":"last_trade_price","market":MARKET_A,"asset_id":ASSET_A_NO,"price":"0.5","size":"1","side":"BUY","timestamp":"1002"}));
+    let after = f
+        .protocol
+        .books()
+        .get(ASSET_A_YES)
+        .unwrap()
+        .recovery_token();
+    assert_ne!(before, after);
+    assert_eq!(
+        f.protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .resync_buffered_delta_count(),
+        0
+    );
+    let rows = f.finish().await;
+    let event = rows
+        .iter()
+        .rev()
+        .find(|row| row["asset_id"] == ASSET_A_YES && row["source"] == "ws_last_trade_price")
+        .unwrap();
+    assert_eq!(event["schema_version"], 3);
+    assert_eq!(event["replay_actions"], json!([{"kind":"last_trade"}]));
+    assert_eq!(event["before"]["recovery_revision"], before.revision);
+    assert_eq!(event["after"]["recovery_revision"], after.revision);
+}
+
+#[tokio::test]
+async fn same_asset_condition_remap_retires_old_identity_and_creates_pristine_origin() {
+    for changed in [false, true] {
+        let mut f = ReplayJournalFixture::new("condition-remap", 64).await;
+        let old = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            "1000",
+            vec![level("0.4", "10")],
+            vec![level("0.6", "10")],
+        );
+        f.record(book_event_value(&old));
+        let old_root = f
+            .protocol
+            .books()
+            .reference_evidence(ASSET_A_YES)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        let previous = market(MARKET_A, ASSET_A_YES, ASSET_A_NO);
+        let current = market("replacement-market", ASSET_A_YES, ASSET_A_NO);
+        let diff = if changed {
+            pm_marketdata::SubscriptionDiff {
+                changed: vec![pm_marketdata::ChangedMarket {
+                    previous,
+                    current: current.clone(),
+                }],
+                ..Default::default()
+            }
+        } else {
+            pm_marketdata::SubscriptionDiff {
+                removed: vec![previous],
+                added: vec![current.clone()],
+                ..Default::default()
+            }
+        };
+        let update = f.protocol.apply_subscription_diff(&diff).unwrap();
+        assert!(update.removed_assets.iter().any(|id| id == ASSET_A_YES));
+        assert!(update.added_assets.iter().any(|id| id == ASSET_A_YES));
+        let evidence = f.protocol.books().reference_evidence(ASSET_A_YES).unwrap();
+        assert!(!evidence.lineage.is_complete());
+        assert_eq!(
+            *f.protocol.books().get(ASSET_A_YES).unwrap(),
+            OrderBook::new(ASSET_A_YES, "replacement-market")
+        );
+        let new = signed_snapshot(
+            "replacement-market",
+            ASSET_A_YES,
+            "1001",
+            vec![level("0.4", "12")],
+            vec![level("0.6", "10")],
+        );
+        f.record(book_event_value(&new));
+        let new_root = f
+            .protocol
+            .books()
+            .reference_evidence(ASSET_A_YES)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        assert!(new_root > old_root);
+        let rows = f.finish().await;
+        let genesis = rows
+            .iter()
+            .find(|row| {
+                row["asset_id"] == ASSET_A_YES
+                    && row["condition_id"] == "replacement-market"
+                    && row["disposition"] == "bootstrap_origin"
+            })
+            .unwrap();
+        assert!(genesis["causal_seq"].as_u64().unwrap() > old_root);
+        assert!(genesis["causal_seq"].as_u64().unwrap() < new_root);
+        assert!(rows.iter().any(|row| row["asset_id"] == ASSET_A_YES
+            && row["condition_id"] == MARKET_A
+            && row["barrier_reason"] == "asset_retired"));
+    }
+}
+
+#[tokio::test]
+async fn attaching_journal_after_a_mutation_cannot_invent_pristine_genesis() {
+    let mut protocol = protocol_with_market();
+    let seed = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "10")],
+        vec![level("0.6", "10")],
+    );
+    protocol.handle_json_value(book_event_value(&seed));
+    assert!(protocol
+        .books()
+        .get(ASSET_A_YES)
+        .unwrap()
+        .sync_state()
+        .is_synced());
+    let f = ReplayJournalFixture::with_protocol("late-attach", 64, protocol).await;
+    assert!(!f
+        .protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .unwrap()
+        .lineage
+        .is_complete());
+    let records = f.finish().await;
+    assert!(!records
+        .iter()
+        .any(|r| r["asset_id"] == ASSET_A_YES && r["source"] == "asset_genesis"));
+    assert!(records
+        .iter()
+        .any(|r| r["asset_id"] == ASSET_A_NO && r["source"] == "asset_genesis"));
+}
+
+#[tokio::test]
+async fn partial_genesis_enqueue_failure_never_exposes_a_complete_origin() {
+    let f = ReplayJournalFixture::new("queue-full", 1).await;
+    for asset in [ASSET_A_YES, ASSET_A_NO] {
+        let evidence = f.protocol.books().reference_evidence(asset).unwrap();
+        assert!(!evidence.lineage.is_complete());
+        assert!(evidence.lineage.replay_dependency.is_none());
+        assert!(evidence.lineage.root_causal_seq.is_none());
+        assert!(evidence.global_invalidation_epoch > 0);
+    }
+    f.finish().await;
 }

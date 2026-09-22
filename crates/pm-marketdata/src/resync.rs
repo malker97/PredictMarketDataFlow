@@ -1,5 +1,6 @@
 //! Bounded REST order-book recovery for T2.2 resync requests.
 
+use pm_orderbook::recorded::RecordedBookAction as Action;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -1397,6 +1398,7 @@ where
         let connection_generation = connection.generation;
         let mut books = self.books.write();
         let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
+        let mut actions = vec![Action::Noop];
         let (result, state_before, state_after) = {
             let Some(book) = books.get_mut(&request.asset_id) else {
                 return BeginAttempt::MissingAsset;
@@ -1420,7 +1422,13 @@ where
                     .or_else(|| book.timestamp())
                     .unwrap_or_default()
                     .to_owned();
+                actions = vec![Action::BeginResync {
+                    epoch: epoch.clone(),
+                }];
                 if let Err(error) = book.begin_resync(epoch) {
+                    actions.push(Action::MarkDirty {
+                        reason: DirtyReason::ExternalMark,
+                    });
                     book.mark_dirty(DirtyReason::ExternalMark);
                     tracing::warn!(
                         component = "resync",
@@ -1443,13 +1451,14 @@ where
             };
             (result, state_before, ReferenceBookState::capture(book))
         };
-        books.record_reference_barrier(
+        books.record_reference_barrier_actions(
             &request.asset_id,
             ReferenceMutationSource::RestResync,
             state_before,
             state_after,
             "rest_resync_begin",
             _mutation_started_at_ms,
+            actions,
         );
         if matches!(result, BeginAttempt::Ready { .. }) {
             self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
@@ -1546,6 +1555,7 @@ where
         }
         let state_before = ReferenceBookState::capture(book);
         let counters_before = book.counters().clone();
+        let mut replay_actions = vec![Action::CompleteResync];
         let result = match book.complete_resync(snapshot) {
             Ok(ApplyOutcome::Applied { verified: true, .. })
                 if matches!(book.sync_state(), SyncState::Synced { .. }) =>
@@ -1670,6 +1680,9 @@ where
                 }
             }
             Err(error) => {
+                replay_actions.push(Action::MarkDirty {
+                    reason: DirtyReason::ExternalMark,
+                });
                 book.mark_dirty(DirtyReason::ExternalMark);
                 CompleteAttempt::Failed {
                     error: format!("complete_resync transition failed: {error}"),
@@ -1691,6 +1704,7 @@ where
         books.record_reference_ws_mutation(
             &request.asset_id,
             ReferenceTransition {
+                replay_actions,
                 mutation_started_at_ms: _mutation_started_at_ms,
                 source: ReferenceMutationSource::RestResync,
                 disposition: if verified_root {
@@ -1815,13 +1829,16 @@ where
         book.mark_dirty(DirtyReason::ExternalMark);
         let recovery_token = book.recovery_token();
         let after = ReferenceBookState::capture(book);
-        books.record_reference_barrier(
+        books.record_reference_barrier_actions(
             &request.asset_id,
             ReferenceMutationSource::RestResync,
             before,
             after,
             barrier_reason,
             _mutation_started_at_ms,
+            vec![Action::MarkDirty {
+                reason: DirtyReason::ExternalMark,
+            }],
         );
         drop(books);
         self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);

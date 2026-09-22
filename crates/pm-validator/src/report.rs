@@ -897,7 +897,8 @@ fn validate_reconciliation_payload(
                 || proof.candidate_causal_seq >= proof.convergence_causal_seq
                 || proof.convergence_causal_seq > proof.evidence_tail_causal_seq
                 || proof.root_raw_record_id > proof.max_raw_record_id
-                || proof.evidence_tail_raw_record_id < proof.root_raw_record_id
+                || (proof.evidence_manifest.schema_version != 5
+                    && proof.evidence_tail_raw_record_id < proof.root_raw_record_id)
                 || proof.evidence_tail_raw_record_id > proof.max_raw_record_id
                 || proof.evidence_view_version <= proof.convergence_view_version
                 || !reference_evidence_manifest_matches(
@@ -926,7 +927,36 @@ fn reference_evidence_manifest_matches(
     decided_at_ms: u64,
 ) -> bool {
     let manifest = &proof.evidence_manifest;
-    if manifest.schema_version == 4 {
+    if manifest.schema_version != 5
+        && [
+            "/evidence/lineage/replay_dependency",
+            "/evidence/lineage/root_input",
+            "/closed_prefix/prefix/replay_dependency",
+            "/closed_prefix/prefix/root_input",
+        ]
+        .iter()
+        .any(|path| {
+            manifest
+                .asset_first
+                .pointer(path)
+                .is_some_and(|value| !value.is_null())
+                || manifest
+                    .asset_second
+                    .pointer(path)
+                    .is_some_and(|value| !value.is_null())
+        })
+    {
+        return false;
+    }
+    if manifest.schema_version == 5 && !crate::reconciliation::recovery_root_witness_valid(proof) {
+        return false;
+    }
+    if manifest.schema_version != 5 && manifest.recovery_root.is_some() {
+        return false;
+    }
+    if manifest.schema_version == 4
+        || (manifest.schema_version == 5 && manifest.closed_prefix_anchor.is_some())
+    {
         return crate::reconciliation::closed_manifest_matches(candidate, proof, decided_at_ms);
     }
     let Ok(gate_first) =
@@ -1012,7 +1042,7 @@ fn reference_evidence_manifest_matches(
             .source
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    manifest.schema_version == 3
+    matches!(manifest.schema_version, 3 | 5)
         && (!manifest.epoch_scoped
             || crate::reconciliation::managed_epoch_path(
                 &raw.base_path,
@@ -1101,8 +1131,8 @@ fn reference_evidence_manifest_matches(
         && evidence.lineage.connection_generation.is_some()
         && evidence.lineage.root_causal_seq == Some(proof.root_causal_seq)
         && evidence.lineage.tail_causal_seq == Some(proof.evidence_tail_causal_seq)
-        && evidence.lineage.root_raw_record_id == Some(proof.root_raw_record_id)
-        && evidence.lineage.tail_raw_record_id == Some(proof.evidence_tail_raw_record_id)
+        && evidence.lineage.root_raw_record_id.unwrap_or(0) == proof.root_raw_record_id
+        && evidence.lineage.tail_raw_record_id.unwrap_or(0) == proof.evidence_tail_raw_record_id
         && evidence.lineage.max_raw_record_id == Some(proof.max_raw_record_id)
         && evidence.lineage.raw_gap_epoch == Some(proof.raw_gap_epoch)
         && state_verified(
@@ -1148,13 +1178,23 @@ fn reference_evidence_manifest_matches(
         && manifest.raw_index_range.covers_sequence(
             manifest.raw_index_scanned_from,
             manifest.raw_index_scanned_through,
-            proof.root_raw_record_id,
+            evidence
+                .lineage
+                .replay_dependency
+                .as_ref()
+                .and_then(|v| v.min_raw_record_id)
+                .unwrap_or(proof.root_raw_record_id),
             manifest.epoch_scoped,
         )
         && manifest.journal_range.covers_sequence(
             manifest.journal_scanned_from,
             manifest.journal_scanned_through,
-            proof.root_causal_seq,
+            evidence
+                .lineage
+                .replay_dependency
+                .as_ref()
+                .map(|v| v.origin_causal_seq)
+                .unwrap_or(proof.root_causal_seq),
             manifest.epoch_scoped,
         )
         && crate::model::raw_ranges_valid(&manifest.raw_segment_ranges, manifest.epoch_scoped)
@@ -1465,6 +1505,8 @@ mod tests {
                 ingress_seq: 23,
             },
             lineage: ReferenceLineageDescriptor {
+                replay_dependency: None,
+                root_input: None,
                 status: ReferenceLineageStatus::Complete,
                 lineage_truncated: false,
                 run_id: "producer-1".to_owned(),
@@ -1537,6 +1579,7 @@ mod tests {
             second_range_sha256: "1".repeat(64),
         };
         let evidence_manifest = ReferenceForkEvidenceManifest {
+            recovery_root: None,
             closed_prefix_anchor: None,
             schema_version: 3,
             epoch_scoped: false,

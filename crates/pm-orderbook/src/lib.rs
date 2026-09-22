@@ -17,6 +17,7 @@ use pm_core::types::{BookLevel, LastTradePrice, Price, Size};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+pub mod recorded;
 pub mod replay;
 
 /// Maximum recovery events retained per asset during one REST resync attempt.
@@ -280,7 +281,7 @@ pub struct RecoveryToken {
 }
 
 /// Why an order book became dirty.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum DirtyReason {
     /// The locally computed hash did not equal the server-provided hash.
     HashMismatch {
@@ -802,6 +803,32 @@ impl OrderBook {
         let mut book = Self::default();
         let _ = book.install_resync_snapshot(snapshot);
         book
+    }
+
+    /// Export exact summary inputs in the retained hash order for an independent replay witness.
+    /// This does not authorize an unsafe book; callers must separately require a verified view.
+    pub fn reference_snapshot(&self) -> Result<OrderBookResponse, BookHashError> {
+        Ok(OrderBookResponse {
+            market: self.market.clone(),
+            asset_id: self.asset_id.clone(),
+            timestamp: self
+                .timestamp
+                .clone()
+                .ok_or(BookHashError::MissingField("timestamp"))?,
+            hash: self.calculate_hash()?,
+            bids: ordered_levels(&self.bids, self.bid_hash_order),
+            asks: ordered_levels(&self.asks, self.ask_hash_order),
+            min_order_size: self
+                .min_order_size
+                .ok_or(BookHashError::MissingField("min_order_size"))?,
+            tick_size: self
+                .tick_size
+                .ok_or(BookHashError::MissingField("tick_size"))?,
+            neg_risk: self
+                .neg_risk
+                .ok_or(BookHashError::MissingField("neg_risk"))?,
+            last_trade_price: self.last_trade_price,
+        })
     }
 
     /// Applies a live snapshot and discards the detailed outcome.

@@ -76,9 +76,10 @@ pub use resync::{
 };
 pub use runner::{DiscoveryRunner, DiscoveryUpdate, RunnerError};
 pub use target_refresh::{
-    TargetRefreshError, TargetRefreshReport, TargetRefreshWorker, TargetSnapshotClient,
-    WsTargetSnapshotClient, DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN, DEFAULT_TARGET_REFRESH_DEADLINE,
-    DEFAULT_TARGET_REFRESH_MAX_CONCURRENCY, DEFAULT_TARGET_REFRESH_START_SPACING,
+    RecordedTargetSnapshot, TargetRefreshError, TargetRefreshReport, TargetRefreshWorker,
+    TargetSnapshotClient, WsTargetSnapshotClient, DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN,
+    DEFAULT_TARGET_REFRESH_DEADLINE, DEFAULT_TARGET_REFRESH_MAX_CONCURRENCY,
+    DEFAULT_TARGET_REFRESH_START_SPACING,
 };
 pub use ws::{
     initial_subscription_message, subscription_update_message, AsyncJsonlRecorder, BookSet,

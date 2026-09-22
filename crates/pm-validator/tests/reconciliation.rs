@@ -264,6 +264,8 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         connection_generation: GENERATION,
     });
     let mut journal = vec![ReferenceJournalRecord {
+        replay_actions: None,
+        bootstrap_origin: None,
         mutation_started_at_ms: None,
         schema_version: 1,
         run_id: RUN.to_owned(),
@@ -281,6 +283,8 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
     for (ordinal, (before, after)) in transitions.into_iter().enumerate() {
         let id = u64::try_from(ordinal).expect("small fixture") + 2;
         journal.push(ReferenceJournalRecord {
+            replay_actions: None,
+            bootstrap_origin: None,
             mutation_started_at_ms: None,
             schema_version: 1,
             run_id: RUN.to_owned(),
@@ -304,6 +308,8 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         journal.insert(
             insert_at,
             ReferenceJournalRecord {
+                replay_actions: None,
+                bootstrap_origin: None,
                 mutation_started_at_ms: None,
                 schema_version: 1,
                 run_id: RUN.to_owned(),
@@ -381,6 +387,8 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
             ingress_seq: raw_count,
         },
         lineage: ReferenceLineageDescriptor {
+            replay_dependency: None,
+            root_input: None,
             status: ReferenceLineageStatus::Complete,
             lineage_truncated: false,
             run_id: RUN.to_owned(),
@@ -638,6 +646,8 @@ fn repeat_candidate_state_with_quiet_finalize(input: &mut ReferenceForkVerificat
     input.scan.journal.insert(
         2,
         ReferenceJournalRecord {
+            replay_actions: None,
+            bootstrap_origin: None,
             mutation_started_at_ms: None,
             schema_version: 1,
             run_id: RUN.to_owned(),

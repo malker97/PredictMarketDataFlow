@@ -2839,6 +2839,8 @@ mod tests {
                 .unwrap();
             journal
                 .try_record(ReferenceJournalRecord {
+                    replay_actions: None,
+                    bootstrap_origin: None,
                     mutation_started_at_ms: None,
                     schema_version: 1,
                     run_id: epoch.started.run_id.clone(),

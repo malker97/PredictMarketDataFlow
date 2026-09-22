@@ -849,7 +849,6 @@ struct ScanSpec {
     raw_gap_epoch: u64,
     raw_checkpoint: u64,
     journal_checkpoint: u64,
-    root_raw_id: u64,
     raw_scan_from: u64,
     max_raw_id: u64,
     root_causal_seq: u64,
@@ -881,12 +880,24 @@ impl ScanSpec {
             evidence_paths_for_document(&request.evidence_root, &request.source, evidence, stop)?;
         validate_redis_paths(evidence, &paths)?;
         let lineage = &evidence.lineage;
-        let root_raw_id = lineage.root_raw_record_id.ok_or_else(missing_lineage)?;
+        let raw_start = lineage
+            .replay_dependency
+            .as_ref()
+            .and_then(|v| v.min_raw_record_id)
+            .or(lineage.root_raw_record_id)
+            .ok_or_else(missing_lineage)?;
+        let replay_start = lineage
+            .replay_dependency
+            .as_ref()
+            .map(|v| v.origin_causal_seq)
+            .or(lineage.root_causal_seq)
+            .ok_or_else(missing_lineage)?;
         let max_raw_id = lineage.max_raw_record_id.ok_or_else(missing_lineage)?;
         let root_causal_seq = lineage.root_causal_seq.ok_or_else(missing_lineage)?;
         let tail_causal_seq = lineage.tail_causal_seq.ok_or_else(missing_lineage)?;
-        if root_raw_id == 0
-            || max_raw_id < root_raw_id
+        if raw_start == 0
+            || replay_start == 0
+            || max_raw_id < raw_start
             || root_causal_seq == 0
             || tail_causal_seq < root_causal_seq
             || evidence.journal.raw.persisted_record_id < max_raw_id
@@ -904,10 +915,9 @@ impl ScanSpec {
             raw_gap_epoch: evidence.journal.raw.gap_epoch,
             raw_checkpoint: evidence.journal.raw.persisted_record_id,
             journal_checkpoint: evidence.journal.persisted_causal_seq,
-            root_raw_id,
-            raw_scan_from: root_raw_id,
+            raw_scan_from: raw_start,
             max_raw_id,
-            root_causal_seq,
+            root_causal_seq: replay_start,
             tail_causal_seq,
             retain_target_journal_through: if asset.closed_prefix.is_some() {
                 evidence.journal.persisted_causal_seq
@@ -1829,8 +1839,8 @@ fn scan_reference_evidence_measured(
             .referenced_raw_ids
             .first()
             .copied()
-            .unwrap_or(spec.root_raw_id)
-            .min(spec.root_raw_id);
+            .unwrap_or(spec.raw_scan_from)
+            .min(spec.raw_scan_from);
     }
     let index_and_raw = scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
 
@@ -2206,7 +2216,9 @@ fn scan_journal(
             && record.causal_seq <= spec.retain_target_journal_through
         {
             if let Some(context) = &record.context {
-                referenced_raw_ids.insert(context_raw_id(context));
+                if let Some(id) = context_raw_id(context) {
+                    referenced_raw_ids.insert(id);
+                }
             }
             retained.push(record);
         }
@@ -2242,10 +2254,11 @@ fn scan_journal(
     })
 }
 
-fn context_raw_id(context: &crate::ReferenceCausalContext) -> u64 {
+fn context_raw_id(context: &crate::ReferenceCausalContext) -> Option<u64> {
     match context {
-        crate::ReferenceCausalContext::Ws(context) => context.raw.raw_record_id,
-        crate::ReferenceCausalContext::Rest(context) => context.raw.raw_record_id,
+        crate::ReferenceCausalContext::Ws(context) => Some(context.raw.raw_record_id),
+        crate::ReferenceCausalContext::Rest(context) => Some(context.raw.raw_record_id),
+        crate::ReferenceCausalContext::TargetFrameV1(_) => None,
     }
 }
 
@@ -3034,6 +3047,8 @@ mod tests {
                 ingress_seq: 1,
             },
             lineage: crate::ReferenceLineageDescriptor {
+                replay_dependency: None,
+                root_input: None,
                 status: crate::ReferenceLineageStatus::Complete,
                 lineage_truncated: false,
                 run_id: RUN_ID.to_owned(),
@@ -3632,7 +3647,7 @@ mod tests {
                 raw_gap_epoch: 0,
                 raw_checkpoint: root_id,
                 journal_checkpoint: root_id,
-                root_raw_id: root_id,
+
                 raw_scan_from: root_id,
                 max_raw_id: root_id,
                 root_causal_seq: root_id,
@@ -4259,6 +4274,8 @@ mod tests {
                 recovery_revision: 1,
             };
             let journal = ReferenceJournalRecord {
+                replay_actions: None,
+                bootstrap_origin: None,
                 mutation_started_at_ms: None,
                 schema_version: EVIDENCE_SCHEMA_VERSION,
                 run_id: RUN_ID.to_owned(),
@@ -4456,7 +4473,7 @@ mod tests {
                 raw_gap_epoch: 0,
                 raw_checkpoint: self.raw_checkpoint,
                 journal_checkpoint: self.root_id,
-                root_raw_id: self.root_id,
+
                 raw_scan_from: self.root_id,
                 max_raw_id: self.root_id,
                 root_causal_seq: self.root_id,

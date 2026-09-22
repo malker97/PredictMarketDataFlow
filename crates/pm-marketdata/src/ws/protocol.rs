@@ -1,3 +1,4 @@
+use pm_orderbook::recorded::RecordedBookAction as Action;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -919,6 +920,7 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::Finalize],
                         mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsQuietFinalize,
                         disposition,
@@ -1370,6 +1372,9 @@ impl MarketWsProtocol {
                     books.record_reference_ws_mutation(
                         &asset_id,
                         ReferenceTransition {
+                            replay_actions: vec![
+                                pm_orderbook::recorded::RecordedBookAction::TickSize,
+                            ],
                             mutation_started_at_ms: _mutation_started_at_ms,
                             source: ReferenceMutationSource::WsTickSize,
                             disposition,
@@ -1448,6 +1453,12 @@ impl MarketWsProtocol {
                         books.record_reference_ws_mutation(
                             asset,
                             ReferenceTransition {
+                                replay_actions: vec![
+                                    Action::InvalidateReplay,
+                                    Action::MarkDirtyPreservingFloor {
+                                        reason: DirtyReason::ExternalMark,
+                                    },
+                                ],
                                 mutation_started_at_ms: _mutation_started_at_ms,
                                 source: ReferenceMutationSource::WsContinuityBarrier,
                                 disposition: ReferenceDisposition::Barrier,
@@ -1504,6 +1515,7 @@ impl MarketWsProtocol {
             let isolated = OrderBook::from_book_snapshot(&snapshot);
             isolated.verified_view().is_ok().then_some(isolated)
         });
+        let mut replay_actions = Vec::new();
         let (outcome, transition_error, resync_request) = {
             let mut books = self.books.write();
             let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
@@ -1529,6 +1541,17 @@ impl MarketWsProtocol {
                 // the resulting state's audit root.
                 let recovery_snapshot =
                     !fresh_session_snapshot && before == SyncStateKind::Resyncing;
+                replay_actions.push(
+                    if fresh_session_snapshot
+                        && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
+                    {
+                        Action::CompleteWsSession
+                    } else if before == SyncStateKind::Resyncing {
+                        Action::CompleteResync
+                    } else {
+                        Action::ApplyBook
+                    },
+                );
                 let result = if fresh_session_snapshot
                     && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
                 {
@@ -1543,6 +1566,12 @@ impl MarketWsProtocol {
                 let result = match result {
                     Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
                     Err(error) => {
+                        replay_actions.extend([
+                            Action::InvalidateReplay,
+                            Action::MarkDirty {
+                                reason: DirtyReason::ExternalMark,
+                            },
+                        ]);
                         book.invalidate_resync_replay_proof();
                         book.mark_dirty(DirtyReason::ExternalMark);
                         (None, dirty_reason(book), Some(error))
@@ -1627,6 +1656,7 @@ impl MarketWsProtocol {
             books.record_reference_ws_mutation(
                 &asset_id,
                 ReferenceTransition {
+                    replay_actions,
                     mutation_started_at_ms: _mutation_started_at_ms,
                     source: ReferenceMutationSource::WsBook,
                     disposition: if verified_mutation {
@@ -1755,6 +1785,9 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        replay_actions: vec![
+                            pm_orderbook::recorded::RecordedBookAction::PriceChange,
+                        ],
                         mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsPriceChange,
                         disposition,
@@ -1804,12 +1837,9 @@ impl MarketWsProtocol {
                         continue;
                     };
                     let state_before = ReferenceBookState::capture(book);
-                    if !book.observe_last_trade_price(&event) {
-                        None
-                    } else {
-                        let state_after = ReferenceBookState::capture(book);
-                        Some((state_before, state_after))
-                    }
+                    let _ = book.observe_last_trade_price(&event);
+                    let state_after = ReferenceBookState::capture(book);
+                    Some((state_before, state_after))
                 };
                 let Some((state_before, state_after)) = transition else {
                     continue;
@@ -1817,6 +1847,7 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::LastTrade],
                         mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsLastTradePrice,
                         // A last-trade notification carries no summary hash. Even when the

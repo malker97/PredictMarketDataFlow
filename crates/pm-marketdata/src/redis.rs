@@ -2256,8 +2256,10 @@ where
                 && checkpoint.accepted_causal_seq == checkpoint.persisted_causal_seq
                 && checkpoint.persisted_causal_seq >= pending.capture.closure.causal_seq
                 && checkpoint.raw.accepted_record_id == checkpoint.raw.persisted_record_id
-                && checkpoint.raw.persisted_record_id
-                    >= pending.capture.prefix.max_raw_record_id.unwrap_or(u64::MAX);
+                && pending.capture.prefix.max_raw_record_id.map_or_else(
+                    || pending.capture.prefix.is_journal_only(),
+                    |id| checkpoint.raw.persisted_record_id >= id,
+                );
             if ready {
                 let archived_at_ms = self.next_published_at_ms();
                 let archive_revision = self.next_revision();
@@ -2849,9 +2851,10 @@ fn reference_evidence_readiness(
     let Some(tail_seq) = evidence.lineage.tail_causal_seq else {
         return ReferenceEvidenceReadiness::Unavailable;
     };
-    let Some(max_raw_id) = evidence.lineage.max_raw_record_id else {
+    let max_raw_id = evidence.lineage.max_raw_record_id;
+    if max_raw_id.is_none() && !evidence.lineage.is_journal_only() {
         return ReferenceEvidenceReadiness::Unavailable;
-    };
+    }
     let proof_is_current = evidence.lineage.is_complete()
         && evidence.lineage.run_id == producer_instance_id
         && evidence.journal.run_id == producer_instance_id
@@ -2872,7 +2875,7 @@ fn reference_evidence_readiness(
         || evidence.journal.accepted_causal_seq != evidence.journal.persisted_causal_seq
         || evidence.journal.raw.accepted_record_id != evidence.journal.raw.persisted_record_id
         || evidence.journal.persisted_causal_seq < tail_seq
-        || evidence.journal.raw.persisted_record_id < max_raw_id
+        || max_raw_id.is_some_and(|id| evidence.journal.raw.persisted_record_id < id)
     {
         ReferenceEvidenceReadiness::AwaitingPersistence
     } else {
@@ -3230,6 +3233,7 @@ mod tests {
         book_set.record_reference_ws_mutation(
             ASSET_A,
             ReferenceTransition {
+                replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::ApplyBook],
                 mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::WsBook,
                 disposition: ReferenceDisposition::VerifiedRoot,
@@ -3253,7 +3257,16 @@ mod tests {
                 barrier_reason: None,
             },
         );
-        yield_until(|| journal.checkpoint().persisted_causal_seq == 1).await;
+        // Installing the journal writes pristine origins before this verified root. Wait for
+        // the captured root itself, not the transient checkpoint of the first genesis record.
+        let root_seq = book_set
+            .reference_evidence(ASSET_A)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        assert_eq!(journal.checkpoint().accepted_causal_seq, root_seq);
+        yield_until(|| journal.checkpoint().persisted_causal_seq == root_seq).await;
         let (_, mut retired) = book_set
             .apply_subscription_diff_with_retired_evidence(&SubscriptionDiff {
                 removed: vec![retry_market()],
@@ -3332,6 +3345,7 @@ mod tests {
         book_set.record_reference_ws_mutation(
             ASSET_A,
             ReferenceTransition {
+                replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::ApplyBook],
                 mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::WsBook,
                 disposition: ReferenceDisposition::VerifiedRoot,
@@ -3355,7 +3369,16 @@ mod tests {
                 barrier_reason: None,
             },
         );
-        yield_until(|| journal.checkpoint().persisted_causal_seq == 1).await;
+        // Installing the journal writes pristine origins before this verified root. Wait for
+        // the captured root itself, not the transient checkpoint of the first genesis record.
+        let root_seq = book_set
+            .reference_evidence(ASSET_A)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        assert_eq!(journal.checkpoint().accepted_causal_seq, root_seq);
+        yield_until(|| journal.checkpoint().persisted_causal_seq == root_seq).await;
         assert_eq!(raw.checkpoint().persisted_record_id, 0);
 
         let books = SharedBookSet::new(book_set);
