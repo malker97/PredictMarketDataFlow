@@ -16,6 +16,9 @@ import subprocess
 import sys
 import time
 
+# Release inventories are immutable; local helper imports must not create bytecode.
+sys.dont_write_bytecode = True
+
 from install_release import current_link, verify_manifest
 
 

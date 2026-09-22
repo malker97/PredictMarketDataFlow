@@ -15,7 +15,11 @@ import platform
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+
+# Release inventories are immutable; local helper imports must not create bytecode.
+sys.dont_write_bytecode = True
 
 from package_release import NAMES, digest, require, verify_elf, sync_directory, sync_tree
 

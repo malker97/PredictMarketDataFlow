@@ -12,6 +12,9 @@ import subprocess
 import sys
 import time
 
+# Release inventories are immutable; local helper imports must not create bytecode.
+sys.dont_write_bytecode = True
+
 from bind_window import command
 from capture_prefix import MAX_LINE_BYTES, open_source
 from install_release import write_json

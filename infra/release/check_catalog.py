@@ -12,7 +12,11 @@ import time
 import urllib.parse
 import urllib.request
 
+# Release inventories are immutable; local helper imports must not create bytecode.
+sys.dont_write_bytecode = True
+
 from capture_prefix import open_source
+
 from install_release import write_json
 from package_release import require, sync_directory
 from stop_for_release import (MD_UNIT, current_identity, json_record, last_record,
