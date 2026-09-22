@@ -258,7 +258,7 @@ def check(profile, expected_run, expected_md_invocation, output, redis_url='redi
             write_json(output / f'{asset}-comparison.json', comparison)
             comparison_gate(asset, comparison)
             prefix = f'pm:v2:{{asset:{asset}}}:'
-            documents = redis_read(redis_url, 'MGET', *(prefix + suffix for suffix in ('top', 'snapshot', 'reference-evidence', 'lifecycle')))
+            documents = redis_read(redis_url, 'MGET', *(prefix + suffix for suffix in ('top', 'snapshot', 'reference-evidence', 'lifecycle-revision')))
             write_json(output / f'{asset}-live-documents.json', documents)
             evidence = asset_ready(asset, condition, documents, comparison, before, now_ms(), publication_ms)
             key = (evidence['journal']['path'], evidence['journal']['raw']['index_path'])

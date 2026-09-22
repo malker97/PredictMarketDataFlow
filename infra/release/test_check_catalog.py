@@ -413,14 +413,25 @@ class CatalogTests(unittest.TestCase):
             if changed=='epoch':epoch='8'
             if changed=='catalog':later_catalog['markets'][0]['outcomes'][0]['asset_id']='456'
             source_calls=0;commands=[]
+            source_keys=('pm:v2:producer-epoch:crypto-hourly',
+                         'pm:v2:reference-evidence-health:crypto-hourly',
+                         'pm:v2:catalog:crypto-hourly')
+            asset_keys=('pm:v2:{asset:123}:top', 'pm:v2:{asset:123}:snapshot',
+                        'pm:v2:{asset:123}:reference-evidence',
+                        'pm:v2:{asset:123}:lifecycle-revision')
+            values=dict(zip(asset_keys,encoded(documents)))
             def redis(url,*args):
                 nonlocal source_calls
                 commands.append(args)
-                if args[0]=='ROLE':return ['master',0,[]]
-                if args[1]=='pm:v2:producer-epoch:'+check.SOURCE:
+                if args==('ROLE',):return ['master',0,[]]
+                if args==('MGET',*source_keys):
                     source_calls+=1
-                    return ['7' if source_calls==1 else epoch,json.dumps(gate if source_calls==1 else later),json.dumps(catalog if source_calls==1 else later_catalog)]
-                return encoded(documents)
+                    values.update(zip(source_keys,('7' if source_calls==1 else epoch,
+                                  json.dumps(gate if source_calls==1 else later),
+                                  json.dumps(catalog if source_calls==1 else later_catalog))))
+                else:
+                    self.assertEqual(args,('MGET',*asset_keys))
+                return [values.get(key) for key in args[1:]]
             def http(base,path):
                 if path.endswith('/health'):
                     return {'source':check.SOURCE,'asset_count':1,'components':{'discovery':{'state':'healthy'},'market_ws':{'connected':'true','subscribed':'true','stable':'true'},'orderbook_validation':{'state':'healthy','dirty':'0','pending':'0','resyncing':'0','synced':'1'}}}
@@ -448,7 +459,8 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(saved['proof_readiness_pass'],changed is None)
             self.assertTrue((output/'123-comparison.json').is_file())
             self.assertTrue((output/'123-live-documents.json').is_file())
-            self.assertTrue(all(args[0] in ('MGET','ROLE') for args in commands))
+            self.assertEqual(commands,[('ROLE',),('MGET',*source_keys),('MGET',*asset_keys),
+                                       ('ROLE',),('MGET',*source_keys)])
 
     def test_current_producer_requires_files_owned_by_this_md_pid(self):
         with tempfile.TemporaryDirectory() as raw:
