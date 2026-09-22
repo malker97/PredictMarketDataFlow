@@ -1,4 +1,14 @@
-# 当前交接 — 2026-09-10 02:38 UTC
+# 当前交接 — 2026-09-22 VM 四小时 canary
+
+**代码已修复并部署，固定4h窗口运行中，尚未通过。** 最终source/release `94f499060e7de7a8d3260a689282c3078d394a5d`；GitHub私有PR #1（draft）已附当前任务，push/PR CI均success，537 Rust/42工具与真实Redis1项通过。VM current为 `/home/zhengmao/releases/polymarket-20260922T213604Z-94f4990`。
+
+固定run `1790113498083-1358257`，START `2026-09-22T21:44:58Z`。MD1355789/inv5e39ee81cdde460b85f111c25129d89a，VD1358257/inv6744f94c992f42c59f07c7372ae67117，dashboard1355794，Redis324772始终未变。严禁跟随替换run或清除失败后重开以求PASS。
+
+VM单次 `pm-vm-canary4h-1790113498083-1358257.timer/.service` 最早2026-09-23 01:47:36.898Z取证；产物在 `/data/polymarket/deployments/maintenance-20260922-94f4990/four-hour-final/`。ARM/SCHEDULE已保存，Codex heartbeat `polymarket-vm` 每15分钟同线程只读跟进。完整终验必须另合并历史raw、最新catalog、metrics/资源与真实proof覆盖，不能将NATIVE_WINDOW_PASS/零candidate当整体验收。详见T3.5q、T3.5r与 `data/maintenance-20260922/execution-state.json`。
+
+预热同一完整历史40轮/960检查raw gate PASS，最大连续Dirty2，所有Dirty后续内容解决；完整后续tail/partial FINAL已归档PIN。旧长run4UNRESOLVED/0proof和9月失败归档全部保留。原75% apply策略和storage/native监控timers恢复，独立retention timer未开启；无APT/reboot/交易/daily-temperature/AWS发布。原stop误拒绝源于systemd计数清零，已修复并从原receipt续接，没有重启旧validator来适配脚本。
+
+# 历史交接 — 2026-09-10 02:38 UTC
 
 **两个原MD和两个原validator的自然关闭、归档核验及失败证据保护全部完成；旧窗口失败，正式24h仍未启动。** VM原run1788862391329-1228845在02:00:43.467Z写两份FINAL，原生archive hook生成`run-vm-1789005673612427314-5ff25f3e`；完整329373004B payload与远端稳定SHA相符，120284条检查/4776轮/7164份summary及9个唯一候选终态全量一致。VM归档已加0444 PIN；AWS此前已完成的归档PIN/SEALED在02:38再次只读核对未变。
 
