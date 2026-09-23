@@ -1,0 +1,63 @@
+name: Validation
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: rust:1.95-bookworm
+    services:
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      PM_TEST_REDIS_URL: redis://redis:6379/0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test tools in the disposable container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 nodejs jq
+          rustup component add clippy rustfmt
+          cargo fetch --locked
+      - name: Cargo gates
+        run: |
+          cargo build --all-targets --offline
+          cargo test --all-targets --offline
+          cargo clippy --all-targets --offline -- -D warnings
+          cargo fmt --all -- --check
+      - name: Dashboard and operational regressions
+        run: |
+          node --test crates/pm-dashboard/tests/app.test.cjs
+          python3 infra/storage/test_pm_storage.py
+          python3 infra/aws/test_retirement_witness.py
+          python3 infra/aws/test_audit_validator_rounds.py
+          python3 infra/soak/tests/profiles.py
+          python3 infra/soak/tests/verdict_streaming.py
+          python3 infra/soak/tests/closed_prefix.py
+          python3 infra/soak/tests/recovery_roots.py
+          python3 -m unittest discover -s infra/release -p 'test_*.py'
+          bash infra/aws/test_maintenance_policy.sh
+          bash infra/aws/test_collect_deployment_evidence.sh
+          bash infra/test_deploy.sh
+          bash infra/soak/tests/continuity.sh
+          SOAK_PROFILE=aws bash infra/soak/tests/continuity.sh
+      - name: Real Redis integration
+        run: |
+          if ! cargo test --offline -p pm-marketdata --features redis-integration --test redis_materialized_view optional_real_redis_pipeline_smoke_test -- --ignored --exact > redis-integration.log 2>&1; then
+            cat redis-integration.log
+            exit 1
+          fi
+          cat redis-integration.log
+          python3 -c "from pathlib import Path; assert 'test result: ok. 1 passed; 0 failed; 0 ignored' in Path('redis-integration.log').read_text()"

@@ -365,6 +365,80 @@ mod tests {
         serde_json::from_str(include_str!("../tests/fixtures/catalog-retirement-v1.json")).unwrap()
     }
 
+    #[tokio::test]
+    async fn explicit_stop_during_retirement_enrichment_keeps_original_unavailable() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redis = RedisViewReaderClient::new(
+            &format!("redis://{}/", listener.local_addr().unwrap()),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        let mut outcome = fixture();
+        let witness = outcome.catalog_retirement.take().unwrap();
+        let context = RetirementRoundContext {
+            identity: witness.identity_before,
+            catalog: witness.round_catalog,
+        };
+        outcome.verdict = Verdict::Unavailable;
+        outcome.reason_codes = vec!["redis_top_missing".into()];
+        outcome.source_errors = witness.original_source_errors;
+        let original = outcome.clone();
+        let mut inspection = ValidationInspection {
+            outcome,
+            view_retirement: Some(witness.first),
+            rest_book_trusted: true,
+            view_snapshot_trusted: false,
+            view_reference_producer_instance_id: None,
+            view_reference_root_causal_seq: None,
+            reference_locator_reason: None,
+            view_top: None,
+            view_snapshot: None,
+            rest_book: None,
+        };
+        let stop = crate::ProofCancellation::default();
+        let trigger = stop.clone();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            trigger.request_stop();
+            let _ = hold.await;
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            stop.run(redis.inspect_catalog_retirement(&context, &mut inspection)),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        release.send(()).unwrap();
+        server.await.unwrap();
+        assert_eq!(inspection.outcome, original);
+        let mut history = HistoryTracker::new("stopped-enrichment", original.started_at_ms);
+        history.begin_round(
+            1,
+            original.started_at_ms,
+            vec![original.asset_id.clone(), "unchecked".into()],
+            true,
+        );
+        let event = history.record(1, inspection.outcome);
+        let mut writer = crate::JsonlWriter::new(Vec::new());
+        writer.write_record(&event).unwrap();
+        let coverage = history.complete_round(1, original.checked_at_ms).unwrap();
+        assert!(!coverage.complete);
+        assert_eq!(coverage.missing_asset_ids, ["unchecked"]);
+        let report = history.summary(original.checked_at_ms, 1, ReportKind::Final);
+        assert_eq!(report.counts.unavailable, 1);
+        assert!(!report.soak.pass);
+        assert!(String::from_utf8(writer.into_inner())
+            .unwrap()
+            .contains("redis_top_missing"));
+    }
+
     #[test]
     fn retirement_preserves_expected_rows_and_is_never_content_recovery() {
         let race = fixture();

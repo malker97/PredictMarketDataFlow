@@ -302,7 +302,8 @@ write_reference_evidence_files() {
     mkdir -p "$REFERENCE_EVIDENCE_DIR"
     printf '{"raw":1}\n{"raw":2}\n{"raw":3}\n' > "$REFERENCE_RAW_FILE"
     printf '{"index":1}\n{"index":2}\n{"index":3}\n' > "$REFERENCE_INDEX_FILE"
-    printf '{"journal":1}\n{"journal":2}\n{"journal":3}\n' > "$REFERENCE_JOURNAL_FILE"
+    jq -cn 'range(1;4) | {schema_version:1, run_id:"producer-a", causal_seq:.,
+        asset_id:"asset-a", condition_id:"condition-a"}' > "$REFERENCE_JOURNAL_FILE"
 }
 
 prefix_witness_json() {

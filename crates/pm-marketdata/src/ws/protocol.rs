@@ -1,3 +1,4 @@
+use pm_orderbook::recorded::RecordedBookAction as Action;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use crate::reference_evidence::{
     ReferenceMutationSource, ReferenceTransition, WsCausalContext,
 };
 
-use super::book_set::{BookSet, BookSetError, BookSetUpdate, SharedBookSet};
+use super::book_set::{BookSet, BookSetError, BookSetUpdate, RecordingContinuity, SharedBookSet};
 
 /// Production public market-channel endpoint from the local Polymarket protocol reference.
 pub const DEFAULT_MARKET_WS_ENDPOINT: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
@@ -375,6 +376,11 @@ pub enum ControlMessage {
 pub enum ResyncTrigger {
     /// The transport disconnected.
     Disconnected,
+    /// A new request issued after the immediately following subscription, with unchanged evidence.
+    CurrentSubscribedTransportRecovery {
+        /// The disconnected generation immediately preceding this request's current generation.
+        disconnected_generation: u64,
+    },
     /// A hash, timestamp, or local order-book rule made the book dirty.
     IntegrityFault(DirtyReason),
     /// An unrecognized event targeted a subscribed asset.
@@ -397,10 +403,19 @@ pub enum ResyncTrigger {
 }
 
 impl ResyncTrigger {
-    pub(crate) fn same_generation_live_integrity_fault(&self) -> Option<&DirtyReason> {
+    pub(crate) fn rollback_stall_origin(&self, current_generation: u64) -> Option<&Self> {
         match self {
-            Self::IntegrityFault(reason) if live_integrity_fault(reason) => Some(reason),
+            Self::IntegrityFault(reason)
+                if live_integrity_fault(reason)
+                    || matches!(reason, DirtyReason::SnapshotRollback { .. }) =>
+            {
+                Some(self)
+            }
+            Self::CurrentSubscribedTransportRecovery {
+                disconnected_generation,
+            } if disconnected_generation.checked_add(1) == Some(current_generation) => Some(self),
             Self::Disconnected
+            | Self::CurrentSubscribedTransportRecovery { .. }
             | Self::IntegrityFault(_)
             | Self::UnknownEvent(_)
             | Self::MalformedEvent(_)
@@ -419,7 +434,7 @@ pub struct ResyncRequest {
     pub market: String,
     /// Fault that requested resynchronization.
     pub trigger: ResyncTrigger,
-    /// Connection generation in which the original fault was observed.
+    /// Connection generation authorizing this request; old requests are never retagged.
     pub connection_generation: u64,
     /// Exact recovery episode and evidence revision captured with the live book mutation.
     pub recovery_token: RecoveryToken,
@@ -529,8 +544,8 @@ pub enum TargetRefreshCause {
     },
     /// A live integrity fault was followed by a homogeneous, self-valid rollback stall.
     SnapshotRollbackStall {
-        /// Original same-generation live integrity fault.
-        original_trigger: DirtyReason,
+        /// Explicit current-generation ingest or re-subscribed transport origin.
+        original_trigger: ResyncTrigger,
         /// Highest observed timestamp that every recovery snapshot remained behind.
         observed_watermark: String,
         /// Timestamp carried by every homogeneous self-valid REST snapshot.
@@ -748,6 +763,7 @@ pub struct MarketWsProtocol {
     connection: ConnectionBackoff,
     connection_state: SharedConnectionState,
     fresh_session_snapshot_assets: BTreeSet<String>,
+    pending_transport_recovery: BTreeMap<String, PendingTransportRecovery>,
     counters: ProtocolCounters,
     resync_requests: VecDeque<ResyncRequest>,
     pending_resync_assets: BTreeSet<String>,
@@ -765,6 +781,26 @@ struct ActiveReferenceFrame {
     connection_generation: u64,
     frame_ordinal: u64,
     event_ordinal: u32,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTransportRecovery {
+    market: String,
+    recovery_token: RecoveryToken,
+    disconnected_generation: u64,
+    recording: RecordingContinuity,
+}
+
+impl PendingTransportRecovery {
+    fn matches(&self, book: &pm_orderbook::OrderBook, generation: u64) -> bool {
+        self.disconnected_generation.checked_add(1) == Some(generation)
+            && book.market() == self.market
+            && book.recovery_token() == self.recovery_token
+            && matches!(
+                book.sync_state().kind(),
+                SyncStateKind::Dirty | SyncStateKind::Resyncing
+            )
+    }
 }
 
 impl MarketWsProtocol {
@@ -787,6 +823,7 @@ impl MarketWsProtocol {
             connection: ConnectionBackoff::new(backoff, stable_connection_period),
             connection_state: SharedConnectionState::new(),
             fresh_session_snapshot_assets: BTreeSet::new(),
+            pending_transport_recovery: BTreeMap::new(),
             counters: ProtocolCounters::default(),
             resync_requests: VecDeque::new(),
             pending_resync_assets: BTreeSet::new(),
@@ -876,6 +913,7 @@ impl MarketWsProtocol {
         let connection_generation = self.connection_state.snapshot().generation;
         let finalized = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let mut finalized = Vec::new();
             for asset_id in books.asset_ids() {
                 let transition = {
@@ -891,7 +929,7 @@ impl MarketWsProtocol {
                         let state_before = ReferenceBookState::capture(book);
                         let counters_before = book.counters().clone();
                         let before = book.sync_state().kind();
-                        let _ = book.finalize_pending_batch();
+                        let _ = book.finalize_pending_batch_at(_mutation_started_at_ms);
                         let reason = newly_dirty_reason(book, before);
                         metrics.record_orderbook_delta(&counters_before, book.counters());
                         let state_after = ReferenceBookState::capture(book);
@@ -918,6 +956,8 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::Finalize],
+                        mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsQuietFinalize,
                         disposition,
                         connection_generation: Some(connection_generation),
@@ -952,6 +992,7 @@ impl MarketWsProtocol {
             .apply_subscription_diff_with_retired_evidence(diff)?;
         for asset_id in &update.removed_assets {
             self.fresh_session_snapshot_assets.remove(asset_id);
+            self.pending_transport_recovery.remove(asset_id);
         }
         self.fresh_session_snapshot_assets
             .extend(update.added_assets.iter().cloned());
@@ -977,6 +1018,7 @@ impl MarketWsProtocol {
         self.connection_state.on_connected();
         let assets = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             books.record_reference_barriers_for_all(
                 ReferenceMutationSource::WsContinuityBarrier,
                 "connection_generation_started",
@@ -996,9 +1038,40 @@ impl MarketWsProtocol {
         self.connection.on_subscribe_success(now);
         let session = self.connection_state.on_subscribe_success();
         if session.permits_recovery() {
-            self.books
-                .write()
-                .subscribe_transport_replay(session.generation);
+            let episodes = std::mem::take(&mut self.pending_transport_recovery);
+            let requests = {
+                let mut books = self.books.write();
+                let recording_before = books.recording_continuity();
+                let eligible = episodes
+                    .into_iter()
+                    .filter(|(asset, episode)| {
+                        recording_before.as_ref() == Some(&episode.recording)
+                            && books
+                                .get(asset)
+                                .is_some_and(|book| episode.matches(book, session.generation))
+                    })
+                    .collect::<Vec<_>>();
+                books.subscribe_transport_replay(session.generation);
+                let recording_after = books.recording_continuity();
+                eligible
+                    .into_iter()
+                    .filter_map(|(asset_id, episode)| {
+                        let book = books.get(&asset_id)?;
+                        (recording_after.as_ref() == Some(&episode.recording)
+                            && episode.matches(book, session.generation))
+                        .then_some(ResyncRequest {
+                            asset_id,
+                            market: episode.market,
+                            trigger: ResyncTrigger::CurrentSubscribedTransportRecovery {
+                                disconnected_generation: episode.disconnected_generation,
+                            },
+                            connection_generation: session.generation,
+                            recovery_token: book.recovery_token(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            self.enqueue_resync_requests(requests);
         }
     }
 
@@ -1018,8 +1091,9 @@ impl MarketWsProtocol {
         let previous_generation = self.connection_state.snapshot().generation;
         let connection_generation = self.connection_state.on_disconnected().generation;
         self.fresh_session_snapshot_assets.clear();
-        let (affected, resync_requests) = {
+        let (affected, resync_requests, episodes) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_transport_disconnected_with_reference(previous_generation);
             let requests = capture_resync_requests(
                 &books,
@@ -1027,8 +1101,24 @@ impl MarketWsProtocol {
                 ResyncTrigger::Disconnected,
                 connection_generation,
             );
-            (affected, requests)
+            let recording = books.recording_continuity();
+            let episodes = requests
+                .iter()
+                .filter_map(|request| {
+                    Some((
+                        request.asset_id.clone(),
+                        PendingTransportRecovery {
+                            market: request.market.clone(),
+                            recovery_token: request.recovery_token,
+                            disconnected_generation: connection_generation,
+                            recording: recording.clone()?,
+                        },
+                    ))
+                })
+                .collect();
+            (affected, requests, episodes)
         };
+        self.pending_transport_recovery = episodes;
         self.notify_assets(&affected, RedisPublishChange::StateChanged);
         self.enqueue_resync_requests(resync_requests);
         self.connection.on_failure(now)
@@ -1038,6 +1128,7 @@ impl MarketWsProtocol {
     pub fn on_intentional_disconnect(&mut self, now: Duration) {
         self.connection_state.on_disconnected();
         self.fresh_session_snapshot_assets.clear();
+        self.pending_transport_recovery.clear();
         self.books.write().record_reference_barriers_for_all(
             ReferenceMutationSource::WsContinuityBarrier,
             "intentional_disconnect",
@@ -1056,8 +1147,10 @@ impl MarketWsProtocol {
     /// Accounts for a recording hook failure without changing connection state.
     pub fn record_recording_failure(&mut self) {
         self.increment_counter(Counter::WsRecordingFailures);
+        self.pending_transport_recovery.clear();
         {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             books.invalidate_transport_gap_replay();
             books.record_reference_barriers_for_all(
                 ReferenceMutationSource::WsContinuityBarrier,
@@ -1095,6 +1188,7 @@ impl MarketWsProtocol {
         let connection_generation = self.resync_connection_generation();
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
@@ -1211,6 +1305,7 @@ impl MarketWsProtocol {
         let trigger = ResyncTrigger::UnknownEvent(label.to_owned());
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_all_dirty_after_continuity_gap_with_reference(
                 DirtyReason::ExternalMark,
                 ReferenceMutationSource::WsContinuityBarrier,
@@ -1321,6 +1416,8 @@ impl MarketWsProtocol {
                 let context = self.reference_context(0);
                 let (applied, resync_request) = {
                     let mut books = self.books.write();
+                    let _mutation_started_at_ms =
+                        crate::reference_evidence::mutation_started_at_ms();
                     let (applied, dirty_reason, state_before, state_after, resync_request) = {
                         let book = books
                             .get_mut(&asset_id)
@@ -1328,7 +1425,8 @@ impl MarketWsProtocol {
                         let state_before = ReferenceBookState::capture(book);
                         let counters_before = book.counters().clone();
                         let before = book.sync_state().kind();
-                        let applied = book.apply_tick_size_change(&event);
+                        let applied =
+                            book.apply_tick_size_change_at(&event, _mutation_started_at_ms);
                         let dirty_reason = newly_dirty_reason(book, before);
                         self.metrics
                             .record_orderbook_delta(&counters_before, book.counters());
@@ -1360,6 +1458,10 @@ impl MarketWsProtocol {
                     books.record_reference_ws_mutation(
                         &asset_id,
                         ReferenceTransition {
+                            replay_actions: vec![
+                                pm_orderbook::recorded::RecordedBookAction::TickSize,
+                            ],
+                            mutation_started_at_ms: _mutation_started_at_ms,
                             source: ReferenceMutationSource::WsTickSize,
                             disposition,
                             connection_generation: None,
@@ -1411,14 +1513,50 @@ impl MarketWsProtocol {
                 if targets.is_empty() {
                     targets = self.books.read().assets_for_market(&event.market);
                 }
+                let raw_context = self.reference_context(0);
                 let (affected, missing, resync_requests) = {
                     let mut books = self.books.write();
-                    let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
-                        &targets,
-                        DirtyReason::ExternalMark,
-                        ReferenceMutationSource::WsContinuityBarrier,
-                        "market_resolved",
-                    );
+                    let _mutation_started_at_ms =
+                        crate::reference_evidence::mutation_started_at_ms();
+                    let mut affected = Vec::new();
+                    for (ordinal, asset) in targets
+                        .iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let Some(book) = books.get_mut(asset) else {
+                            continue;
+                        };
+                        let before = ReferenceBookState::capture(book);
+                        book.invalidate_resync_replay_proof_for_new_fault();
+                        book.mark_dirty_preserving_verified_floor(DirtyReason::ExternalMark);
+                        let after = ReferenceBookState::capture(book);
+                        let context = raw_context.clone().map(|mut context| {
+                            context.asset_ordinal = u32::try_from(ordinal).unwrap_or(u32::MAX);
+                            context.into()
+                        });
+                        books.record_reference_ws_mutation(
+                            asset,
+                            ReferenceTransition {
+                                replay_actions: vec![
+                                    Action::InvalidateReplayForNewFault,
+                                    Action::MarkDirtyPreservingFloor {
+                                        reason: DirtyReason::ExternalMark,
+                                    },
+                                ],
+                                mutation_started_at_ms: _mutation_started_at_ms,
+                                source: ReferenceMutationSource::WsContinuityBarrier,
+                                disposition: ReferenceDisposition::Barrier,
+                                connection_generation: Some(connection_generation),
+                                context,
+                                before,
+                                after,
+                                barrier_reason: Some("market_resolved".to_owned()),
+                            },
+                        );
+                        affected.push(asset.clone());
+                    }
                     let missing = targets
                         .iter()
                         .filter(|asset_id| books.get(asset_id).is_none())
@@ -1463,8 +1601,10 @@ impl MarketWsProtocol {
             let isolated = OrderBook::from_book_snapshot(&snapshot);
             isolated.verified_view().is_ok().then_some(isolated)
         });
+        let mut replay_actions = Vec::new();
         let (outcome, transition_error, resync_request) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let (
                 outcome,
                 dirty_reason,
@@ -1487,6 +1627,17 @@ impl MarketWsProtocol {
                 // the resulting state's audit root.
                 let recovery_snapshot =
                     !fresh_session_snapshot && before == SyncStateKind::Resyncing;
+                replay_actions.push(
+                    if fresh_session_snapshot
+                        && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
+                    {
+                        Action::CompleteWsSession
+                    } else if before == SyncStateKind::Resyncing {
+                        Action::CompleteResync
+                    } else {
+                        Action::ApplyBook
+                    },
+                );
                 let result = if fresh_session_snapshot
                     && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
                 {
@@ -1496,11 +1647,17 @@ impl MarketWsProtocol {
                     book.complete_resync(&snapshot)
                         .map_err(|error| error.to_string())
                 } else {
-                    Ok(book.apply_book_snapshot_checked(&snapshot))
+                    Ok(book.apply_book_snapshot_checked_at(&snapshot, _mutation_started_at_ms))
                 };
                 let result = match result {
                     Ok(outcome) => (Some(outcome), newly_dirty_reason(book, before), None),
                     Err(error) => {
+                        replay_actions.extend([
+                            Action::InvalidateReplay,
+                            Action::MarkDirty {
+                                reason: DirtyReason::ExternalMark,
+                            },
+                        ]);
                         book.invalidate_resync_replay_proof();
                         book.mark_dirty(DirtyReason::ExternalMark);
                         (None, dirty_reason(book), Some(error))
@@ -1512,23 +1669,39 @@ impl MarketWsProtocol {
                 let root_replay_equivalent = isolated_root
                     .as_ref()
                     .is_some_and(|isolated| isolated.reference_replay_equivalent(book));
-                // Preserve a newly observed typed fault. The disconnected fallback is only needed
-                // when the book was already Dirty, so `newly_dirty_reason` intentionally returned
-                // no producer even though the one-shot fresh-session dump failed to recover it.
-                let resync_trigger =
+                // Dirty books preserve their first fault, while the request must describe this
+                // actual rejection. Prefer its typed reason; reconstruct only the discarded floor.
+                let rollback = matches!(
+                    result.0,
+                    Some(ApplyOutcome::Rejected {
+                        reason: pm_orderbook::ApplyRejection::SnapshotRollback,
+                    })
+                )
+                .then(|| {
                     result
                         .1
-                        .clone()
-                        .map(ResyncTrigger::IntegrityFault)
+                        .as_ref()
+                        .filter(|reason| matches!(reason, DirtyReason::SnapshotRollback { .. }))
+                        .cloned()
                         .or_else(|| {
-                            (fresh_session_snapshot
-                                && matches!(
-                                    before,
-                                    SyncStateKind::Dirty | SyncStateKind::Resyncing
-                                )
-                                && book.sync_state().kind() != SyncStateKind::Synced)
-                                .then_some(ResyncTrigger::Disconnected)
-                        });
+                            book.resync_observed_watermark()
+                                .or_else(|| book.timestamp())
+                                .map(|floor| DirtyReason::SnapshotRollback {
+                                    current_timestamp: floor.to_owned(),
+                                    snapshot_timestamp: snapshot.timestamp.clone(),
+                                })
+                        })
+                })
+                .flatten();
+                let resync_trigger = rollback
+                    .or_else(|| result.1.clone())
+                    .map(ResyncTrigger::IntegrityFault)
+                    .or_else(|| {
+                        (fresh_session_snapshot
+                            && matches!(before, SyncStateKind::Dirty | SyncStateKind::Resyncing)
+                            && book.sync_state().kind() != SyncStateKind::Synced)
+                            .then_some(ResyncTrigger::Disconnected)
+                    });
                 let resync_request = resync_trigger.map(|trigger| ResyncRequest {
                     asset_id: asset_id.clone(),
                     market: book.market().to_owned(),
@@ -1585,6 +1758,8 @@ impl MarketWsProtocol {
             books.record_reference_ws_mutation(
                 &asset_id,
                 ReferenceTransition {
+                    replay_actions,
+                    mutation_started_at_ms: _mutation_started_at_ms,
                     source: ReferenceMutationSource::WsBook,
                     disposition: if verified_mutation {
                         ReferenceDisposition::VerifiedMutation
@@ -1635,6 +1810,7 @@ impl MarketWsProtocol {
             self.increment_counter(Counter::WsParseFailures);
             let (affected, resync_requests) = {
                 let mut books = self.books.write();
+                let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
                 let assets = books.assets_for_market(&event.market);
                 let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                     assets,
@@ -1666,6 +1842,7 @@ impl MarketWsProtocol {
             let context = self.reference_context(u32::try_from(asset_ordinal).unwrap_or(u32::MAX));
             let (outcome, resync_request) = {
                 let mut books = self.books.write();
+                let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
                 let (outcome, dirty_reason, state_before, state_after, resync_request) = {
                     let book = books
                         .get_mut(&asset_id)
@@ -1673,7 +1850,8 @@ impl MarketWsProtocol {
                     let state_before = ReferenceBookState::capture(book);
                     let counters_before = book.counters().clone();
                     let before = book.sync_state().kind();
-                    let outcome = book.apply_price_change_checked(&event);
+                    let outcome =
+                        book.apply_price_change_checked_at(&event, _mutation_started_at_ms);
                     let dirty_reason = newly_dirty_reason(book, before);
                     self.metrics
                         .record_orderbook_delta(&counters_before, book.counters());
@@ -1709,6 +1887,10 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        replay_actions: vec![
+                            pm_orderbook::recorded::RecordedBookAction::PriceChange,
+                        ],
+                        mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsPriceChange,
                         disposition,
                         connection_generation: None,
@@ -1750,18 +1932,16 @@ impl MarketWsProtocol {
         let mut affected_assets = Vec::new();
         {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             for (asset_ordinal, asset_id) in targets.into_iter().enumerate() {
                 let transition = {
                     let Some(book) = books.get_mut(&asset_id) else {
                         continue;
                     };
                     let state_before = ReferenceBookState::capture(book);
-                    if !book.observe_last_trade_price(&event) {
-                        None
-                    } else {
-                        let state_after = ReferenceBookState::capture(book);
-                        Some((state_before, state_after))
-                    }
+                    let _ = book.observe_last_trade_price(&event);
+                    let state_after = ReferenceBookState::capture(book);
+                    Some((state_before, state_after))
                 };
                 let Some((state_before, state_after)) = transition else {
                     continue;
@@ -1769,6 +1949,8 @@ impl MarketWsProtocol {
                 books.record_reference_ws_mutation(
                     &asset_id,
                     ReferenceTransition {
+                        replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::LastTrade],
+                        mutation_started_at_ms: _mutation_started_at_ms,
                         source: ReferenceMutationSource::WsLastTradePrice,
                         // A last-trade notification carries no summary hash. Even when the
                         // currently visible depth remains Synced, candidate staging is authorized
@@ -1831,6 +2013,7 @@ impl MarketWsProtocol {
         let connection_generation = self.resync_connection_generation();
         let resync_request = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             books.mark_assets_dirty_after_continuity_gap_with_reference(
                 [asset_id],
                 DirtyReason::ExternalMark,
@@ -1954,6 +2137,7 @@ impl MarketWsProtocol {
         }
         let (affected, resync_requests) = {
             let mut books = self.books.write();
+            let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
             let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
                 targets,
                 reason,
@@ -2005,6 +2189,9 @@ impl MarketWsProtocol {
 
     fn enqueue_resync_request(&mut self, request: ResyncRequest) {
         let asset_id = request.asset_id.clone();
+        if !matches!(request.trigger, ResyncTrigger::Disconnected) {
+            self.pending_transport_recovery.remove(&asset_id);
+        }
         if let Some(pending) = self
             .resync_requests
             .iter_mut()
@@ -2107,6 +2294,7 @@ fn same_request_version(left: &ResyncRequest, right: &ResyncRequest) -> bool {
     left.market == right.market
         && left.connection_generation == right.connection_generation
         && left.recovery_token == right.recovery_token
+        && left.trigger == right.trigger
 }
 
 fn capture_resync_request(
@@ -2213,26 +2401,304 @@ fn sample_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DiscoveredMarket;
+
+    fn recovery_protocol() -> MarketWsProtocol {
+        let market = DiscoveredMarket {
+            condition_id: "market".into(),
+            yes_asset_id: "yes".into(),
+            no_asset_id: "no".into(),
+            slug: "market".into(),
+            event_slug: "event".into(),
+            source: crate::MarketSource::CryptoHourly,
+            question: "test".into(),
+            yes_label: "yes".into(),
+            no_label: "no".into(),
+            tick_size: None,
+            neg_risk: None,
+            accepting_orders: true,
+            end_time: None,
+            settled_at: None,
+        };
+        MarketWsProtocol::new(
+            BookSet::from_markets([market]).unwrap(),
+            BackoffPolicy::default(),
+            Duration::from_secs(30),
+        )
+    }
+
+    fn disconnect_episode(protocol: &mut MarketWsProtocol) -> Vec<ResyncRequest> {
+        protocol.on_connected(Duration::ZERO);
+        protocol.on_subscribe_success(Duration::ZERO);
+        assert_eq!(protocol.shared_connection_state().snapshot().generation, 1);
+        protocol.on_disconnected(Duration::from_secs(1));
+        let old = protocol.drain_resync_requests();
+        assert_eq!(old.len(), 2);
+        assert!(old.iter().all(|r| r.connection_generation == 2));
+        old
+    }
 
     #[test]
-    fn rollback_stall_accepts_only_live_ingest_integrity_faults() {
+    fn current_subscription_reissues_full_token_once_and_fault_replaces_same_token() {
+        let mut protocol = recovery_protocol();
+        let old = disconnect_episode(&mut protocol);
+        protocol.on_connected(Duration::from_secs(2));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        let current = protocol.drain_resync_requests();
+        assert_eq!(current.len(), old.len());
+        for request in &current {
+            assert_eq!(request.connection_generation, 3);
+            assert_eq!(
+                request.trigger,
+                ResyncTrigger::CurrentSubscribedTransportRecovery {
+                    disconnected_generation: 2
+                }
+            );
+            assert_eq!(
+                request.recovery_token,
+                old.iter()
+                    .find(|r| r.asset_id == request.asset_id)
+                    .unwrap()
+                    .recovery_token
+            );
+        }
+        protocol.on_subscribe_success(Duration::from_secs(3));
+        assert!(protocol.drain_resync_requests().is_empty());
+        let mut request = current[0].clone();
+        protocol.enqueue_resync_request(request.clone());
+        for trigger in [
+            ResyncTrigger::UnknownEvent("new fault".into()),
+            ResyncTrigger::MalformedEvent(None),
+        ] {
+            request.trigger = trigger.clone();
+            protocol.enqueue_resync_request(request.clone());
+            assert_eq!(protocol.resync_requests.front().unwrap().trigger, trigger);
+        }
+    }
+
+    #[test]
+    fn already_invalidated_unknown_and_malformed_faults_revoke_saved_transport_origin() {
+        for malformed in [false, true] {
+            let mut protocol = recovery_protocol();
+            disconnect_episode(&mut protocol);
+            let token = protocol.books.read().get("yes").unwrap().recovery_token();
+            if malformed {
+                protocol.handle_json_parse_failure("{");
+            } else {
+                protocol.handle_unsupported_transport_message("binary");
+            }
+            assert_ne!(
+                protocol.books.read().get("yes").unwrap().recovery_token(),
+                token
+            );
+            assert!(protocol.pending_transport_recovery.is_empty());
+            protocol.drain_resync_requests();
+            protocol.on_connected(Duration::from_secs(2));
+            protocol.on_subscribe_success(Duration::from_secs(2));
+            assert!(protocol.drain_resync_requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn revised_retired_or_shutdown_episodes_do_not_reissue() {
+        for mode in [
+            "revision",
+            "removed",
+            "shutdown",
+            "recording_failure",
+            "old_generation",
+        ] {
+            let mut protocol = recovery_protocol();
+            disconnect_episode(&mut protocol);
+            match mode {
+                "revision" => {
+                    let event = serde_json::from_value(serde_json::json!({"market":"market", "timestamp":"101",
+                        "price_changes":[{"asset_id":"yes", "price":"0.4", "size":"1", "side":"BUY"}]})).unwrap();
+                    let mut books = protocol.books.write();
+                    let before = books.get("yes").unwrap().recovery_token();
+                    let _ = books
+                        .get_mut("yes")
+                        .unwrap()
+                        .apply_price_change_checked(&event);
+                    let after = books.get("yes").unwrap().recovery_token();
+                    assert_eq!(before.incarnation, after.incarnation);
+                    assert_ne!(before.revision, after.revision);
+                }
+                "removed" => {
+                    let removed = protocol.books.read().markets().values().cloned().collect();
+                    protocol
+                        .apply_subscription_diff(&SubscriptionDiff {
+                            removed,
+                            ..SubscriptionDiff::default()
+                        })
+                        .unwrap();
+                }
+                "shutdown" => protocol.on_intentional_disconnect(Duration::from_secs(2)),
+                "recording_failure" => protocol.record_recording_failure(),
+                "old_generation" => {
+                    protocol.connection_state.on_connected();
+                }
+                _ => unreachable!(),
+            }
+            protocol.drain_resync_requests();
+            protocol.on_connected(Duration::from_secs(3));
+            protocol.on_subscribe_success(Duration::from_secs(3));
+            let reissued = protocol.drain_resync_requests();
+            assert!(!reissued.iter().any(|r| r.asset_id == "yes"), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_recording_identity_failure_and_mode_changes_revoke_reissue() {
+        use crate::reference_evidence::RawRecordingStatus;
+        for mode in [
+            "healthy",
+            "gap",
+            "writer_stopped",
+            "journal_stopped",
+            "run",
+            "disable",
+            "enable",
+            "binding_invalidates",
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "pm-transport-reissue-{}",
+                crate::new_evidence_run_id().unwrap()
+            ));
+            tokio::fs::create_dir(&root).await.unwrap();
+            let status =
+                RawRecordingStatus::new("run-a".into(), root.join("raw"), root.join("index"));
+            let (journal, task) =
+                ReferenceJournalHandle::create(root.join("journal"), 128, status.clone())
+                    .await
+                    .unwrap();
+            let mut protocol = recovery_protocol();
+            if mode != "enable" {
+                protocol.install_reference_journal(journal.clone());
+            }
+            if mode == "binding_invalidates" {
+                let mut snapshot: pm_core::types::rest::OrderBookResponse = serde_json::from_value(serde_json::json!({
+                    "market":"market", "asset_id":"yes", "timestamp":"100", "hash":"",
+                    "bids":[{"price":"0.4","size":"10"}], "asks":[{"price":"0.7","size":"10"}],
+                    "min_order_size":"1", "tick_size":"0.01", "neg_risk":false, "last_trade_price":"0.5"
+                })).unwrap();
+                snapshot.hash = pm_orderbook::generate_orderbook_summary_hash(&snapshot).unwrap();
+                *protocol.books.write().get_mut("yes").unwrap() =
+                    pm_orderbook::OrderBook::from_book_snapshot(&snapshot);
+            }
+            disconnect_episode(&mut protocol);
+            let mut extra = None;
+            match mode {
+                "gap" => status.record_gap(),
+                "writer_stopped" => status.mark_writer_stopped(),
+                "journal_stopped" => {
+                    journal.shutdown().await.unwrap();
+                    while journal.checkpoint().writer_alive {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                "run" => {
+                    let other = RawRecordingStatus::new(
+                        "run-b".into(),
+                        root.join("raw-b"),
+                        root.join("index-b"),
+                    );
+                    let (j, t) = ReferenceJournalHandle::create(root.join("journal-b"), 128, other)
+                        .await
+                        .unwrap();
+                    protocol.install_reference_journal(j.clone());
+                    extra = Some((j, t));
+                }
+                "disable" => {
+                    let old = protocol.books.read().clone();
+                    let mut fresh = BookSet::from_markets(old.markets().values().cloned()).unwrap();
+                    for (asset, book) in old.iter() {
+                        *fresh.get_mut(asset).unwrap() = book.clone();
+                    }
+                    *protocol.books.write() = fresh;
+                }
+                "enable" => protocol.install_reference_journal(journal.clone()),
+                "binding_invalidates" => {
+                    let mut books = protocol.books.write();
+                    assert!(books.get("yes").unwrap().has_transport_gap_replay());
+                    let token = books.get("yes").unwrap().recovery_token();
+                    // An unexpected prior binding changes no book yet, but the real subscribe
+                    // must revoke it. Only the second full-token check can catch that mutation.
+                    books.subscribe_transport_replay(77);
+                    assert_eq!(books.get("yes").unwrap().recovery_token(), token);
+                }
+                _ => {}
+            }
+            protocol.on_connected(Duration::from_secs(2));
+            protocol.on_subscribe_success(Duration::from_secs(2));
+            let requests = protocol.drain_resync_requests();
+            assert_eq!(
+                requests.len(),
+                match mode {
+                    "healthy" => 2,
+                    "binding_invalidates" => 1,
+                    _ => 0,
+                },
+                "{mode}"
+            );
+            if mode == "binding_invalidates" {
+                assert!(requests.iter().all(|r| r.asset_id != "yes"));
+            }
+            if mode != "journal_stopped" {
+                journal.shutdown().await.unwrap();
+            }
+            task.await.unwrap().unwrap();
+            if let Some((j, t)) = extra {
+                j.shutdown().await.unwrap();
+                t.await.unwrap().unwrap();
+            }
+            tokio::fs::remove_dir_all(root).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn rollback_stall_accepts_only_explicit_current_origins() {
         assert!(ResyncTrigger::IntegrityFault(DirtyReason::MissingHash)
-            .same_generation_live_integrity_fault()
+            .rollback_stall_origin(3)
             .is_some());
-        for reason in [
-            DirtyReason::ExternalMark,
-            DirtyReason::SnapshotRollback {
+        assert!(
+            ResyncTrigger::IntegrityFault(DirtyReason::SnapshotRollback {
                 current_timestamp: "2".to_owned(),
                 snapshot_timestamp: "1".to_owned(),
-            },
+            })
+            .rollback_stall_origin(3)
+            .is_some()
+        );
+        assert!(ResyncTrigger::CurrentSubscribedTransportRecovery {
+            disconnected_generation: 2
+        }
+        .rollback_stall_origin(3)
+        .is_some());
+        for disconnected_generation in [0, 1, 3, u64::MAX] {
+            assert!(ResyncTrigger::CurrentSubscribedTransportRecovery {
+                disconnected_generation
+            }
+            .rollback_stall_origin(3)
+            .is_none());
+        }
+        for reason in [
+            DirtyReason::ExternalMark,
             DirtyReason::AmbiguousResyncCutoff {
                 snapshot_timestamp: "1".to_owned(),
                 snapshot_hash: "hash".to_owned(),
             },
         ] {
             assert!(ResyncTrigger::IntegrityFault(reason)
-                .same_generation_live_integrity_fault()
+                .rollback_stall_origin(3)
                 .is_none());
+        }
+        for trigger in [
+            ResyncTrigger::Disconnected,
+            ResyncTrigger::UnknownEvent("x".into()),
+            ResyncTrigger::MalformedEvent(None),
+            ResyncTrigger::MarketResolved,
+        ] {
+            assert!(trigger.rollback_stall_origin(3).is_none());
         }
     }
 

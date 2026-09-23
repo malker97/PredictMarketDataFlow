@@ -42,12 +42,13 @@ pub use recording_retention::{
 };
 pub use redis::{
     asset_lifecycle_key, asset_reference_evidence_key, asset_snapshot_key, asset_top_key,
-    retired_reference_evidence_key, runtime_health_key, source_catalog_key,
-    source_reference_evidence_health_key, HealthComponent, RedisAssetDelete, RedisAssetWrite,
-    RedisCatalogDocument, RedisCatalogMarket, RedisCatalogOutcome, RedisCatalogWrite,
-    RedisEnqueueResult, RedisEpochFuture, RedisHealthWrite, RedisMaterializedViewClient,
-    RedisPublishChange, RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError,
-    RedisPublisherHandle, RedisPublisherMetrics, RedisPublisherReport, RedisRecoveryToken,
+    closed_reference_evidence_key, retired_reference_evidence_key, runtime_health_key,
+    source_catalog_key, source_reference_evidence_health_key, HealthComponent, RedisAssetDelete,
+    RedisAssetWrite, RedisAssetWriteFuture, RedisAssetWriteOutcome, RedisCatalogDocument,
+    RedisCatalogMarket, RedisCatalogOutcome, RedisCatalogWrite, RedisEnqueueResult,
+    RedisEpochFuture, RedisHealthWrite, RedisMaterializedViewClient, RedisPublishChange,
+    RedisPublisher, RedisPublisherConfig, RedisPublisherConfigError, RedisPublisherHandle,
+    RedisPublisherMetrics, RedisPublisherReport, RedisRecoveryToken,
     RedisReferenceEvidenceDocument, RedisReferenceEvidenceHealthDocument,
     RedisReferenceEvidenceHealthState, RedisReferenceEvidenceHealthWrite,
     RedisReferenceEvidenceWrite, RedisRetiredReferenceEvidenceWrite, RedisRuntimeHealth,
@@ -57,10 +58,12 @@ pub use redis::{
 pub use reference_evidence::{
     new_evidence_run_id, RawIngressGuard, RawRecordingCheckpoint, RawRecordingReceipt,
     RawRecordingStatus, ReferenceAssetEvidence, ReferenceBookState, ReferenceCausalContext,
-    ReferenceDisposition, ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceJournalError,
+    ReferenceClosedPrefixSeal, ReferenceClosedPrefixV1, ReferenceDisposition,
+    ReferenceIngressFence, ReferenceJournalCheckpoint, ReferenceJournalError,
     ReferenceJournalHandle, ReferenceJournalRecord, ReferenceLineageDescriptor,
-    ReferenceLineageStatus, ReferenceMutationSource, ReferenceSyncState, ReferenceTransition,
-    RestCausalContext, WsCausalContext, REFERENCE_EVIDENCE_SCHEMA_VERSION,
+    ReferenceLineageStatus, ReferenceMaterializedAnchor, ReferenceMutationSource,
+    ReferenceSyncState, ReferenceTransition, RestCausalContext, WsCausalContext,
+    REFERENCE_EVIDENCE_SCHEMA_VERSION, REFERENCE_JOURNAL_SCHEMA_VERSION,
 };
 pub use rest_audit::{
     RestAuditConfig, RestAuditConfigError, RestAuditRecoveryChannels, RestAuditReport,
@@ -73,9 +76,10 @@ pub use resync::{
 };
 pub use runner::{DiscoveryRunner, DiscoveryUpdate, RunnerError};
 pub use target_refresh::{
-    TargetRefreshError, TargetRefreshReport, TargetRefreshWorker, TargetSnapshotClient,
-    WsTargetSnapshotClient, DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN, DEFAULT_TARGET_REFRESH_DEADLINE,
-    DEFAULT_TARGET_REFRESH_MAX_CONCURRENCY, DEFAULT_TARGET_REFRESH_START_SPACING,
+    RecordedTargetSnapshot, TargetRefreshError, TargetRefreshReport, TargetRefreshWorker,
+    TargetSnapshotClient, WsTargetSnapshotClient, DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN,
+    DEFAULT_TARGET_REFRESH_DEADLINE, DEFAULT_TARGET_REFRESH_MAX_CONCURRENCY,
+    DEFAULT_TARGET_REFRESH_START_SPACING,
 };
 pub use ws::{
     initial_subscription_message, subscription_update_message, AsyncJsonlRecorder, BookSet,

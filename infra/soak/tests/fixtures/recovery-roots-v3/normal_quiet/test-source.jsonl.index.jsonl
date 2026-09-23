@@ -1,0 +1,5 @@
+{"schema_version":1,"run_id":"test-marketdata-1","raw_record_id":1,"gap_epoch":0,"segment":0,"line":1,"raw_sha1":"8b8685f1c70b47df4ad8fbb9cbcf563e6a64b351"}
+{"schema_version":1,"run_id":"test-marketdata-1","raw_record_id":2,"gap_epoch":0,"segment":0,"line":2,"raw_sha1":"630265eca80b369a7f833e342a25f4caa64777d5"}
+{"schema_version":1,"run_id":"test-marketdata-1","raw_record_id":3,"gap_epoch":0,"segment":0,"line":3,"raw_sha1":"277bd6e47b7f778e3ce6fa83aa100d56dab34d9d"}
+{"schema_version":1,"run_id":"test-marketdata-1","raw_record_id":4,"gap_epoch":0,"segment":0,"line":4,"raw_sha1":"39c2a30b90c3eb2476860eaf733305f0bbe9a033"}
+{"schema_version":1,"run_id":"test-marketdata-1","raw_record_id":5,"gap_epoch":0,"segment":0,"line":5,"raw_sha1":"0a6739d3a47d38c57c6c14dacfd410b0fad19bef"}

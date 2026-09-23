@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub use pm_orderbook::recorded::{
+    RecordedBookAction, ReferenceReplayDependency, ReferenceRootInput, TargetFrameContext,
+};
 use pm_orderbook::{DirtyReason, OrderBook, SyncState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,8 +21,20 @@ use tokio::task::JoinHandle;
 
 use crate::recording_retention::{RecordingFileWriter, RecordingWriterReport};
 
-/// Schema version of the raw-record sidecar and causal journal.
+/// Schema version of the main raw-index and per-asset evidence envelopes.
 pub const REFERENCE_EVIDENCE_SCHEMA_VERSION: u8 = 1;
+
+/// Journal3 records exact engine calls and linear recovery origins; main raw/index stay v1.
+pub const REFERENCE_JOURNAL_SCHEMA_VERSION: u8 = 3;
+
+/// Sample under the book write lock, before the operation whose causal record uses this time.
+pub(crate) fn mutation_started_at_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
 
 /// Creates a cryptographically random 128-bit process/run identity.
 pub fn new_evidence_run_id() -> io::Result<String> {
@@ -323,14 +338,16 @@ pub struct RestCausalContext {
 pub enum ReferenceCausalContext {
     Ws(WsCausalContext),
     Rest(RestCausalContext),
+    TargetFrameV1(TargetFrameContext),
 }
 
 impl ReferenceCausalContext {
     #[must_use]
-    pub const fn raw(&self) -> &RawRecordingReceipt {
+    pub const fn raw(&self) -> Option<&RawRecordingReceipt> {
         match self {
-            Self::Ws(context) => &context.raw,
-            Self::Rest(context) => &context.raw,
+            Self::Ws(context) => Some(&context.raw),
+            Self::Rest(context) => Some(&context.raw),
+            Self::TargetFrameV1(_) => None,
         }
     }
 
@@ -339,6 +356,7 @@ impl ReferenceCausalContext {
         match self {
             Self::Ws(context) => context.connection_generation,
             Self::Rest(context) => context.connection_generation,
+            Self::TargetFrameV1(context) => context.connection_generation,
         }
     }
 }
@@ -355,7 +373,7 @@ impl From<RestCausalContext> for ReferenceCausalContext {
     }
 }
 
-/// Whether an asset has an unbroken, replayable WS lineage rooted in a full snapshot.
+/// Whether an asset has an independently replayable visible lineage.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReferenceLineageStatus {
@@ -366,6 +384,10 @@ pub enum ReferenceLineageStatus {
 /// Bounded in-memory descriptor published to Redis; raw and journal files remain authoritative.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReferenceLineageDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_dependency: Option<ReferenceReplayDependency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_input: Option<ReferenceRootInput>,
     pub status: ReferenceLineageStatus,
     pub lineage_truncated: bool,
     pub run_id: String,
@@ -386,6 +408,8 @@ impl ReferenceLineageDescriptor {
     #[must_use]
     pub fn incomplete(run_id: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
+            replay_dependency: None,
+            root_input: None,
             status: ReferenceLineageStatus::Incomplete {
                 reason: reason.into(),
             },
@@ -401,6 +425,20 @@ impl ReferenceLineageDescriptor {
             root_state: None,
             tail_state: None,
         }
+    }
+
+    /// A standalone journal-native root has no main-stream dependency yet.
+    #[must_use]
+    pub fn is_journal_only(&self) -> bool {
+        self.is_complete()
+            && self.root_raw_record_id.is_none()
+            && self.tail_raw_record_id.is_none()
+            && self.max_raw_record_id.is_none()
+            && self.replay_dependency.as_ref().is_some_and(|dependency| {
+                dependency.min_raw_record_id.is_none()
+                    && Some(dependency.origin_causal_seq) == self.root_causal_seq
+            })
+            && matches!(self.root_input, Some(ReferenceRootInput::JournalCommit { causal_seq }) if Some(causal_seq) == self.root_causal_seq)
     }
 
     /// Whether every transition since the full WS root is journal-addressable.
@@ -440,12 +478,14 @@ pub enum ReferenceMutationSource {
     RestAuditRecovery,
     RestResync,
     TargetRefresh,
+    AssetGenesis,
 }
 
 /// Stable outcome taxonomy used by the offline proof verifier.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceDisposition {
+    BootstrapOrigin,
     VerifiedRoot,
     VerifiedMutation,
     PendingMutation,
@@ -456,9 +496,15 @@ pub enum ReferenceDisposition {
 /// One append-only causal journal record.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ReferenceJournalRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_actions: Option<Vec<RecordedBookAction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_origin: Option<u64>,
     pub schema_version: u8,
     pub run_id: String,
     pub causal_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_started_at_ms: Option<u64>,
     pub asset_id: String,
     pub condition_id: String,
     pub source: ReferenceMutationSource,
@@ -476,6 +522,8 @@ pub struct ReferenceJournalRecord {
 /// Lock-scoped transition captured before the journal assigns a causal sequence.
 #[derive(Clone, Debug)]
 pub struct ReferenceTransition {
+    pub replay_actions: Vec<RecordedBookAction>,
+    pub mutation_started_at_ms: u64,
     pub source: ReferenceMutationSource,
     pub disposition: ReferenceDisposition,
     pub connection_generation: Option<u64>,
@@ -483,6 +531,41 @@ pub struct ReferenceTransition {
     pub before: ReferenceBookState,
     pub after: ReferenceBookState,
     pub barrier_reason: Option<String>,
+}
+
+/// Exact documents from an Applied, Ready Redis publication. Their times/revisions never change.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceMaterializedAnchor {
+    pub top_json: String,
+    pub snapshot_json: String,
+    pub reference_evidence_json: String,
+}
+
+/// New authority for a closed prefix; this is deliberately not a catalog-retirement document.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceClosedPrefixV1 {
+    pub schema_version: u8,
+    pub kind: String,
+    pub source: String,
+    pub producer_instance_id: String,
+    pub asset_id: String,
+    pub condition_id: String,
+    pub root_causal_seq: u64,
+    pub anchor: ReferenceMaterializedAnchor,
+    pub prefix: ReferenceLineageDescriptor,
+    pub closure: ReferenceJournalRecord,
+    pub seal: ReferenceClosedPrefixSeal,
+}
+
+/// A real post-closure writer/ingress fence and separately allocated archive revision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReferenceClosedPrefixSeal {
+    pub archived_at_ms: u64,
+    pub archive_revision: u64,
+    pub global_invalidation_epoch: u64,
+    pub ingress_fence: ReferenceIngressFence,
+    pub journal: ReferenceJournalCheckpoint,
 }
 
 /// Bounded-journal enqueue failure. Any failure creates a permanent lineage gap.

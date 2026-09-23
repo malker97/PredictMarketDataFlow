@@ -264,6 +264,9 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         connection_generation: GENERATION,
     });
     let mut journal = vec![ReferenceJournalRecord {
+        replay_actions: None,
+        bootstrap_origin: None,
+        mutation_started_at_ms: None,
         schema_version: 1,
         run_id: RUN.to_owned(),
         causal_seq: 1,
@@ -280,6 +283,9 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
     for (ordinal, (before, after)) in transitions.into_iter().enumerate() {
         let id = u64::try_from(ordinal).expect("small fixture") + 2;
         journal.push(ReferenceJournalRecord {
+            replay_actions: None,
+            bootstrap_origin: None,
+            mutation_started_at_ms: None,
             schema_version: 1,
             run_id: RUN.to_owned(),
             causal_seq: id,
@@ -302,6 +308,9 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         journal.insert(
             insert_at,
             ReferenceJournalRecord {
+                replay_actions: None,
+                bootstrap_origin: None,
+                mutation_started_at_ms: None,
                 schema_version: 1,
                 run_id: RUN.to_owned(),
                 causal_seq: u64::try_from(insert_at).expect("small fixture") + 1,
@@ -378,6 +387,8 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
             ingress_seq: raw_count,
         },
         lineage: ReferenceLineageDescriptor {
+            replay_dependency: None,
+            root_input: None,
             status: ReferenceLineageStatus::Complete,
             lineage_truncated: false,
             run_id: RUN.to_owned(),
@@ -411,6 +422,7 @@ fn fixture_shape(prefix_count: usize, derived_prefix: bool) -> ReferenceForkVeri
         },
     };
     let asset = ReferenceAssetRead {
+        closed_prefix: None,
         retired_archive: Some(ReferenceRetiredArchiveIdentity {
             schema_version: 1,
             source: "crypto-hourly".to_owned(),
@@ -634,6 +646,9 @@ fn repeat_candidate_state_with_quiet_finalize(input: &mut ReferenceForkVerificat
     input.scan.journal.insert(
         2,
         ReferenceJournalRecord {
+            replay_actions: None,
+            bootstrap_origin: None,
+            mutation_started_at_ms: None,
             schema_version: 1,
             run_id: RUN.to_owned(),
             causal_seq: 3,
@@ -685,6 +700,22 @@ fn independently_replays_upstream_fork_and_higher_exact_convergence() {
     assert_eq!(proof.candidate_causal_seq, 2);
     assert_eq!(proof.convergence_causal_seq, 3);
     assert_ne!(proof.ws_hash, proof.rest_hash);
+}
+
+#[test]
+fn explicit_stop_keeps_completed_proof_and_refuses_a_cancelled_replay() {
+    let input = fixture(false);
+    let stop = pm_validator::ProofCancellation::default();
+    let complete = pm_validator::verify_reference_fork_cancellable(&input, &stop);
+    assert!(matches!(complete, ReferenceForkVerification::Reconciled(_)));
+    stop.request_stop();
+    let worker =
+        std::thread::spawn(move || pm_validator::verify_reference_fork_cancellable(&input, &stop));
+    assert!(
+        matches!(worker.join().unwrap(), ReferenceForkVerification::Unresolved { reasons }
+        if reasons == std::collections::BTreeSet::from([ReconciliationFailureReason::ShutdownRequested]))
+    );
+    assert!(matches!(complete, ReferenceForkVerification::Reconciled(_)));
 }
 
 #[test]

@@ -238,7 +238,7 @@ fn snapshot_rollback_request(
         market: rest.market.clone(),
         connection_generation: protocol.shared_connection_state().snapshot().generation,
         cause: TargetRefreshCause::SnapshotRollbackStall {
-            original_trigger,
+            original_trigger: pm_marketdata::ResyncTrigger::IntegrityFault(original_trigger),
             observed_watermark: observed_watermark.to_owned(),
             rest_timestamp: rest.timestamp.clone(),
             rest_hash: rest.hash.clone(),

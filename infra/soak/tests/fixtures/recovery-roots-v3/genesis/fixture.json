@@ -1,0 +1,1213 @@
+{
+  "archive": {
+    "anchor": {
+      "reference_evidence_json": "{\"schema_version\":1,\"view_version\":9,\"producer_instance_id\":\"test-marketdata-1\",\"asset_id\":\"asset-yes\",\"condition_id\":\"condition-a\",\"published_at_ms\":1790102431924,\"timestamp\":\"1790102430821\",\"last_verified_hash\":\"34ea23aa1818087c625c9eaa9c974137943a6f8d\",\"recovery_token\":{\"incarnation\":1,\"revision\":8},\"global_invalidation_epoch\":1,\"ingress_fence\":{\"started_at_ms\":1790102431923,\"ingress_seq\":1},\"lineage\":{\"replay_dependency\":{\"origin_causal_seq\":2,\"min_raw_record_id\":1},\"root_input\":{\"kind\":\"main_raw\",\"raw_record_id\":3},\"status\":{\"kind\":\"complete\"},\"lineage_truncated\":false,\"run_id\":\"test-marketdata-1\",\"connection_generation\":1,\"root_causal_seq\":8,\"tail_causal_seq\":10,\"root_raw_record_id\":3,\"tail_raw_record_id\":5,\"max_raw_record_id\":5,\"raw_gap_epoch\":0,\"root_state\":{\"sync_state\":{\"kind\":\"synced\",\"last_verified_hash\":\"41afe8c8ca4236ad37f8f7e00fd3561b03d2592f\"},\"timestamp\":\"1790102430819\",\"calculated_hash\":\"41afe8c8ca4236ad37f8f7e00fd3561b03d2592f\",\"last_verified_hash\":\"41afe8c8ca4236ad37f8f7e00fd3561b03d2592f\",\"recovery_incarnation\":1,\"recovery_revision\":8},\"tail_state\":{\"sync_state\":{\"kind\":\"synced\",\"last_verified_hash\":\"34ea23aa1818087c625c9eaa9c974137943a6f8d\"},\"timestamp\":\"1790102430821\",\"calculated_hash\":\"34ea23aa1818087c625c9eaa9c974137943a6f8d\",\"last_verified_hash\":\"34ea23aa1818087c625c9eaa9c974137943a6f8d\",\"recovery_incarnation\":1,\"recovery_revision\":8}},\"journal\":{\"run_id\":\"test-marketdata-1\",\"path\":\"__FIXTURE_ROOT__/test-source.reference-journal-v1.jsonl\",\"accepted_causal_seq\":10,\"persisted_causal_seq\":10,\"writer_alive\":true,\"raw\":{\"run_id\":\"test-marketdata-1\",\"base_path\":\"__FIXTURE_ROOT__/test-source.jsonl\",\"index_path\":\"__FIXTURE_ROOT__/test-source.jsonl.index.jsonl\",\"accepted_record_id\":5,\"persisted_record_id\":5,\"ingress_started_seq\":1,\"ingress_completed_seq\":1,\"gap_epoch\":0,\"writer_alive\":true}}}",
+      "snapshot_json": "{\"schema_version\":2,\"view_version\":9,\"asset_id\":\"asset-yes\",\"condition_id\":\"condition-a\",\"timestamp\":\"1790102430821\",\"published_at_ms\":1790102431924,\"sync_state\":\"Synced\",\"last_verified_hash\":\"34ea23aa1818087c625c9eaa9c974137943a6f8d\",\"verified_ws_hash_chain\":[],\"bids\":[{\"price\":\"0.4\",\"size\":\"15.5\"},{\"price\":\"0.1\",\"size\":\"20\"}],\"asks\":[{\"price\":\"0.7\",\"size\":\"9.5\"},{\"price\":\"0.8\",\"size\":\"30\"}]}",
+      "top_json": "{\"schema_version\":2,\"view_version\":9,\"asset_id\":\"asset-yes\",\"condition_id\":\"condition-a\",\"timestamp\":\"1790102430821\",\"published_at_ms\":1790102431924,\"sync_state\":\"Synced\",\"sync_reason\":null,\"dirty_for_ms\":null,\"last_verified_hash\":\"34ea23aa1818087c625c9eaa9c974137943a6f8d\",\"best_bid\":{\"price\":\"0.4\",\"size\":\"15.5\"},\"best_ask\":{\"price\":\"0.7\",\"size\":\"9.5\"},\"spread\":\"0.3\"}"
+    },
+    "asset_id": "asset-yes",
+    "closure": {
+      "after": {
+        "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+        "last_verified_hash": null,
+        "recovery_incarnation": 2,
+        "recovery_revision": 3,
+        "sync_state": {
+          "kind": "dirty",
+          "reason": "disconnected"
+        },
+        "timestamp": "1790102430822"
+      },
+      "asset_id": "asset-yes",
+      "barrier_reason": "main_ws_disconnected",
+      "before": {
+        "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+        "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+        "recovery_incarnation": 1,
+        "recovery_revision": 8,
+        "sync_state": {
+          "kind": "synced",
+          "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac"
+        },
+        "timestamp": "1790102430822"
+      },
+      "causal_seq": 13,
+      "condition_id": "condition-a",
+      "disposition": "barrier",
+      "mutation_started_at_ms": 1790102431930,
+      "replay_actions": [
+        {
+          "kind": "transport_disconnected"
+        }
+      ],
+      "run_id": "test-marketdata-1",
+      "schema_version": 3,
+      "source": "ws_continuity_barrier"
+    },
+    "condition_id": "condition-a",
+    "kind": "closed_prefix_v1",
+    "prefix": {
+      "connection_generation": 1,
+      "lineage_truncated": false,
+      "max_raw_record_id": 6,
+      "raw_gap_epoch": 0,
+      "replay_dependency": {
+        "min_raw_record_id": 1,
+        "origin_causal_seq": 2
+      },
+      "root_causal_seq": 8,
+      "root_input": {
+        "kind": "main_raw",
+        "raw_record_id": 3
+      },
+      "root_raw_record_id": 3,
+      "root_state": {
+        "calculated_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+        "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+        "recovery_incarnation": 1,
+        "recovery_revision": 8,
+        "sync_state": {
+          "kind": "synced",
+          "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f"
+        },
+        "timestamp": "1790102430819"
+      },
+      "run_id": "test-marketdata-1",
+      "status": {
+        "kind": "complete"
+      },
+      "tail_causal_seq": 11,
+      "tail_raw_record_id": 6,
+      "tail_state": {
+        "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+        "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+        "recovery_incarnation": 1,
+        "recovery_revision": 8,
+        "sync_state": {
+          "kind": "synced",
+          "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac"
+        },
+        "timestamp": "1790102430822"
+      }
+    },
+    "producer_instance_id": "test-marketdata-1",
+    "root_causal_seq": 8,
+    "schema_version": 1,
+    "seal": {
+      "archive_revision": 15,
+      "archived_at_ms": 1790102431983,
+      "global_invalidation_epoch": 2,
+      "ingress_fence": {
+        "ingress_seq": 1,
+        "started_at_ms": 1790102431983
+      },
+      "journal": {
+        "accepted_causal_seq": 13,
+        "path": "__FIXTURE_ROOT__/test-source.reference-journal-v1.jsonl",
+        "persisted_causal_seq": 13,
+        "raw": {
+          "accepted_record_id": 6,
+          "base_path": "__FIXTURE_ROOT__/test-source.jsonl",
+          "gap_epoch": 0,
+          "index_path": "__FIXTURE_ROOT__/test-source.jsonl.index.jsonl",
+          "ingress_completed_seq": 1,
+          "ingress_started_seq": 1,
+          "persisted_record_id": 6,
+          "run_id": "test-marketdata-1",
+          "writer_alive": true
+        },
+        "run_id": "test-marketdata-1",
+        "writer_alive": true
+      }
+    },
+    "source": "test-source"
+  },
+  "candidate": {
+    "asset_id": "asset-yes",
+    "candidate_id": "1790102431875-4242:reference-fork-candidate:1",
+    "condition_id": "condition-a",
+    "created_at_ms": 1790102431875,
+    "exchange_timestamp": "1790102430820",
+    "inspection": {
+      "outcome": {
+        "asset_id": "asset-yes",
+        "checked_at_ms": 1790102431875,
+        "content_comparison": "MISMATCH",
+        "diff": {
+          "levels": [
+            {
+              "price": "0.4",
+              "rest_size": "14.5",
+              "side": "bid",
+              "view_size": "13.5"
+            }
+          ],
+          "rest_best_ask": {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          "rest_best_bid": {
+            "price": "0.4",
+            "size": "14.5"
+          },
+          "view_snapshot_best_ask": {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          "view_snapshot_best_bid": {
+            "price": "0.4",
+            "size": "13.5"
+          },
+          "view_top_best_ask": {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          "view_top_best_bid": {
+            "price": "0.4",
+            "size": "13.5"
+          }
+        },
+        "elapsed_ms": 0,
+        "exchange_freshness_limit_ms": 10000,
+        "hashes": {
+          "all_three_match": false,
+          "rest_calculated_hash": "db5ff226d361437230709482c6de8c3b51a76a30",
+          "rest_reported_calculated_match": true,
+          "rest_reported_hash": "db5ff226d361437230709482c6de8c3b51a76a30",
+          "view_rest_calculated_match": false,
+          "view_rest_reported_match": false,
+          "view_snapshot_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+          "view_top_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+          "view_top_snapshot_match": true
+        },
+        "publication_freshness_limit_ms": 150000,
+        "race_tolerance_ms": 5000,
+        "reason_codes": [
+          "full_depth_mismatch",
+          "best_bid_mismatch",
+          "view_rest_hash_mismatch"
+        ],
+        "rest_timestamp": "1790102430820",
+        "severity": "CRITICAL",
+        "source_errors": [],
+        "started_at_ms": 1790102431875,
+        "timestamp_delta_ms": 0,
+        "verdict": "DRIFT",
+        "view_published_at_ms": 1790102431872,
+        "view_snapshot_published_at_ms": 1790102431872,
+        "view_sync_reason": null,
+        "view_sync_state": "Synced",
+        "view_timestamp": "1790102430820",
+        "view_version": 7
+      },
+      "rest_book": {
+        "asks": [
+          {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          {
+            "price": "0.8",
+            "size": "30"
+          }
+        ],
+        "asset_id": "asset-yes",
+        "bids": [
+          {
+            "price": "0.4",
+            "size": "14.5"
+          },
+          {
+            "price": "0.1",
+            "size": "20"
+          }
+        ],
+        "hash": "db5ff226d361437230709482c6de8c3b51a76a30",
+        "last_trade_price": "0.5",
+        "market": "condition-a",
+        "min_order_size": "5",
+        "neg_risk": false,
+        "tick_size": "0.01",
+        "timestamp": "1790102430820"
+      },
+      "rest_book_trusted": true,
+      "view_reference_producer_instance_id": "test-marketdata-1",
+      "view_reference_root_causal_seq": 8,
+      "view_snapshot": {
+        "asks": [
+          {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          {
+            "price": "0.8",
+            "size": "30"
+          }
+        ],
+        "asset_id": "asset-yes",
+        "bids": [
+          {
+            "price": "0.4",
+            "size": "13.5"
+          },
+          {
+            "price": "0.1",
+            "size": "20"
+          }
+        ],
+        "condition_id": "condition-a",
+        "last_verified_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+        "published_at_ms": 1790102431872,
+        "schema_version": 2,
+        "sync_state": "Synced",
+        "timestamp": "1790102430820",
+        "verified_ws_hash_chain": [
+          {
+            "hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+            "timestamp": "1790102430820"
+          }
+        ],
+        "view_version": 7
+      },
+      "view_snapshot_trusted": true,
+      "view_top": {
+        "asset_id": "asset-yes",
+        "best_ask": {
+          "price": "0.7",
+          "size": "9.5"
+        },
+        "best_bid": {
+          "price": "0.4",
+          "size": "13.5"
+        },
+        "condition_id": "condition-a",
+        "dirty_for_ms": null,
+        "last_verified_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+        "published_at_ms": 1790102431872,
+        "schema_version": 2,
+        "spread": "0.3",
+        "sync_reason": null,
+        "sync_state": "Synced",
+        "timestamp": "1790102430820",
+        "view_version": 7
+      }
+    },
+    "original_event_id": "1790102431875-4242:1",
+    "original_round": 1,
+    "original_sequence": 1,
+    "record_type": "reference_fork_candidate",
+    "reference_producer_instance_id": "test-marketdata-1",
+    "reference_root_causal_seq": 8,
+    "run_id": "1790102431875-4242",
+    "schema_version": 5,
+    "status": "PENDING"
+  },
+  "case": "genesis",
+  "decided_at_ms": 1790102431989,
+  "proof": {
+    "candidate_causal_seq": 9,
+    "candidate_timestamp": "1790102430820",
+    "candidate_view_version": 7,
+    "classification": {
+      "classification": "UPSTREAM_REFERENCE_FORK",
+      "witness": {
+        "candidate_snapshot_published_at_ms": 1790102431872,
+        "candidate_verified_ws_hash_chain": [
+          {
+            "hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+            "timestamp": "1790102430820"
+          }
+        ],
+        "replay_candidate_states": [
+          {
+            "causal_seq": 9,
+            "verified_ws_hash_chain": [
+              {
+                "hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+                "timestamp": "1790102430820"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "convergence_causal_seq": 10,
+    "convergence_checked_at_ms": 1790102431926,
+    "convergence_event_id": "1790102431875-4242:2",
+    "convergence_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+    "convergence_rest_book": {
+      "asks": [
+        {
+          "price": "0.7",
+          "size": "9.5"
+        },
+        {
+          "price": "0.8",
+          "size": "30"
+        }
+      ],
+      "asset_id": "asset-yes",
+      "bids": [
+        {
+          "price": "0.4",
+          "size": "15.5"
+        },
+        {
+          "price": "0.1",
+          "size": "20"
+        }
+      ],
+      "hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+      "last_trade_price": "0.5",
+      "market": "condition-a",
+      "min_order_size": "5",
+      "neg_risk": false,
+      "tick_size": "0.01",
+      "timestamp": "1790102430821"
+    },
+    "convergence_round": 2,
+    "convergence_sequence": 2,
+    "convergence_timestamp": "1790102430821",
+    "convergence_view_version": 9,
+    "evidence_manifest": {
+      "asset_first": {
+        "closed_prefix": {
+          "asset_id": "asset-yes",
+          "closure": {
+            "after": {
+              "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "last_verified_hash": null,
+              "recovery_incarnation": 2,
+              "recovery_revision": 3,
+              "sync_state": {
+                "kind": "dirty",
+                "reason": "disconnected"
+              },
+              "timestamp": "1790102430822"
+            },
+            "asset_id": "asset-yes",
+            "barrier_reason": "main_ws_disconnected",
+            "before": {
+              "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac"
+              },
+              "timestamp": "1790102430822"
+            },
+            "causal_seq": 13,
+            "condition_id": "condition-a",
+            "disposition": "barrier",
+            "mutation_started_at_ms": 1790102431930,
+            "replay_actions": [
+              {
+                "kind": "transport_disconnected"
+              }
+            ],
+            "run_id": "test-marketdata-1",
+            "schema_version": 3,
+            "source": "ws_continuity_barrier"
+          },
+          "condition_id": "condition-a",
+          "kind": "closed_prefix_v1",
+          "payload_sha256": "4460638d3b8ef09450e101974ec9310ebe6661cf3b2d72b21016b37fd0fad94c",
+          "prefix": {
+            "connection_generation": 1,
+            "lineage_truncated": false,
+            "max_raw_record_id": 6,
+            "raw_gap_epoch": 0,
+            "replay_dependency": {
+              "min_raw_record_id": 1,
+              "origin_causal_seq": 2
+            },
+            "root_causal_seq": 8,
+            "root_input": {
+              "kind": "main_raw",
+              "raw_record_id": 3
+            },
+            "root_raw_record_id": 3,
+            "root_state": {
+              "calculated_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f"
+              },
+              "timestamp": "1790102430819"
+            },
+            "run_id": "test-marketdata-1",
+            "status": {
+              "kind": "complete"
+            },
+            "tail_causal_seq": 11,
+            "tail_raw_record_id": 6,
+            "tail_state": {
+              "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac"
+              },
+              "timestamp": "1790102430822"
+            }
+          },
+          "producer_instance_id": "test-marketdata-1",
+          "root_causal_seq": 8,
+          "schema_version": 1,
+          "seal": {
+            "archive_revision": 15,
+            "archived_at_ms": 1790102431983,
+            "global_invalidation_epoch": 2,
+            "ingress_fence": {
+              "ingress_seq": 1,
+              "started_at_ms": 1790102431983
+            },
+            "journal": {
+              "accepted_causal_seq": 13,
+              "path": "__FIXTURE_ROOT__/test-source.reference-journal-v1.jsonl",
+              "persisted_causal_seq": 13,
+              "raw": {
+                "accepted_record_id": 6,
+                "base_path": "__FIXTURE_ROOT__/test-source.jsonl",
+                "gap_epoch": 0,
+                "index_path": "__FIXTURE_ROOT__/test-source.jsonl.index.jsonl",
+                "ingress_completed_seq": 1,
+                "ingress_started_seq": 1,
+                "persisted_record_id": 6,
+                "run_id": "test-marketdata-1",
+                "writer_alive": true
+              },
+              "run_id": "test-marketdata-1",
+              "writer_alive": true
+            }
+          },
+          "source": "test-source"
+        },
+        "evidence": {
+          "asset_id": "asset-yes",
+          "condition_id": "condition-a",
+          "global_invalidation_epoch": 1,
+          "ingress_fence": {
+            "ingress_seq": 1,
+            "started_at_ms": 1790102431923
+          },
+          "journal": {
+            "accepted_causal_seq": 10,
+            "path": "__FIXTURE_ROOT__/test-source.reference-journal-v1.jsonl",
+            "persisted_causal_seq": 10,
+            "raw": {
+              "accepted_record_id": 5,
+              "base_path": "__FIXTURE_ROOT__/test-source.jsonl",
+              "gap_epoch": 0,
+              "index_path": "__FIXTURE_ROOT__/test-source.jsonl.index.jsonl",
+              "ingress_completed_seq": 1,
+              "ingress_started_seq": 1,
+              "persisted_record_id": 5,
+              "run_id": "test-marketdata-1",
+              "writer_alive": true
+            },
+            "run_id": "test-marketdata-1",
+            "writer_alive": true
+          },
+          "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "lineage": {
+            "connection_generation": 1,
+            "lineage_truncated": false,
+            "max_raw_record_id": 5,
+            "raw_gap_epoch": 0,
+            "replay_dependency": {
+              "min_raw_record_id": 1,
+              "origin_causal_seq": 2
+            },
+            "root_causal_seq": 8,
+            "root_input": {
+              "kind": "main_raw",
+              "raw_record_id": 3
+            },
+            "root_raw_record_id": 3,
+            "root_state": {
+              "calculated_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f"
+              },
+              "timestamp": "1790102430819"
+            },
+            "run_id": "test-marketdata-1",
+            "status": {
+              "kind": "complete"
+            },
+            "tail_causal_seq": 10,
+            "tail_raw_record_id": 5,
+            "tail_state": {
+              "calculated_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+              "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d"
+              },
+              "timestamp": "1790102430821"
+            }
+          },
+          "producer_instance_id": "test-marketdata-1",
+          "published_at_ms": 1790102431924,
+          "recovery_token": {
+            "incarnation": 1,
+            "revision": 8
+          },
+          "schema_version": 1,
+          "timestamp": "1790102430821",
+          "view_version": 9
+        },
+        "snapshot": {
+          "asks": [
+            {
+              "price": "0.7",
+              "size": "9.5"
+            },
+            {
+              "price": "0.8",
+              "size": "30"
+            }
+          ],
+          "asset_id": "asset-yes",
+          "bids": [
+            {
+              "price": "0.4",
+              "size": "15.5"
+            },
+            {
+              "price": "0.1",
+              "size": "20"
+            }
+          ],
+          "condition_id": "condition-a",
+          "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "published_at_ms": 1790102431924,
+          "schema_version": 2,
+          "sync_state": "Synced",
+          "timestamp": "1790102430821",
+          "verified_ws_hash_chain": [],
+          "view_version": 9
+        },
+        "top": {
+          "asset_id": "asset-yes",
+          "best_ask": {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          "best_bid": {
+            "price": "0.4",
+            "size": "15.5"
+          },
+          "condition_id": "condition-a",
+          "dirty_for_ms": null,
+          "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "published_at_ms": 1790102431924,
+          "schema_version": 2,
+          "spread": "0.3",
+          "sync_reason": null,
+          "sync_state": "Synced",
+          "timestamp": "1790102430821",
+          "view_version": 9
+        }
+      },
+      "asset_second": {
+        "closed_prefix": {
+          "asset_id": "asset-yes",
+          "closure": {
+            "after": {
+              "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "last_verified_hash": null,
+              "recovery_incarnation": 2,
+              "recovery_revision": 3,
+              "sync_state": {
+                "kind": "dirty",
+                "reason": "disconnected"
+              },
+              "timestamp": "1790102430822"
+            },
+            "asset_id": "asset-yes",
+            "barrier_reason": "main_ws_disconnected",
+            "before": {
+              "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac"
+              },
+              "timestamp": "1790102430822"
+            },
+            "causal_seq": 13,
+            "condition_id": "condition-a",
+            "disposition": "barrier",
+            "mutation_started_at_ms": 1790102431930,
+            "replay_actions": [
+              {
+                "kind": "transport_disconnected"
+              }
+            ],
+            "run_id": "test-marketdata-1",
+            "schema_version": 3,
+            "source": "ws_continuity_barrier"
+          },
+          "condition_id": "condition-a",
+          "kind": "closed_prefix_v1",
+          "payload_sha256": "4460638d3b8ef09450e101974ec9310ebe6661cf3b2d72b21016b37fd0fad94c",
+          "prefix": {
+            "connection_generation": 1,
+            "lineage_truncated": false,
+            "max_raw_record_id": 6,
+            "raw_gap_epoch": 0,
+            "replay_dependency": {
+              "min_raw_record_id": 1,
+              "origin_causal_seq": 2
+            },
+            "root_causal_seq": 8,
+            "root_input": {
+              "kind": "main_raw",
+              "raw_record_id": 3
+            },
+            "root_raw_record_id": 3,
+            "root_state": {
+              "calculated_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f"
+              },
+              "timestamp": "1790102430819"
+            },
+            "run_id": "test-marketdata-1",
+            "status": {
+              "kind": "complete"
+            },
+            "tail_causal_seq": 11,
+            "tail_raw_record_id": 6,
+            "tail_state": {
+              "calculated_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac"
+              },
+              "timestamp": "1790102430822"
+            }
+          },
+          "producer_instance_id": "test-marketdata-1",
+          "root_causal_seq": 8,
+          "schema_version": 1,
+          "seal": {
+            "archive_revision": 15,
+            "archived_at_ms": 1790102431983,
+            "global_invalidation_epoch": 2,
+            "ingress_fence": {
+              "ingress_seq": 1,
+              "started_at_ms": 1790102431983
+            },
+            "journal": {
+              "accepted_causal_seq": 13,
+              "path": "__FIXTURE_ROOT__/test-source.reference-journal-v1.jsonl",
+              "persisted_causal_seq": 13,
+              "raw": {
+                "accepted_record_id": 6,
+                "base_path": "__FIXTURE_ROOT__/test-source.jsonl",
+                "gap_epoch": 0,
+                "index_path": "__FIXTURE_ROOT__/test-source.jsonl.index.jsonl",
+                "ingress_completed_seq": 1,
+                "ingress_started_seq": 1,
+                "persisted_record_id": 6,
+                "run_id": "test-marketdata-1",
+                "writer_alive": true
+              },
+              "run_id": "test-marketdata-1",
+              "writer_alive": true
+            }
+          },
+          "source": "test-source"
+        },
+        "evidence": {
+          "asset_id": "asset-yes",
+          "condition_id": "condition-a",
+          "global_invalidation_epoch": 1,
+          "ingress_fence": {
+            "ingress_seq": 1,
+            "started_at_ms": 1790102431923
+          },
+          "journal": {
+            "accepted_causal_seq": 10,
+            "path": "__FIXTURE_ROOT__/test-source.reference-journal-v1.jsonl",
+            "persisted_causal_seq": 10,
+            "raw": {
+              "accepted_record_id": 5,
+              "base_path": "__FIXTURE_ROOT__/test-source.jsonl",
+              "gap_epoch": 0,
+              "index_path": "__FIXTURE_ROOT__/test-source.jsonl.index.jsonl",
+              "ingress_completed_seq": 1,
+              "ingress_started_seq": 1,
+              "persisted_record_id": 5,
+              "run_id": "test-marketdata-1",
+              "writer_alive": true
+            },
+            "run_id": "test-marketdata-1",
+            "writer_alive": true
+          },
+          "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "lineage": {
+            "connection_generation": 1,
+            "lineage_truncated": false,
+            "max_raw_record_id": 5,
+            "raw_gap_epoch": 0,
+            "replay_dependency": {
+              "min_raw_record_id": 1,
+              "origin_causal_seq": 2
+            },
+            "root_causal_seq": 8,
+            "root_input": {
+              "kind": "main_raw",
+              "raw_record_id": 3
+            },
+            "root_raw_record_id": 3,
+            "root_state": {
+              "calculated_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f"
+              },
+              "timestamp": "1790102430819"
+            },
+            "run_id": "test-marketdata-1",
+            "status": {
+              "kind": "complete"
+            },
+            "tail_causal_seq": 10,
+            "tail_raw_record_id": 5,
+            "tail_state": {
+              "calculated_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+              "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+              "recovery_incarnation": 1,
+              "recovery_revision": 8,
+              "sync_state": {
+                "kind": "synced",
+                "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d"
+              },
+              "timestamp": "1790102430821"
+            }
+          },
+          "producer_instance_id": "test-marketdata-1",
+          "published_at_ms": 1790102431924,
+          "recovery_token": {
+            "incarnation": 1,
+            "revision": 8
+          },
+          "schema_version": 1,
+          "timestamp": "1790102430821",
+          "view_version": 9
+        },
+        "snapshot": {
+          "asks": [
+            {
+              "price": "0.7",
+              "size": "9.5"
+            },
+            {
+              "price": "0.8",
+              "size": "30"
+            }
+          ],
+          "asset_id": "asset-yes",
+          "bids": [
+            {
+              "price": "0.4",
+              "size": "15.5"
+            },
+            {
+              "price": "0.1",
+              "size": "20"
+            }
+          ],
+          "condition_id": "condition-a",
+          "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "published_at_ms": 1790102431924,
+          "schema_version": 2,
+          "sync_state": "Synced",
+          "timestamp": "1790102430821",
+          "verified_ws_hash_chain": [],
+          "view_version": 9
+        },
+        "top": {
+          "asset_id": "asset-yes",
+          "best_ask": {
+            "price": "0.7",
+            "size": "9.5"
+          },
+          "best_bid": {
+            "price": "0.4",
+            "size": "15.5"
+          },
+          "condition_id": "condition-a",
+          "dirty_for_ms": null,
+          "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "published_at_ms": 1790102431924,
+          "schema_version": 2,
+          "spread": "0.3",
+          "sync_reason": null,
+          "sync_state": "Synced",
+          "timestamp": "1790102430821",
+          "view_version": 9
+        }
+      },
+      "closed_prefix_anchor": {
+        "book": {
+          "asks": [
+            {
+              "price": "0.7",
+              "size": "9.5"
+            },
+            {
+              "price": "0.8",
+              "size": "30"
+            }
+          ],
+          "asset_id": "asset-yes",
+          "bids": [
+            {
+              "price": "0.4",
+              "size": "15.5"
+            },
+            {
+              "price": "0.1",
+              "size": "20"
+            }
+          ],
+          "hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+          "last_trade_price": "0.5",
+          "market": "condition-a",
+          "min_order_size": "5",
+          "neg_risk": false,
+          "tick_size": "0.01",
+          "timestamp": "1790102430821"
+        },
+        "causal_seq": 10,
+        "journal_record": {
+          "after": {
+            "calculated_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+            "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d",
+            "recovery_incarnation": 1,
+            "recovery_revision": 8,
+            "sync_state": {
+              "kind": "synced",
+              "last_verified_hash": "34ea23aa1818087c625c9eaa9c974137943a6f8d"
+            },
+            "timestamp": "1790102430821"
+          },
+          "asset_id": "asset-yes",
+          "before": {
+            "calculated_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+            "last_verified_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33",
+            "recovery_incarnation": 1,
+            "recovery_revision": 8,
+            "sync_state": {
+              "kind": "synced",
+              "last_verified_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33"
+            },
+            "timestamp": "1790102430820"
+          },
+          "causal_seq": 10,
+          "condition_id": "condition-a",
+          "connection_generation": 1,
+          "context": {
+            "kind": "ws",
+            "value": {
+              "asset_ordinal": 0,
+              "connection_generation": 1,
+              "event_ordinal": 0,
+              "frame_ordinal": 4,
+              "raw": {
+                "gap_epoch": 0,
+                "raw_record_id": 5,
+                "run_id": "test-marketdata-1"
+              }
+            }
+          },
+          "disposition": "verified_mutation",
+          "mutation_started_at_ms": 1790102431879,
+          "replay_actions": [
+            {
+              "kind": "apply_book"
+            }
+          ],
+          "run_id": "test-marketdata-1",
+          "schema_version": 3,
+          "source": "ws_book"
+        },
+        "verified_ws_hash_chain": []
+      },
+      "epoch_scoped": false,
+      "gate_first": {
+        "global_invalidation_epoch": 2,
+        "producer_instance_id": "test-marketdata-1",
+        "published_at_ms": 1790102431984,
+        "raw_gap_epoch": 0,
+        "schema_version": 1,
+        "source": "test-source",
+        "state": "ready",
+        "writers_healthy": true
+      },
+      "gate_first_read_at_ms": 1790102431987,
+      "gate_freshness_ms": 90000,
+      "gate_second": {
+        "global_invalidation_epoch": 2,
+        "producer_instance_id": "test-marketdata-1",
+        "published_at_ms": 1790102431984,
+        "raw_gap_epoch": 0,
+        "schema_version": 1,
+        "source": "test-source",
+        "state": "ready",
+        "writers_healthy": true
+      },
+      "gate_second_read_at_ms": 1790102431989,
+      "journal_range": {
+        "first_device": 16777239,
+        "first_file_len": 10438,
+        "first_inode": 128077716,
+        "first_range_sha256": "d26cb224547005b32ab1843aa8baf4316ad398beaf1bc7e7397a30c1830fc53c",
+        "range_end_exclusive": 10438,
+        "range_records": 13,
+        "range_start": 0,
+        "raw_start_line": 0,
+        "second_device": 16777239,
+        "second_file_len": 10438,
+        "second_inode": 128077716,
+        "second_range_sha256": "d26cb224547005b32ab1843aa8baf4316ad398beaf1bc7e7397a30c1830fc53c"
+      },
+      "journal_retained_target_records": 10,
+      "journal_scanned_from": 1,
+      "journal_scanned_through": 13,
+      "journal_sequence_complete": true,
+      "raw_index_range": {
+        "first_device": 16777239,
+        "first_file_len": 942,
+        "first_inode": 128077715,
+        "first_range_sha256": "596384f3fd95025a24f04b649b116b2e3dd5b6f59ce777dd8a26bd31c4662dca",
+        "range_end_exclusive": 942,
+        "range_records": 6,
+        "range_start": 0,
+        "raw_start_line": 0,
+        "second_device": 16777239,
+        "second_file_len": 942,
+        "second_inode": 128077715,
+        "second_range_sha256": "596384f3fd95025a24f04b649b116b2e3dd5b6f59ce777dd8a26bd31c4662dca"
+      },
+      "raw_index_retained_mapping_records": 6,
+      "raw_index_retained_target_records": 5,
+      "raw_index_scanned_from": 1,
+      "raw_index_scanned_through": 6,
+      "raw_index_sequence_complete": true,
+      "raw_segment_ranges": {
+        "0": {
+          "first_device": 16777239,
+          "first_file_len": 2085,
+          "first_inode": 128077714,
+          "first_range_sha256": "7fb239d589ac6e9a963b01528d03457b3b269afc330fad12552424791ecb9ff5",
+          "range_end_exclusive": 2085,
+          "range_records": 6,
+          "range_start": 0,
+          "raw_start_line": 1,
+          "second_device": 16777239,
+          "second_file_len": 2085,
+          "second_inode": 128077714,
+          "second_range_sha256": "7fb239d589ac6e9a963b01528d03457b3b269afc330fad12552424791ecb9ff5"
+        }
+      },
+      "recovery_root": {
+        "commit_book": {
+          "asks": [
+            {
+              "price": "0.7",
+              "size": "9.5"
+            },
+            {
+              "price": "0.8",
+              "size": "30"
+            }
+          ],
+          "asset_id": "asset-yes",
+          "bids": [
+            {
+              "price": "0.4",
+              "size": "12.5"
+            },
+            {
+              "price": "0.1",
+              "size": "20"
+            }
+          ],
+          "hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+          "last_trade_price": "0.5",
+          "market": "condition-a",
+          "min_order_size": "5",
+          "neg_risk": false,
+          "tick_size": "0.01",
+          "timestamp": "1790102430819"
+        },
+        "commit_record": {
+          "after": {
+            "calculated_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+            "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f",
+            "recovery_incarnation": 1,
+            "recovery_revision": 8,
+            "sync_state": {
+              "kind": "synced",
+              "last_verified_hash": "41afe8c8ca4236ad37f8f7e00fd3561b03d2592f"
+            },
+            "timestamp": "1790102430819"
+          },
+          "asset_id": "asset-yes",
+          "before": {
+            "calculated_hash": null,
+            "last_verified_hash": null,
+            "recovery_incarnation": 1,
+            "recovery_revision": 5,
+            "sync_state": {
+              "epoch": "1790102430819",
+              "kind": "resyncing"
+            },
+            "timestamp": null
+          },
+          "bootstrap_origin": 2,
+          "causal_seq": 8,
+          "condition_id": "condition-a",
+          "connection_generation": 1,
+          "context": {
+            "kind": "rest",
+            "value": {
+              "connection_generation": 1,
+              "raw": {
+                "gap_epoch": 0,
+                "raw_record_id": 3,
+                "run_id": "test-marketdata-1"
+              }
+            }
+          },
+          "disposition": "verified_root",
+          "mutation_started_at_ms": 1790102431820,
+          "replay_actions": [
+            {
+              "kind": "complete_resync"
+            }
+          ],
+          "run_id": "test-marketdata-1",
+          "schema_version": 3,
+          "source": "rest_resync"
+        },
+        "origin_record": {
+          "after": {
+            "calculated_hash": null,
+            "last_verified_hash": null,
+            "recovery_incarnation": 1,
+            "recovery_revision": 0,
+            "sync_state": {
+              "epoch": "",
+              "kind": "resyncing"
+            },
+            "timestamp": null
+          },
+          "asset_id": "asset-yes",
+          "before": {
+            "calculated_hash": null,
+            "last_verified_hash": null,
+            "recovery_incarnation": 1,
+            "recovery_revision": 0,
+            "sync_state": {
+              "epoch": "",
+              "kind": "resyncing"
+            },
+            "timestamp": null
+          },
+          "causal_seq": 2,
+          "condition_id": "condition-a",
+          "disposition": "bootstrap_origin",
+          "mutation_started_at_ms": 1790102431819,
+          "replay_actions": [
+            {
+              "kind": "pristine_empty"
+            }
+          ],
+          "run_id": "test-marketdata-1",
+          "schema_version": 3,
+          "source": "asset_genesis"
+        }
+      },
+      "schema_version": 5,
+      "source": "test-source",
+      "verified_at_ms": 1790102431989
+    },
+    "evidence_tail_book": {
+      "asks": [
+        {
+          "price": "0.7",
+          "size": "9.5"
+        },
+        {
+          "price": "0.8",
+          "size": "30"
+        }
+      ],
+      "asset_id": "asset-yes",
+      "bids": [
+        {
+          "price": "0.4",
+          "size": "16.5"
+        },
+        {
+          "price": "0.1",
+          "size": "20"
+        }
+      ],
+      "hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+      "last_trade_price": "0.5",
+      "market": "condition-a",
+      "min_order_size": "5",
+      "neg_risk": false,
+      "tick_size": "0.01",
+      "timestamp": "1790102430822"
+    },
+    "evidence_tail_causal_seq": 11,
+    "evidence_tail_hash": "d921636de9ccbb1405b98ba61e4a9d3a0c7ecaac",
+    "evidence_tail_raw_record_id": 6,
+    "evidence_tail_timestamp": "1790102430822",
+    "evidence_view_version": 15,
+    "global_invalidation_epoch": 2,
+    "max_raw_record_id": 6,
+    "producer_instance_id": "test-marketdata-1",
+    "raw_gap_epoch": 0,
+    "recovery_incarnation": 1,
+    "recovery_revision": 8,
+    "rest_hash": "db5ff226d361437230709482c6de8c3b51a76a30",
+    "root_causal_seq": 8,
+    "root_raw_record_id": 3,
+    "ws_hash": "8421052e7ae30ddc16d6d93b45d81f63749fce33"
+  }
+}

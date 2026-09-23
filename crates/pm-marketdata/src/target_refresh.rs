@@ -1,9 +1,16 @@
 //! Isolated, target-scoped fresh-snapshot recovery for fail-closed order books.
 
+use crate::reference_evidence::{
+    ReferenceCausalContext, ReferenceDisposition, ReferenceTransition,
+};
+use pm_orderbook::recorded::{
+    RecordedBookAction as Action, TargetFrameContext, MAX_TARGET_FRAME_BYTES,
+};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +74,17 @@ pub enum TargetRefreshError {
     Deadline,
 }
 
+/// Selected snapshot and optional exact journal-native input. Legacy injectables may omit evidence.
+#[derive(Clone, Debug)]
+pub struct RecordedTargetSnapshot {
+    /// Parsed book selected from the captured frame.
+    pub snapshot: BookEvent,
+    /// Exact frame provenance; absence permits data recovery but never a new proof root.
+    pub context: Option<TargetFrameContext>,
+}
+
+static TARGET_ATTEMPT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
 /// Injectable one-shot source for exactly one initial full book.
 pub trait TargetSnapshotClient: Send + Sync {
     /// Opens an isolated authority session and returns its initial target book.
@@ -75,6 +93,24 @@ pub trait TargetSnapshotClient: Send + Sync {
         asset_id: &'a str,
         market: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<BookEvent, TargetRefreshError>> + Send + 'a>>;
+
+    /// Obtain exact frame provenance when the implementation owns an isolated transport.
+    fn fetch_recorded_snapshot<'a>(
+        &'a self,
+        asset_id: &'a str,
+        market: &'a str,
+        _generation: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RecordedTargetSnapshot, TargetRefreshError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.fetch_snapshot(asset_id, market)
+                .await
+                .map(|snapshot| RecordedTargetSnapshot {
+                    snapshot,
+                    context: None,
+                })
+        })
+    }
 }
 
 /// Production isolated market-channel client.
@@ -114,6 +150,22 @@ impl TargetSnapshotClient for WsTargetSnapshotClient {
         market: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<BookEvent, TargetRefreshError>> + Send + 'a>> {
         Box::pin(async move {
+            self.fetch_recorded_snapshot(asset_id, market, 0)
+                .await
+                .map(|v| v.snapshot)
+        })
+    }
+
+    fn fetch_recorded_snapshot<'a>(
+        &'a self,
+        asset_id: &'a str,
+        market: &'a str,
+        generation: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RecordedTargetSnapshot, TargetRefreshError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let attempt_id = TARGET_ATTEMPT_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+
             let (mut stream, _) = connect_async(&self.endpoint)
                 .await
                 .map_err(|error| TargetRefreshError::Transport(error.to_string()))?;
@@ -125,12 +177,17 @@ impl TargetSnapshotClient for WsTargetSnapshotClient {
                 .await
                 .map_err(|error| TargetRefreshError::Transport(error.to_string()))?;
 
-            for _ in 0..MAX_TARGET_REFRESH_FRAMES {
+            for frame_ordinal in 1..=MAX_TARGET_REFRESH_FRAMES {
                 let Some(message) = stream.next().await else {
                     break;
                 };
                 let message =
                     message.map_err(|error| TargetRefreshError::Transport(error.to_string()))?;
+                let recv_ts_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|v| u64::try_from(v.as_micros()).ok())
+                    .unwrap_or(0);
                 match message {
                     Message::Text(text) if text.trim() == "PING" => {
                         stream
@@ -140,13 +197,18 @@ impl TargetSnapshotClient for WsTargetSnapshotClient {
                     }
                     Message::Text(text) if text.trim() == "PONG" => {}
                     Message::Text(text) => {
+                        if text.len() > MAX_TARGET_FRAME_BYTES {
+                            return Err(TargetRefreshError::Decode(
+                                "target frame exceeds journal input limit".to_owned(),
+                            ));
+                        }
                         let frame = serde_json::from_str::<MarketEventFrame>(&text)
                             .map_err(|error| TargetRefreshError::Decode(error.to_string()))?;
                         let events = match frame {
                             MarketEventFrame::Single(event) => vec![event],
                             MarketEventFrame::Batch(events) => events,
                         };
-                        for event in events {
+                        for (event_ordinal, event) in events.into_iter().enumerate() {
                             if let MarketEvent::Book(snapshot) = event {
                                 if snapshot.asset_id != asset_id || snapshot.market != market {
                                     return Err(TargetRefreshError::Mapping {
@@ -157,7 +219,17 @@ impl TargetSnapshotClient for WsTargetSnapshotClient {
                                     });
                                 }
                                 let _ = stream.close(None).await;
-                                return Ok(snapshot);
+                                return Ok(RecordedTargetSnapshot {
+                                    snapshot,
+                                    context: Some(TargetFrameContext {
+                                        attempt_id,
+                                        connection_generation: generation,
+                                        recv_ts_us,
+                                        frame_ordinal: frame_ordinal as u64,
+                                        event_ordinal: event_ordinal as u32,
+                                        frame_text: text,
+                                    }),
+                                });
                             }
                         }
                     }
@@ -303,7 +375,7 @@ where
                 dyn Future<
                         Output = (
                             TargetRefreshRequest,
-                            Result<BookEvent, TargetRefreshError>,
+                            Result<RecordedTargetSnapshot, TargetRefreshError>,
                             RawIngressGuard,
                         ),
                     > + Send,
@@ -388,7 +460,7 @@ where
                             .map_or_else(RawIngressGuard::noop, RawRecordingStatus::ingress_guard);
                         let result = timeout(
                             deadline,
-                            client.fetch_snapshot(&request.asset_id, &request.market),
+                            client.fetch_recorded_snapshot(&request.asset_id, &request.market, request.connection_generation),
                         )
                         .await
                         .map_err(|_| TargetRefreshError::Deadline)
@@ -448,7 +520,7 @@ where
                                     );
                                     let result = timeout(
                                         deadline,
-                                        client.fetch_snapshot(&deferred.asset_id, &deferred.market),
+                                        client.fetch_recorded_snapshot(&deferred.asset_id, &deferred.market, deferred.connection_generation),
                                     )
                                     .await
                                     .map_err(|_| TargetRefreshError::Deadline)
@@ -503,8 +575,9 @@ fn commit_snapshot(
     metrics: &MetricsHandle,
     redis_publisher: Option<&RedisPublisherHandle>,
     request: &TargetRefreshRequest,
-    snapshot: &BookEvent,
+    received: &RecordedTargetSnapshot,
 ) -> CommitOutcome {
+    let snapshot = &received.snapshot;
     let connection = connection_state.read();
     if !connection.permits_recovery() || connection.generation != request.connection_generation {
         record_stale(metrics, request, "connection_generation_changed");
@@ -519,7 +592,29 @@ fn commit_snapshot(
         return CommitOutcome::Stale;
     }
 
+    if received.context.as_ref().is_some_and(|context| {
+        context.connection_generation != request.connection_generation
+            || context.attempt_id == 0
+            || context.recv_ts_us == 0
+            || context.frame_ordinal == 0
+            || context.frame_text.len() > MAX_TARGET_FRAME_BYTES
+            || serde_json::from_str::<MarketEventFrame>(&context.frame_text)
+                .ok()
+                .and_then(|frame| {
+                    let events = match frame {
+                        MarketEventFrame::Single(event) => vec![event],
+                        MarketEventFrame::Batch(events) => events,
+                    };
+                    events.into_iter().nth(context.event_ordinal as usize)
+                })
+                != Some(MarketEvent::Book(snapshot.clone()))
+    }) {
+        record_stale(metrics, request, "invalid_target_frame_provenance");
+        return CommitOutcome::Stale;
+    }
     let mut books = books.write();
+
+    let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
     let Some(book) = books.get_mut(&request.asset_id) else {
         record_stale(metrics, request, "asset_retired");
         return CommitOutcome::Stale;
@@ -556,12 +651,29 @@ fn commit_snapshot(
     let succeeded = matches!(result, Ok(ApplyOutcome::Applied { verified: true, .. }))
         && book.sync_state().kind() == SyncStateKind::Synced;
     let state_after = ReferenceBookState::capture(book);
-    books.record_reference_barrier(
+    let standalone = succeeded
+        && received.context.is_some()
+        && pm_orderbook::OrderBook::from_book_snapshot(snapshot).reference_replay_equivalent(book);
+    books.record_reference_ws_mutation(
         &request.asset_id,
-        ReferenceMutationSource::TargetRefresh,
-        state_before,
-        state_after,
-        "isolated_target_refresh_commit",
+        ReferenceTransition {
+            replay_actions: vec![Action::CompleteWsSession],
+            mutation_started_at_ms: _mutation_started_at_ms,
+            source: ReferenceMutationSource::TargetRefresh,
+            disposition: if standalone {
+                ReferenceDisposition::VerifiedRoot
+            } else {
+                ReferenceDisposition::Barrier
+            },
+            connection_generation: Some(request.connection_generation),
+            context: received
+                .context
+                .clone()
+                .map(ReferenceCausalContext::TargetFrameV1),
+            before: state_before,
+            after: state_after,
+            barrier_reason: (!standalone).then(|| "isolated_target_refresh_commit".to_owned()),
+        },
     );
     drop(books);
     drop(connection);

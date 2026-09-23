@@ -1,8 +1,8 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。最后更新：2026-09-09 16:38 UTC。两个原MD均已正常30h轮转，两个原validator仍在排空3个PENDING，未FINAL/SEALED；当前批次失败，正式24h未启动。见HANDOFF和T3.5p；核心proof修复仍未实施，输入见T3.5o。
+> 活文档。当前更新：2026-09-23 UTC。六项审查修复及发布工具已部署VM94f4990；537项Rust/42项工具、真实Redis及源提交CI通过。固定run1790113498083-1358257完成14401.935秒单调四小时观察，但严格终验失败：486轮/11664次检查，1 DRIFT/1 UNRESOLVED、最大连续Dirty4轮，冻结末轮15/24、单次实时catalog16/24内容解决。身份/连续性/SHA与资源检查正常，真实reconciliation为0；heartbeat已删除，不自动重开或部署AWS，不是24h/M1 PASS。见[当前交接](HANDOFF.md)、[T3.5q](tasks/T3.5q-vm-four-hour-canary.md)、[T3.5r](tasks/T3.5r-vm-four-hour-final-assessment.md)。以下旧日期结论保留为历史。
 
-## 0. 当前维护状态（2026-09-08）
+## 0. 历史维护状态（2026-09-08）
 
 2026-09-09新增：[T3.5p](tasks/T3.5p-natural-rollover-closeout.md)核验AWS epoch3 flush/closed→epoch4接管；源版本仍4d1ec60、Redis/dashboard未重启。AWS原validator进入30h软限时排空，2PENDING；VM原validator1PENDING，原MD16:10:08轮转仍待验。尚无FINAL/SEALED整体完成结论。观测只追踪原批次收尾，不能把自然重启或后继run当正式24h起跑。以下20:57核验保留为历史。
 

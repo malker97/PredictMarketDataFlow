@@ -19,13 +19,16 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::cancellation::ProofCancellation;
 use crate::clients::{RedisReadError, RedisViewReaderClient};
 use crate::reconciliation::{
-    preflight_reference_fork, verify_reference_fork, RawIndexRecord, RawPhysicalRecord,
-    RawTargetEvent, ReferenceAssetRead, ReferenceEvidenceDocument, ReferenceEvidenceGate,
-    ReferenceEvidenceScan, ReferenceForkConvergence, ReferenceForkObservation,
-    ReferenceForkPreflightInput, ReferenceForkVerification, ReferenceForkVerificationInput,
-    ReferenceJournalRecord, ReferenceRetiredArchiveIdentity, SequentialScanCoverage,
+    journal_schema_valid, preflight_reference_fork, proof_evidence,
+    verify_reference_fork_cancellable, RawIndexRecord, RawPhysicalRecord, RawTargetEvent,
+    ReferenceAssetRead, ReferenceClosedPrefixArchive, ReferenceClosedPrefixSeal,
+    ReferenceEvidenceDocument, ReferenceEvidenceGate, ReferenceEvidenceScan,
+    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkPreflightInput,
+    ReferenceForkVerification, ReferenceForkVerificationInput, ReferenceJournalRecord,
+    ReferenceLineageDescriptor, ReferenceRetiredArchiveIdentity, SequentialScanCoverage,
     StableRangeWitness,
 };
 
@@ -47,6 +50,15 @@ pub fn retired_reference_evidence_key(
     format!(
         "pm:v2:{{asset:{asset_id}}}:retired-reference-evidence:{producer_instance_id}:{root_causal_seq}"
     )
+}
+
+#[must_use]
+pub fn closed_reference_evidence_key(
+    asset_id: &str,
+    producer_instance_id: &str,
+    root_causal_seq: u64,
+) -> String {
+    format!("pm:v2:{{asset:{asset_id}}}:closed-reference-evidence:{producer_instance_id}:{root_causal_seq}")
 }
 
 /// Redis source-wide seqlock/freshness gate for reference evidence.
@@ -128,7 +140,22 @@ impl ReferenceEvidenceRedisReader for RedisViewReaderClient {
                 Some(json) => {
                     decode_retired_reference_asset_or_invalid(&json, source, producer_instance_id)
                 }
-                None => ReferenceAssetRead::default(),
+                None => {
+                    let key = closed_reference_evidence_key(
+                        asset_id,
+                        producer_instance_id,
+                        root_causal_seq,
+                    );
+                    let closed: Option<String> = self
+                        .query_read(redis::cmd("GET").arg(&key), "GET closed reference prefix")
+                        .await?;
+                    match closed {
+                        Some(json) => decode_closed_reference_asset(&json).unwrap_or_else(|_| {
+                            invalid_retired_reference_asset(&json, source, producer_instance_id)
+                        }),
+                        None => ReferenceAssetRead::default(),
+                    }
+                }
             })
         })
     }
@@ -140,6 +167,7 @@ fn invalid_retired_reference_asset(
     expected_producer_instance_id: &str,
 ) -> ReferenceAssetRead {
     ReferenceAssetRead {
+        closed_prefix: None,
         retired_archive: Some(ReferenceRetiredArchiveIdentity {
             schema_version: 0,
             source: expected_source.to_owned(),
@@ -180,6 +208,60 @@ struct RetiredReferenceEvidenceDocument {
     reference_evidence_json: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosedReferenceEvidenceDocument {
+    schema_version: u8,
+    kind: String,
+    source: String,
+    producer_instance_id: String,
+    asset_id: String,
+    condition_id: String,
+    root_causal_seq: u64,
+    anchor: ClosedMaterializedAnchor,
+    prefix: ReferenceLineageDescriptor,
+    closure: ReferenceJournalRecord,
+    seal: ReferenceClosedPrefixSeal,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosedMaterializedAnchor {
+    top_json: String,
+    snapshot_json: String,
+    reference_evidence_json: String,
+}
+
+fn decode_closed_reference_asset(json: &str) -> Result<ReferenceAssetRead, RedisReadError> {
+    let archive: ClosedReferenceEvidenceDocument = serde_json::from_str(json)
+        .map_err(|error| RedisReadError(format!("closed prefix decode failed: {error}")))?;
+    Ok(ReferenceAssetRead {
+        retired_archive: None,
+        closed_prefix: Some(ReferenceClosedPrefixArchive {
+            schema_version: archive.schema_version,
+            kind: archive.kind,
+            source: archive.source,
+            producer_instance_id: archive.producer_instance_id,
+            asset_id: archive.asset_id,
+            condition_id: archive.condition_id,
+            root_causal_seq: archive.root_causal_seq,
+            prefix: archive.prefix,
+            closure: archive.closure,
+            seal: archive.seal,
+            payload_sha256: format!("{:x}", Sha256::digest(json.as_bytes())),
+        }),
+        top: decode_optional_json(Some(archive.anchor.top_json), "closed prefix anchor top")?,
+        snapshot: decode_optional_json(
+            Some(archive.anchor.snapshot_json),
+            "closed prefix anchor snapshot",
+        )?,
+        evidence: decode_optional_json(
+            Some(archive.anchor.reference_evidence_json),
+            "closed prefix anchor evidence",
+        )?,
+    })
+}
+
 fn decode_retired_reference_asset(
     json: &str,
     _expected_source: &str,
@@ -201,6 +283,7 @@ fn decode_retired_reference_asset(
     // Keep mismatched identity visible to the pure verifier so it becomes a stable fail-closed
     // reason instead of an unstructured Redis transport retry.
     Ok(ReferenceAssetRead {
+        closed_prefix: None,
         retired_archive: Some(identity),
         top: decode_optional_json(Some(archive.top_json), "retired top")?,
         snapshot: decode_optional_json(Some(archive.snapshot_json), "retired snapshot")?,
@@ -294,6 +377,7 @@ pub enum ReferenceForkRuntimeErrorCode {
     FilePrefixChanged,
     ScanTaskFailed,
     ClockInvalid,
+    ShutdownRequested,
 }
 
 impl ReferenceForkRuntimeErrorCode {
@@ -314,6 +398,7 @@ impl ReferenceForkRuntimeErrorCode {
             Self::FilePrefixChanged => "file_prefix_changed",
             Self::ScanTaskFailed => "scan_task_failed",
             Self::ClockInvalid => "clock_invalid",
+            Self::ShutdownRequested => "validator_stopped_before_proof_completed",
         }
     }
 }
@@ -375,14 +460,36 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
     redis: &R,
     request: ReferenceForkProofRequest,
 ) -> ReferenceForkProofAttempt {
-    if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleFirst).await {
+    prove_reference_fork_cancellable(redis, request, &ProofCancellation::default()).await
+}
+
+/// Like `prove_reference_fork`, but joins blocking work after cooperative cancellation.
+pub async fn prove_reference_fork_cancellable<R: ReferenceEvidenceRedisReader + ?Sized>(
+    redis: &R,
+    request: ReferenceForkProofRequest,
+    stop: &ProofCancellation,
+) -> ReferenceForkProofAttempt {
+    if let Err(error) = read_or_stop(
+        stop,
+        ReferenceForkRuntimeStage::RoleFirst,
+        require_primary(redis, ReferenceForkRuntimeStage::RoleFirst),
+    )
+    .await
+    {
         return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(error));
     }
-    let gate_first = match redis.read_reference_gate(&request.source).await {
+    let gate_first = match read_or_stop(stop, ReferenceForkRuntimeStage::GateFirst, async {
+        redis
+            .read_reference_gate(&request.source)
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::GateFirst, e))
+    })
+    .await
+    {
         Ok(gate) => gate,
         Err(error) => {
             return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::GateFirst, error),
+                error,
             ));
         }
     };
@@ -395,19 +502,23 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
         }
     };
     let archive_producer = request.expected_producer_instance_id.as_str();
-    let asset_first = match redis
-        .read_retired_reference_asset(
-            &request.source,
-            archive_producer,
-            request.expected_root_causal_seq,
-            &request.observation.asset_id,
-        )
-        .await
+    let asset_first = match read_or_stop(stop, ReferenceForkRuntimeStage::AssetFirst, async {
+        redis
+            .read_retired_reference_asset(
+                &request.source,
+                archive_producer,
+                request.expected_root_causal_seq,
+                &request.observation.asset_id,
+            )
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::AssetFirst, e))
+    })
+    .await
     {
         Ok(asset) => asset,
         Err(error) => {
             return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::AssetFirst, error),
+                error,
             ));
         }
     };
@@ -426,9 +537,23 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ReferenceForkVerification::unresolved(reason),
         ));
     }
-    let scan_spec = match ScanSpec::from_request(&request, &asset_first) {
-        Ok(spec) => spec,
-        Err(error) => {
+    let scan_request = request.clone();
+    let scan_asset = asset_first.clone();
+    let scan_stop = stop.clone();
+    // Path/manifest acquisition is synchronous too. Always join it; dropping a blocking
+    // JoinHandle does not cancel its underlying work.
+    let scan_spec = match tokio::task::spawn_blocking(move || {
+        ScanSpec::from_request_cancellable(&scan_request, &scan_asset, scan_stop)
+    })
+    .await
+    {
+        Ok(Ok(spec)) => spec,
+        result => {
+            let error = match result {
+                Ok(Err(error)) => error,
+                Err(error) => scan_task_error(error),
+                Ok(Ok(_)) => unreachable!(),
+            };
             return ReferenceForkProofAttempt::before_scan(ReferenceForkProofResult::Unresolved(
                 error,
             ));
@@ -440,27 +565,38 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
 
     // Complete the second half of the seqlock protocol even when the scanner failed. This keeps
     // operational diagnostics explicit and prevents a failed local read from hiding a failover.
-    let asset_second = match redis
-        .read_retired_reference_asset(
-            &request.source,
-            archive_producer,
-            request.expected_root_causal_seq,
-            &request.observation.asset_id,
-        )
-        .await
+    let asset_second = match read_or_stop(stop, ReferenceForkRuntimeStage::AssetSecond, async {
+        redis
+            .read_retired_reference_asset(
+                &request.source,
+                archive_producer,
+                request.expected_root_causal_seq,
+                &request.observation.asset_id,
+            )
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::AssetSecond, e))
+    })
+    .await
     {
         Ok(asset) => asset,
         Err(error) => {
             return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::AssetSecond, error),
+                error,
             ));
         }
     };
-    let gate_second = match redis.read_reference_gate(&request.source).await {
+    let gate_second = match read_or_stop(stop, ReferenceForkRuntimeStage::GateSecond, async {
+        redis
+            .read_reference_gate(&request.source)
+            .await
+            .map_err(|e| redis_runtime_error(ReferenceForkRuntimeStage::GateSecond, e))
+    })
+    .await
+    {
         Ok(gate) => gate,
         Err(error) => {
             return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
-                redis_runtime_error(ReferenceForkRuntimeStage::GateSecond, error),
+                error,
             ));
         }
     };
@@ -472,7 +608,13 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
-    if let Err(error) = require_primary(redis, ReferenceForkRuntimeStage::RoleSecond).await {
+    if let Err(error) = read_or_stop(
+        stop,
+        ReferenceForkRuntimeStage::RoleSecond,
+        require_primary(redis, ReferenceForkRuntimeStage::RoleSecond),
+    )
+    .await
+    {
         return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(error));
     }
 
@@ -493,35 +635,80 @@ pub async fn prove_reference_fork<R: ReferenceEvidenceRedisReader + ?Sized>(
             ));
         }
     };
-    if let Err(error) = recheck_epoch(&lifecycle_paths) {
-        return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(error));
-    }
-    let verified_at_ms = match unix_timestamp_ms() {
-        Ok(verified_at_ms) => verified_at_ms,
-        Err(error) => {
-            return ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Unresolved(
-                error,
-            ));
+    let verify_stop = stop.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        check_stop(&verify_stop, ReferenceForkRuntimeStage::Verification)?;
+        recheck_epoch(&lifecycle_paths)?;
+        let verified_at_ms = unix_timestamp_ms()?;
+        let result = verify_reference_fork_cancellable(
+            &ReferenceForkVerificationInput {
+                source: request.source,
+                expected_producer_instance_id: request.expected_producer_instance_id,
+                expected_root_causal_seq: request.expected_root_causal_seq,
+                gate_first_read_at_ms,
+                gate_second_read_at_ms,
+                verified_at_ms,
+                gate_freshness_ms: request.gate_freshness_ms,
+                gate_first,
+                asset_first,
+                scan,
+                asset_second,
+                gate_second,
+                observation: request.observation,
+                convergence: request.convergence,
+            },
+            &verify_stop,
+        );
+        if matches!(&result, ReferenceForkVerification::Unresolved { reasons }
+            if reasons.contains(&crate::ReconciliationFailureReason::ShutdownRequested))
+        {
+            return Err(shutdown_error(ReferenceForkRuntimeStage::Verification));
         }
-    };
-    ReferenceForkProofAttempt::after_scan(ReferenceForkProofResult::Verification(
-        verify_reference_fork(&ReferenceForkVerificationInput {
-            source: request.source,
-            expected_producer_instance_id: request.expected_producer_instance_id,
-            expected_root_causal_seq: request.expected_root_causal_seq,
-            gate_first_read_at_ms,
-            gate_second_read_at_ms,
-            verified_at_ms,
-            gate_freshness_ms: request.gate_freshness_ms,
-            gate_first,
-            asset_first,
-            scan,
-            asset_second,
-            gate_second,
-            observation: request.observation,
-            convergence: request.convergence,
-        }),
-    ))
+        Ok(result)
+    })
+    .await;
+    ReferenceForkProofAttempt::after_scan(match result {
+        Ok(Ok(result)) => ReferenceForkProofResult::Verification(result),
+        Ok(Err(error)) => ReferenceForkProofResult::Unresolved(error),
+        Err(error) => ReferenceForkProofResult::Unresolved(scan_task_error(error)),
+    })
+}
+
+fn scan_task_error(error: tokio::task::JoinError) -> ReferenceForkRuntimeError {
+    runtime_error(
+        ReferenceForkRuntimeStage::FileScan,
+        ReferenceForkRuntimeErrorCode::ScanTaskFailed,
+        error.to_string(),
+    )
+}
+
+fn shutdown_error(stage: ReferenceForkRuntimeStage) -> ReferenceForkRuntimeError {
+    runtime_error(
+        stage,
+        ReferenceForkRuntimeErrorCode::ShutdownRequested,
+        "explicit validator stop requested; proof acquisition is incomplete",
+    )
+}
+
+fn check_stop(
+    stop: &ProofCancellation,
+    stage: ReferenceForkRuntimeStage,
+) -> Result<(), ReferenceForkRuntimeError> {
+    if stop.is_requested() {
+        Err(shutdown_error(stage))
+    } else {
+        Ok(())
+    }
+}
+
+async fn read_or_stop<T>(
+    stop: &ProofCancellation,
+    stage: ReferenceForkRuntimeStage,
+    read: impl Future<Output = Result<T, ReferenceForkRuntimeError>>,
+) -> Result<T, ReferenceForkRuntimeError> {
+    stop.run(read)
+        .await
+        .unwrap_or_else(|| Err(shutdown_error(stage)))
 }
 
 fn unix_timestamp_ms() -> Result<u64, ReferenceForkRuntimeError> {
@@ -577,6 +764,7 @@ fn runtime_error(
 
 #[derive(Clone, Debug)]
 struct EvidencePaths {
+    stop: ProofCancellation,
     raw_base: PathBuf,
     raw_index: PathBuf,
     journal: PathBuf,
@@ -661,20 +849,23 @@ struct ScanSpec {
     raw_gap_epoch: u64,
     raw_checkpoint: u64,
     journal_checkpoint: u64,
-    root_raw_id: u64,
+    raw_scan_from: u64,
     max_raw_id: u64,
     root_causal_seq: u64,
     tail_causal_seq: u64,
+    retain_target_journal_through: u64,
     asset_id: String,
     condition_id: String,
     max_scan_bytes: u64,
 }
 
 impl ScanSpec {
-    fn from_request(
+    fn from_request_cancellable(
         request: &ReferenceForkProofRequest,
         asset: &ReferenceAssetRead,
+        stop: ProofCancellation,
     ) -> Result<Self, ReferenceForkRuntimeError> {
+        check_stop(&stop, ReferenceForkRuntimeStage::PathValidation)?;
         validate_source(&request.source)?;
         if request.max_scan_bytes == 0 {
             return Err(runtime_error(
@@ -683,22 +874,30 @@ impl ScanSpec {
                 "max_scan_bytes must be greater than zero",
             ));
         }
-        let evidence = asset.evidence.as_ref().ok_or_else(|| {
-            runtime_error(
-                ReferenceForkRuntimeStage::PathValidation,
-                ReferenceForkRuntimeErrorCode::MissingEvidence,
-                "A1 omitted the reference evidence document",
-            )
-        })?;
-        let paths = evidence_paths_for_document(&request.evidence_root, &request.source, evidence)?;
+        let authority = proof_evidence(asset).map_err(|_| missing_lineage())?;
+        let evidence = authority.as_ref();
+        let paths =
+            evidence_paths_for_document(&request.evidence_root, &request.source, evidence, stop)?;
         validate_redis_paths(evidence, &paths)?;
         let lineage = &evidence.lineage;
-        let root_raw_id = lineage.root_raw_record_id.ok_or_else(missing_lineage)?;
+        let raw_start = lineage
+            .replay_dependency
+            .as_ref()
+            .and_then(|v| v.min_raw_record_id)
+            .or(lineage.root_raw_record_id)
+            .ok_or_else(missing_lineage)?;
+        let replay_start = lineage
+            .replay_dependency
+            .as_ref()
+            .map(|v| v.origin_causal_seq)
+            .or(lineage.root_causal_seq)
+            .ok_or_else(missing_lineage)?;
         let max_raw_id = lineage.max_raw_record_id.ok_or_else(missing_lineage)?;
         let root_causal_seq = lineage.root_causal_seq.ok_or_else(missing_lineage)?;
         let tail_causal_seq = lineage.tail_causal_seq.ok_or_else(missing_lineage)?;
-        if root_raw_id == 0
-            || max_raw_id < root_raw_id
+        if raw_start == 0
+            || replay_start == 0
+            || max_raw_id < raw_start
             || root_causal_seq == 0
             || tail_causal_seq < root_causal_seq
             || evidence.journal.raw.persisted_record_id < max_raw_id
@@ -716,10 +915,15 @@ impl ScanSpec {
             raw_gap_epoch: evidence.journal.raw.gap_epoch,
             raw_checkpoint: evidence.journal.raw.persisted_record_id,
             journal_checkpoint: evidence.journal.persisted_causal_seq,
-            root_raw_id,
+            raw_scan_from: raw_start,
             max_raw_id,
-            root_causal_seq,
+            root_causal_seq: replay_start,
             tail_causal_seq,
+            retain_target_journal_through: if asset.closed_prefix.is_some() {
+                evidence.journal.persisted_causal_seq
+            } else {
+                tail_causal_seq
+            },
             asset_id: request.observation.asset_id.clone(),
             condition_id: request.observation.condition_id.clone(),
             max_scan_bytes: request.max_scan_bytes,
@@ -803,6 +1007,7 @@ fn validate_evidence_root(root: &Path) -> Result<(), ReferenceForkRuntimeError> 
 
 fn legacy_evidence_paths(root: &Path, source: &str) -> EvidencePaths {
     EvidencePaths {
+        stop: ProofCancellation::default(),
         raw_base: root.join(format!("{source}.jsonl")),
         raw_index: root.join(format!("{source}.jsonl.index.jsonl")),
         journal: root.join(format!("{source}.reference-journal-v1.jsonl")),
@@ -860,23 +1065,43 @@ fn evidence_paths_for_document(
     root: &Path,
     source: &str,
     evidence: &ReferenceEvidenceDocument,
+    stop: ProofCancellation,
 ) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
-    evidence_paths_for_hint(
+    evidence_paths_for_hint_cancellable(
         root,
         source,
         &evidence.producer_instance_id,
         &evidence.journal.raw.base_path,
+        stop,
     )
 }
 
+#[cfg(test)]
 fn evidence_paths_for_hint(
     root: &Path,
     source: &str,
     run_id: &str,
     raw_path: &Path,
 ) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
+    evidence_paths_for_hint_cancellable(
+        root,
+        source,
+        run_id,
+        raw_path,
+        ProofCancellation::default(),
+    )
+}
+
+fn evidence_paths_for_hint_cancellable(
+    root: &Path,
+    source: &str,
+    run_id: &str,
+    raw_path: &Path,
+    stop: ProofCancellation,
+) -> Result<EvidencePaths, ReferenceForkRuntimeError> {
     validate_evidence_root(root)?;
-    let legacy = legacy_evidence_paths(root, source);
+    let mut legacy = legacy_evidence_paths(root, source);
+    legacy.stop = stop.clone();
     if raw_path == legacy.raw_base {
         return Ok(legacy);
     }
@@ -931,6 +1156,7 @@ fn evidence_paths_for_hint(
     let source_root = root.join(".pm-recording-v1").join(source);
     let epoch_dir = source_root.join("epochs").join(directory_name);
     let mut paths = EvidencePaths {
+        stop: stop.clone(),
         raw_base: epoch_dir.join(format!("{source}.jsonl")),
         raw_index: epoch_dir.join(format!("{source}.jsonl.index.jsonl")),
         journal: epoch_dir.join(format!("{source}.reference-journal-v1.jsonl")),
@@ -951,7 +1177,7 @@ fn evidence_paths_for_hint(
     let start_path = source_root
         .join("manifests")
         .join(format!("epoch-{epoch:020}.started.json"));
-    let (bytes, start_file) = read_path_validated_file(&start_path, &source_root)?;
+    let (bytes, start_file) = read_path_validated_file(&start_path, &source_root, &stop)?;
     let start_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let start_metadata = start_file
         .metadata()
@@ -984,7 +1210,7 @@ fn evidence_paths_for_hint(
     let mut closed_identity = None;
     match std::fs::symlink_metadata(&close_path) {
         Ok(_) => {
-            let (bytes, close_file) = read_path_validated_file(&close_path, &source_root)?;
+            let (bytes, close_file) = read_path_validated_file(&close_path, &source_root, &stop)?;
             closed_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
             let metadata = close_file
                 .metadata()
@@ -1025,8 +1251,10 @@ fn evidence_paths_for_hint(
 }
 
 fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError> {
+    check_stop(&paths.stop, ReferenceForkRuntimeStage::PathValidation)?;
     if let Some(files) = &paths.closed_files {
         for (path, expected) in files {
+            check_stop(&paths.stop, ReferenceForkRuntimeStage::PathValidation)?;
             let (_, metadata) = open_evidence_file(path)?;
             expected.fingerprint.check(&metadata, path)?;
         }
@@ -1040,7 +1268,7 @@ fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError>
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| recording_error(&epoch.start_path, "epoch manifest root was absent"))?;
-    let (bytes, lease) = read_path_validated_file(&epoch.start_path, root)?;
+    let (bytes, lease) = read_path_validated_file(&epoch.start_path, root, &paths.stop)?;
     let metadata = lease
         .metadata()
         .map_err(|error| file_error(&epoch.start_path, error))?;
@@ -1062,7 +1290,7 @@ fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError>
         std::fs::symlink_metadata(&epoch.close_path),
     ) {
         (Some(expected), Ok(_)) => {
-            let (bytes, file) = read_path_validated_file(&epoch.close_path, root)?;
+            let (bytes, file) = read_path_validated_file(&epoch.close_path, root, &paths.stop)?;
             let metadata = file
                 .metadata()
                 .map_err(|e| file_error(&epoch.close_path, e))?;
@@ -1084,6 +1312,7 @@ fn recheck_epoch(paths: &EvidencePaths) -> Result<(), ReferenceForkRuntimeError>
 fn read_path_validated_file(
     path: &Path,
     root: &Path,
+    stop: &ProofCancellation,
 ) -> Result<(Vec<u8>, File), ReferenceForkRuntimeError> {
     validate_evidence_file(path, root)?;
     let path_before = std::fs::symlink_metadata(path).map_err(|error| {
@@ -1103,9 +1332,17 @@ fn read_path_validated_file(
         ));
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|error| {
-        path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
-    })?;
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        check_stop(stop, ReferenceForkRuntimeStage::PathValidation)?;
+        let count = file.read(&mut chunk).map_err(|error| {
+            path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
+        })?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
     let path_after = std::fs::symlink_metadata(path).map_err(|error| {
         path_runtime_error(ReferenceForkRuntimeErrorCode::FileRead, path, error)
     })?;
@@ -1152,6 +1389,7 @@ fn validate_closed_epoch_manifest(
     let mut saw_index = false;
     let mut saw_journal = false;
     for file in &closed.files {
+        check_stop(&paths.stop, ReferenceForkRuntimeStage::PathValidation)?;
         if !valid_sha256(&file.sha256) || !safe_relative_file_name(&file.relative_path) {
             return Err(invalid_closed_manifest(
                 "epoch close manifest contained an invalid file binding",
@@ -1413,6 +1651,7 @@ fn path_runtime_error(
 
 #[derive(Debug)]
 struct ScanBudget {
+    stop: ProofCancellation,
     remaining: u64,
     acquisition_bytes: u64,
     stability_bytes: u64,
@@ -1420,8 +1659,9 @@ struct ScanBudget {
 }
 
 impl ScanBudget {
-    const fn new(limit: u64) -> Self {
+    fn new(limit: u64) -> Self {
         Self {
+            stop: ProofCancellation::default(),
             remaining: limit,
             acquisition_bytes: 0,
             stability_bytes: 0,
@@ -1430,6 +1670,7 @@ impl ScanBudget {
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), ReferenceForkRuntimeError> {
+        check_stop(&self.stop, ReferenceForkRuntimeStage::FileScan)?;
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         if bytes > self.remaining {
             return Err(runtime_error(
@@ -1500,6 +1741,7 @@ impl ClosedFileScan {
     ) -> Result<(), ReferenceForkRuntimeError> {
         self.expected.fingerprint.check(opened_before, path)?;
         loop {
+            budget.charge(0)?;
             let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
             if available.is_empty() {
                 break;
@@ -1583,13 +1825,23 @@ fn scan_reference_evidence(
 }
 
 fn scan_reference_evidence_measured(
-    spec: ScanSpec,
+    mut spec: ScanSpec,
 ) -> Result<(ReferenceEvidenceScan, ScanBudget), ReferenceForkRuntimeError> {
     recheck_epoch(&spec.paths)?;
     validate_evidence_file(&spec.paths.raw_index, &spec.evidence_root())?;
     validate_evidence_file(&spec.paths.journal, &spec.evidence_root())?;
     let mut budget = ScanBudget::new(spec.max_scan_bytes);
+    budget.stop = spec.paths.stop.clone();
+    budget.charge(0)?;
     let journal = scan_journal(&spec, &mut budget)?;
+    if spec.retain_target_journal_through > spec.tail_causal_seq {
+        spec.raw_scan_from = journal
+            .referenced_raw_ids
+            .first()
+            .copied()
+            .unwrap_or(spec.raw_scan_from)
+            .min(spec.raw_scan_from);
+    }
     let index_and_raw = scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
 
     budget.stability = true;
@@ -1611,7 +1863,7 @@ fn scan_reference_evidence_measured(
                 schema_version: EVIDENCE_SCHEMA_VERSION,
                 run_id: spec.run_id.clone(),
                 scanned_from: if spec.paths.epoch.is_some() {
-                    spec.root_raw_id
+                    spec.raw_scan_from
                 } else {
                     1
                 },
@@ -1703,7 +1955,7 @@ fn scan_index_and_raw(
     let managed = spec.paths.epoch.is_some();
     let seek = managed && spec.paths.closed_files.is_none();
     let start_offset = if seek {
-        seek_exact_root(&mut reader, budget, path, spec.root_raw_id, |line| {
+        seek_exact_root(&mut reader, budget, path, spec.raw_scan_from, |line| {
             let record: RawIndexRecord = decode_json_line(line, path)?;
             if record.schema_version != EVIDENCE_SCHEMA_VERSION || record.run_id != spec.run_id {
                 return Err(sequence_error(path, "seek probe schema/run mismatch"));
@@ -1716,7 +1968,7 @@ fn scan_index_and_raw(
     let mut range_start = (!managed || seek).then_some(start_offset);
     let mut bytes = start_offset;
     let mut physical_lines = 0_u64;
-    let mut expected = if seek { spec.root_raw_id } else { 1 };
+    let mut expected = if seek { spec.raw_scan_from } else { 1 };
     let mut found_run = false;
     let mut previous_location = None;
     let mut current_segment = None::<RawSegmentScanner>;
@@ -1757,7 +2009,7 @@ fn scan_index_and_raw(
             continue;
         }
         found_run = true;
-        if managed && record.raw_record_id >= spec.root_raw_id {
+        if managed && record.raw_record_id >= spec.raw_scan_from {
             range_start.get_or_insert(line_start);
             physical_lines += 1;
             hasher.update(&line);
@@ -1772,7 +2024,7 @@ fn scan_index_and_raw(
                 "raw physical mappings were not increasing",
             ));
         }
-        if managed && record.raw_record_id > spec.root_raw_id {
+        if managed && record.raw_record_id > spec.raw_scan_from {
             if let Some((segment, line)) = previous_location {
                 if !(record.segment == segment && line.checked_add(1) == Some(record.line)
                     || segment.checked_add(1) == Some(record.segment) && record.line == 1)
@@ -1792,7 +2044,7 @@ fn scan_index_and_raw(
         // materialized tail. A target WS frame can be durably recorded before its causal journal
         // entry or live apply; silently stopping at max_raw_id would wrongly treat that frame as
         // nonexistent and could reconcile an incomplete lineage.
-        if raw_record_id >= spec.root_raw_id && raw_record_id <= spec.raw_checkpoint {
+        if raw_record_id >= spec.raw_scan_from && raw_record_id <= spec.raw_checkpoint {
             if record.gap_epoch != spec.raw_gap_epoch {
                 return Err(sequence_error(
                     path,
@@ -1813,7 +2065,7 @@ fn scan_index_and_raw(
                 .as_mut()
                 .expect("raw scanner was initialized for current mapping");
             let (exact_json, events) = scanner.read_mapping(spec, &record, budget)?;
-            let retain = raw_record_id == spec.root_raw_id
+            let retain = raw_record_id == spec.raw_scan_from
                 || raw_record_id == spec.max_raw_id
                 || referenced_raw_ids.contains(&raw_record_id)
                 || !events.is_empty();
@@ -1877,7 +2129,7 @@ fn scan_journal(
     let start_offset = if seek {
         seek_exact_root(&mut reader, budget, path, spec.root_causal_seq, |line| {
             let record: ReferenceJournalRecord = decode_json_line(line, path)?;
-            if record.schema_version != EVIDENCE_SCHEMA_VERSION || record.run_id != spec.run_id {
+            if !journal_schema_valid(&record) || record.run_id != spec.run_id {
                 return Err(sequence_error(path, "seek probe schema/run mismatch"));
             }
             Ok(record.causal_seq)
@@ -1890,7 +2142,8 @@ fn scan_journal(
     let mut physical_lines = 0_u64;
     let mut expected = if seek { spec.root_causal_seq } else { 1 };
     let mut found_run = false;
-    let mut retained = Vec::new();
+    let mut retained: Vec<ReferenceJournalRecord> = Vec::new();
+    let mut first_after_tail_seen = false;
     let mut referenced_raw_ids = BTreeSet::new();
     loop {
         let line = read_line(&mut reader, budget, path)?;
@@ -1910,7 +2163,7 @@ fn scan_journal(
             scan.update(path, &line)?;
         }
         let record: ReferenceJournalRecord = decode_json_line(&line, path)?;
-        if record.schema_version != EVIDENCE_SCHEMA_VERSION {
+        if !journal_schema_valid(&record) {
             return Err(recording_error(path, "unsupported journal schema"));
         }
         if record.run_id != spec.run_id {
@@ -1937,12 +2190,35 @@ fn scan_journal(
         expected = expected.saturating_add(1);
         let causal_seq = record.causal_seq;
         let done = causal_seq == spec.journal_checkpoint;
+        if spec.retain_target_journal_through == spec.tail_causal_seq
+            && record.asset_id == spec.asset_id
+            && causal_seq > spec.tail_causal_seq
+            && !first_after_tail_seen
+        {
+            first_after_tail_seen = true;
+            if record.condition_id != spec.condition_id
+                || record.source
+                    != crate::reconciliation::ReferenceMutationSource::SubscriptionChange
+                || record.disposition != crate::reconciliation::ReferenceDisposition::Barrier
+                || record.barrier_reason.as_deref() != Some("asset_retired")
+                || !retained.last().is_some_and(|tail| {
+                    tail.causal_seq == spec.tail_causal_seq && tail.after == record.before
+                })
+            {
+                return Err(sequence_error(
+                    path,
+                    "retired archive hides a non-retirement root closure",
+                ));
+            }
+        }
         if record.asset_id == spec.asset_id
             && record.causal_seq >= spec.root_causal_seq
-            && record.causal_seq <= spec.tail_causal_seq
+            && record.causal_seq <= spec.retain_target_journal_through
         {
             if let Some(context) = &record.context {
-                referenced_raw_ids.insert(context_raw_id(context));
+                if let Some(id) = context_raw_id(context) {
+                    referenced_raw_ids.insert(id);
+                }
             }
             retained.push(record);
         }
@@ -1978,10 +2254,11 @@ fn scan_journal(
     })
 }
 
-fn context_raw_id(context: &crate::ReferenceCausalContext) -> u64 {
+fn context_raw_id(context: &crate::ReferenceCausalContext) -> Option<u64> {
     match context {
-        crate::ReferenceCausalContext::Ws(context) => context.raw.raw_record_id,
-        crate::ReferenceCausalContext::Rest(context) => context.raw.raw_record_id,
+        crate::ReferenceCausalContext::Ws(context) => Some(context.raw.raw_record_id),
+        crate::ReferenceCausalContext::Rest(context) => Some(context.raw.raw_record_id),
+        crate::ReferenceCausalContext::TargetFrameV1(_) => None,
     }
 }
 
@@ -2091,6 +2368,7 @@ impl RawSegmentScanner {
             let frame: MarketEventFrame = serde_json::from_value(recording.payload)
                 .map_err(|error| recording_error(&self.path, error.to_string()))?;
             for (ordinal, event) in frame_events(&frame).into_iter().enumerate() {
+                budget.charge(0)?;
                 if event_requires_target_journal(event, &spec.asset_id, &spec.condition_id) {
                     events.push(RawTargetEvent {
                         raw_record_id: mapping.raw_record_id,
@@ -2107,6 +2385,7 @@ impl RawSegmentScanner {
         budget: &mut ScanBudget,
         must_end_at_eof: bool,
     ) -> Result<(u64, RangeCapture), ReferenceForkRuntimeError> {
+        budget.charge(0)?;
         if must_end_at_eof
             && !self
                 .reader
@@ -2197,6 +2476,7 @@ fn read_line(
 ) -> Result<Vec<u8>, ReferenceForkRuntimeError> {
     let mut line = Vec::new();
     loop {
+        budget.charge(0)?;
         let available = reader.fill_buf().map_err(|error| file_error(path, error))?;
         if available.is_empty() {
             break;
@@ -2241,6 +2521,7 @@ fn seek_exact_root(
         if middle > 0 {
             // Consume the partial record (or its preceding newline), charging every probe byte.
             loop {
+                budget.charge(0)?;
                 let available = reader.fill_buf().map_err(|e| file_error(path, e))?;
                 if available.is_empty() {
                     return Err(recording_error(path, "unterminated seek probe"));
@@ -2377,6 +2658,7 @@ fn stabilize_range(
     let mut records = 0_u64;
     let mut last_byte = None;
     loop {
+        budget.charge(0)?;
         let read = take
             .read(&mut buffer)
             .map_err(|error| file_error(&capture.path, error))?;
@@ -2765,6 +3047,8 @@ mod tests {
                 ingress_seq: 1,
             },
             lineage: crate::ReferenceLineageDescriptor {
+                replay_dependency: None,
+                root_input: None,
                 status: crate::ReferenceLineageStatus::Complete,
                 lineage_truncated: false,
                 run_id: RUN_ID.to_owned(),
@@ -2798,6 +3082,7 @@ mod tests {
             },
         };
         let asset = ReferenceAssetRead {
+            closed_prefix: None,
             retired_archive: Some(ReferenceRetiredArchiveIdentity {
                 schema_version: EVIDENCE_SCHEMA_VERSION,
                 source: SOURCE.to_owned(),
@@ -2906,6 +3191,77 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_joins_scan_after_acquisition_and_before_stability() {
+        for closed in [false, true] {
+            for phase in ["index", "stability"] {
+                let fixture = Fixture::managed(17, closed);
+                let spec = fixture.spec(1024 * 1024);
+                let stop = spec.paths.stop.clone();
+                let (entered, ready) = tokio::sync::oneshot::channel();
+                let (release, hold) = std::sync::mpsc::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    let mut budget = ScanBudget::new(spec.max_scan_bytes);
+                    budget.stop = spec.paths.stop.clone();
+                    let journal = scan_journal(&spec, &mut budget)?;
+                    assert!(budget.acquisition_bytes > 0);
+                    if phase == "index" {
+                        entered.send(()).unwrap();
+                        hold.recv().unwrap();
+                        scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
+                    } else {
+                        let scan =
+                            scan_index_and_raw(&spec, &journal.referenced_raw_ids, &mut budget)?;
+                        entered.send(()).unwrap();
+                        hold.recv().unwrap();
+                        budget.stability = true;
+                        stabilize_range(scan.index_prefix, &mut budget)?;
+                    }
+                    Ok::<(), ReferenceForkRuntimeError>(())
+                });
+                ready.await.unwrap();
+                stop.request_stop();
+                release.send(()).unwrap();
+                let result = tokio::time::timeout(std::time::Duration::from_secs(3), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    result.unwrap_err().code,
+                    ReferenceForkRuntimeErrorCode::ShutdownRequested
+                );
+                // The joined task has released all file handles before the fixture is removed.
+                drop(fixture);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_stop_cancels_manifest_and_closed_hash_reads() {
+        let fixture = Fixture::managed(17, true);
+        let spec = fixture.spec(1024 * 1024);
+        let mut budget = ScanBudget::new(spec.max_scan_bytes);
+        budget.stop = spec.paths.stop.clone();
+        let journal = scan_journal(&spec, &mut budget).unwrap();
+        spec.paths.stop.request_stop();
+        assert_eq!(
+            recheck_epoch(&spec.paths).unwrap_err().code,
+            ReferenceForkRuntimeErrorCode::ShutdownRequested
+        );
+        assert_eq!(
+            read_path_validated_file(&spec.paths.journal, &spec.evidence_root(), &spec.paths.stop)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::ShutdownRequested
+        );
+        assert_eq!(
+            stabilize_range(journal.prefix, &mut budget)
+                .unwrap_err()
+                .code,
+            ReferenceForkRuntimeErrorCode::ShutdownRequested
+        );
     }
 
     #[test]
@@ -3291,10 +3647,12 @@ mod tests {
                 raw_gap_epoch: 0,
                 raw_checkpoint: root_id,
                 journal_checkpoint: root_id,
-                root_raw_id: root_id,
+
+                raw_scan_from: root_id,
                 max_raw_id: root_id,
                 root_causal_seq: root_id,
                 tail_causal_seq: root_id,
+                retain_target_journal_through: root_id,
                 asset_id: ASSET.to_owned(),
                 condition_id: CONDITION.to_owned(),
                 max_scan_bytes: u64::MAX,
@@ -3916,6 +4274,9 @@ mod tests {
                 recovery_revision: 1,
             };
             let journal = ReferenceJournalRecord {
+                replay_actions: None,
+                bootstrap_origin: None,
+                mutation_started_at_ms: None,
                 schema_version: EVIDENCE_SCHEMA_VERSION,
                 run_id: RUN_ID.to_owned(),
                 causal_seq: 1,
@@ -4112,10 +4473,12 @@ mod tests {
                 raw_gap_epoch: 0,
                 raw_checkpoint: self.raw_checkpoint,
                 journal_checkpoint: self.root_id,
-                root_raw_id: self.root_id,
+
+                raw_scan_from: self.root_id,
                 max_raw_id: self.root_id,
                 root_causal_seq: self.root_id,
                 tail_causal_seq: self.root_id,
+                retain_target_journal_through: self.root_id,
                 asset_id: ASSET.to_owned(),
                 condition_id: CONDITION.to_owned(),
                 max_scan_bytes,

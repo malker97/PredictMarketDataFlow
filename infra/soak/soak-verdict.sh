@@ -171,42 +171,47 @@ def reference_evidence_ranges(path):
     evidence_prefixes = {}
     try:
         with open(path, "r", encoding="utf-8") as source:
-            records = [json.loads(line) for line in source if line.strip()]
+            for line in source:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict) or record.get("status") != "RECONCILED":
+                    continue
+                proof = record.get("proof")
+                manifest = proof.get("evidence_manifest") if isinstance(proof, dict) else None
+                asset = manifest.get("asset_first") if isinstance(manifest, dict) else None
+                evidence = asset.get("evidence") if isinstance(asset, dict) else None
+                closed = asset.get("closed_prefix") if isinstance(asset, dict) else None
+                seal = closed.get("seal") if isinstance(closed, dict) else None
+                journal = (seal.get("journal") if isinstance(seal, dict)
+                           else evidence.get("journal") if isinstance(evidence, dict) else None)
+                raw = journal.get("raw") if isinstance(journal, dict) else None
+                if not isinstance(raw, dict):
+                    continue
+                raw_base = raw.get("base_path")
+                raw_index = raw.get("index_path")
+                journal_path = journal.get("path")
+                for evidence_path, witness in (
+                    (raw_index, manifest.get("raw_index_range")),
+                    (journal_path, manifest.get("journal_range")),
+                ):
+                    if isinstance(evidence_path, str) and os.path.isabs(evidence_path):
+                        witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
+                        evidence_prefixes[(evidence_path, witness_json)] = (witness, False)
+                segments = manifest.get("raw_segment_ranges")
+                if isinstance(raw_base, str) and isinstance(segments, dict):
+                    for segment_key, witness in segments.items():
+                        if not isinstance(segment_key, str) or not segment_key.isdigit():
+                            continue
+                        segment = int(segment_key)
+                        evidence_path = (
+                            raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
+                        )
+                        witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
+                        last_segment = max(int(key) for key in segments if isinstance(key, str) and key.isdigit())
+                        evidence_prefixes[(evidence_path, witness_json)] = (witness, segment != last_segment)
     except (OSError, UnicodeError, TypeError, ValueError):
         return []
-    for record in records:
-        if not isinstance(record, dict) or record.get("status") != "RECONCILED":
-            continue
-        proof = record.get("proof")
-        manifest = proof.get("evidence_manifest") if isinstance(proof, dict) else None
-        asset = manifest.get("asset_first") if isinstance(manifest, dict) else None
-        evidence = asset.get("evidence") if isinstance(asset, dict) else None
-        journal = evidence.get("journal") if isinstance(evidence, dict) else None
-        raw = journal.get("raw") if isinstance(journal, dict) else None
-        if not isinstance(raw, dict):
-            continue
-        raw_base = raw.get("base_path")
-        raw_index = raw.get("index_path")
-        journal_path = journal.get("path")
-        for evidence_path, witness in (
-            (raw_index, manifest.get("raw_index_range")),
-            (journal_path, manifest.get("journal_range")),
-        ):
-            if isinstance(evidence_path, str) and os.path.isabs(evidence_path):
-                witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
-                evidence_prefixes[(evidence_path, witness_json)] = (witness, False)
-        segments = manifest.get("raw_segment_ranges")
-        if isinstance(raw_base, str) and isinstance(segments, dict):
-            for segment_key, witness in segments.items():
-                if not isinstance(segment_key, str) or not segment_key.isdigit():
-                    continue
-                segment = int(segment_key)
-                evidence_path = (
-                    raw_base if segment == 0 else f"{raw_base}.{segment:06d}"
-                )
-                witness_json = json.dumps(witness, sort_keys=True, separators=(",", ":"))
-                last_segment = max(int(key) for key in segments if isinstance(key, str) and key.isdigit())
-                evidence_prefixes[(evidence_path, witness_json)] = (witness, segment != last_segment)
     return [
         (evidence_path, witness_json, *evidence_prefixes[(evidence_path, witness_json)])
         for evidence_path, witness_json in sorted(evidence_prefixes)
@@ -515,9 +520,13 @@ malformed_record_count = 0
 read_failed = False
 validation_snapshot_stable = False
 snapshot_size_bytes = 0
-window_validations = []
+valid_validation_count = 0
+sequence_contiguous = True
+max_validation_round = 0
+latest_round_validations = []
+retirement_validations = []
+validation_by_event_id = {}
 window_round_catalogs = {}
-window_sequences = []
 reference_snapshot_stable = False
 reference_snapshot_size_bytes = 0
 reference_read_failed = False
@@ -923,6 +932,190 @@ def reference_state_valid(state, timestamp, expected_hash, incarnation, revision
     )
 
 
+def recovery_input_before_observations(seq, received_us, candidate, proof):
+    return ((seq > proof["candidate_causal_seq"] or received_us <= candidate["inspection"]["outcome"]["checked_at_ms"] * 1000 + 999)
+            and (seq > proof["convergence_causal_seq"] or received_us <= proof["convergence_checked_at_ms"] * 1000 + 999))
+
+
+def recorded_price_valid(value):
+    if not isinstance(value, str) or not value or value.strip() != value:
+        return False
+    parts = value.split(".")
+    if len(parts) > 2 or (len(parts) == 2 and (not parts[1] or len(parts[1]) > 6)):
+        return False
+    integer, fraction = parts[0], parts[1] if len(parts) == 2 else ""
+    if not integer and not fraction or any(part and (not part.isascii() or not part.isdigit()) for part in parts):
+        return False
+    integer = integer.lstrip("0") or "0"
+    return len(integer) == 1 and int(integer) * 1000000 + int((fraction or "0").ljust(6, "0")) <= 1000000
+
+
+def recorded_dirty_reason_valid(reason):
+    if isinstance(reason, str):
+        return reason in {"Disconnected", "ExternalMark", "MissingHash"}
+    fields = {
+        "HashMismatch": {"expected", "actual"}, "StaleEvent": {"current_timestamp", "event_timestamp"},
+        "SnapshotRollback": {"current_timestamp", "snapshot_timestamp"},
+        "PersistentRestMismatch": {"local_timestamp", "local_hash", "rest_timestamp", "rest_hash"},
+        "HashUnavailable": {"detail"}, "ConflictingHashes": {"first", "second"},
+        "ResyncBufferOverflow": {"capacity", "observed_timestamp"},
+        "AmbiguousResyncCutoff": {"snapshot_timestamp", "snapshot_hash"},
+        "UncoveredResyncTickSize": {"fence_timestamp", "expected", "snapshot_timestamp", "snapshot"},
+    }
+    if not isinstance(reason, dict) or len(reason) != 1:
+        return False
+    name, value = next(iter(reason.items()))
+    if name not in fields or not isinstance(value, dict) or set(value) != fields[name]:
+        return False
+    for key, item in value.items():
+        if name == "ResyncBufferOverflow" and key == "capacity":
+            if not closed_uint(item):
+                return False
+        elif name == "UncoveredResyncTickSize" and key in {"expected", "snapshot"}:
+            if not recorded_price_valid(item):
+                return False
+        elif not isinstance(item, str):
+            return False
+    return True
+
+
+def recovery_action_record_valid(row):
+    actions = row.get("replay_actions")
+    if (type(row.get("schema_version")) is not int or row["schema_version"] != 3
+            or not closed_uint(row.get("mutation_started_at_ms"), 1)
+            or not isinstance(actions, list) or not actions or len(actions) > 4
+            or (row.get("bootstrap_origin") is not None and not closed_uint(row["bootstrap_origin"], 1, row["causal_seq"] - 1))):
+        return False
+    allowed = {
+        "asset_genesis": {"pristine_empty"}, "ws_book": {"apply_book", "complete_resync", "complete_ws_session", "invalidate_replay", "mark_dirty"},
+        "ws_price_change": {"price_change"}, "ws_tick_size": {"tick_size"}, "ws_last_trade_price": {"last_trade"},
+        "ws_quiet_finalize": {"finalize"}, "target_refresh": {"complete_ws_session"},
+        "rest_resync": {"complete_resync", "begin_resync", "mark_dirty", "noop"},
+        "rest_audit_recovery": {"mark_dirty_preserving_floor"},
+        "subscription_change": {"mark_dirty", "noop"},
+        "ws_continuity_barrier": {"invalidate_replay", "invalidate_replay_for_new_fault", "transport_disconnected", "mark_dirty_preserving_floor", "noop"},
+    }
+    for action in actions:
+        if not isinstance(action, dict) or action.get("kind") not in allowed.get(row.get("source"), set()):
+            return False
+        kind = action["kind"]
+        fields = {"kind", "epoch"} if kind == "begin_resync" else {"kind", "reason"} if kind in ("mark_dirty", "mark_dirty_preserving_floor") else {"kind"}
+        if (set(action) != fields or (kind == "begin_resync" and not isinstance(action["epoch"], str))
+                or kind in ("mark_dirty", "mark_dirty_preserving_floor") and not recorded_dirty_reason_valid(action["reason"])):
+            return False
+        before_kind = row.get("before", {}).get("sync_state", {}).get("kind")
+        after_kind = row.get("after", {}).get("sync_state", {}).get("kind")
+        if kind == "noop" and not strict_json_equal(row.get("before"), row.get("after")):
+            return False
+        if kind == "apply_book" and before_kind not in ("synced", "pending") and not (row.get("disposition") == "rejected" and strict_json_equal(row.get("before"), row.get("after"))):
+            return False
+        if kind == "begin_resync" and before_kind != "dirty":
+            return False
+        if kind == "complete_resync" and before_kind != "resyncing":
+            return False
+        if kind == "complete_ws_session" and before_kind not in ("dirty", "resyncing"):
+            return False
+        if kind == "finalize" and before_kind != "pending" and not strict_json_equal(row.get("before"), row.get("after")):
+            return False
+    if row.get("disposition") == "verified_root":
+        root_actions = {"ws_book": {"apply_book", "complete_resync", "complete_ws_session"}, "rest_resync": {"complete_resync"}, "target_refresh": {"complete_ws_session"}, "ws_quiet_finalize": {"finalize"}}
+        if len(actions) != 1 or actions[0]["kind"] not in root_actions.get(row.get("source"), set()) or after_kind != "synced":
+            return False
+    return True
+
+
+def target_journal_context_valid(row, candidate):
+    try:
+        context = row["context"]
+        v = context["value"]
+        if (context["kind"] != "target_frame_v1" or row.get("source") != "target_refresh"
+                or row.get("schema_version") != 3
+                or set(v) != {"attempt_id", "connection_generation", "recv_ts_us", "frame_ordinal", "event_ordinal", "frame_text"}
+                or not closed_uint(v["attempt_id"], 1) or not closed_uint(v["connection_generation"])
+                or not closed_uint(v["recv_ts_us"], 1) or not closed_uint(v["frame_ordinal"], 1, 64)
+                or not closed_uint(v["event_ordinal"], 0, 2**32-1)
+                or v["connection_generation"] != row.get("connection_generation")
+                or not isinstance(v["frame_text"], str) or len(v["frame_text"].encode()) > 1024 * 1024
+                or v["recv_ts_us"] > (row["mutation_started_at_ms"] + 1) * 1000):
+            return False
+        frame = json.loads(v["frame_text"], object_pairs_hook=unique_object)
+        events = frame if isinstance(frame, list) else [frame]
+        event = events[v["event_ordinal"]]
+        if all(event.get(field) is not None for field in ("min_order_size", "tick_size", "neg_risk", "last_trade_price")) and row["after"]["sync_state"]["kind"] == "synced":
+            complete_input = dict(event)
+            for side in ("bids", "asks"):
+                complete_input[side] = [{"price": level["price"], "size": level["size"]} for level in event[side]]
+            if orderbook_summary_hash(complete_input) != event.get("hash"):
+                return False
+        return (isinstance(event, dict) and event.get("event_type") == "book"
+                and event.get("asset_id") == candidate["asset_id"] and event.get("market") == candidate["condition_id"]
+                and (row["after"]["sync_state"]["kind"] != "synced" or event.get("hash") == row["after"]["last_verified_hash"]))
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+        return False
+
+
+def recovery_root_witness_valid(candidate, proof):
+    try:
+        m = proof["evidence_manifest"]
+        witness = m["recovery_root"]
+        a = m["asset_first"]
+        lineage = a["closed_prefix"]["prefix"] if a.get("closed_prefix") else a["evidence"]["lineage"]
+        dep, root_input = lineage["replay_dependency"], lineage["root_input"]
+        origin, commit = witness["origin_record"], witness["commit_record"]
+        if (set(witness) != {"origin_record", "commit_record", "commit_book"} or set(dep) != {"origin_causal_seq", "min_raw_record_id"}
+                or not closed_uint(dep["origin_causal_seq"], 1, proof["root_causal_seq"])
+                or not closed_uint(dep["min_raw_record_id"], 1, proof["max_raw_record_id"])
+                or origin["causal_seq"] != dep["origin_causal_seq"] or commit["causal_seq"] != proof["root_causal_seq"]
+                or not recovery_action_record_valid(commit) or commit["disposition"] != "verified_root"
+                or not strict_json_equal(commit["after"], lineage["root_state"])
+                or commit.get("bootstrap_origin") != (origin["causal_seq"] if origin["causal_seq"] < commit["causal_seq"] else None)
+                or origin.get("bootstrap_origin") is not None
+                or any(r["run_id"] != proof["producer_instance_id"] or r["asset_id"] != candidate["asset_id"] or r["condition_id"] != candidate["condition_id"] for r in (origin, commit))
+                or m["journal_scanned_from"] > dep["origin_causal_seq"] or m["raw_index_scanned_from"] > dep["min_raw_record_id"]):
+            return False
+        if origin["source"] == "asset_genesis":
+            if (not recovery_action_record_valid(origin) or origin["disposition"] != "bootstrap_origin"
+                    or origin.get("context") is not None or origin["replay_actions"] != [{"kind": "pristine_empty"}]
+                    or not strict_json_equal(origin["before"], origin["after"]) or origin["causal_seq"] == commit["causal_seq"]
+                    or not strict_json_equal(origin["after"], {"sync_state": {"kind": "resyncing", "epoch": ""}, "timestamp": None,
+                        "calculated_hash": None, "last_verified_hash": None, "recovery_incarnation": 1, "recovery_revision": 0})):
+                return False
+        elif origin["disposition"] != "verified_root":
+            return False
+        complete = witness["commit_book"]
+        if (not isinstance(complete, dict) or complete.get("asset_id") != candidate["asset_id"] or complete.get("market") != candidate["condition_id"]
+                or complete.get("timestamp") != commit["after"]["timestamp"] or complete.get("hash") != commit["after"]["last_verified_hash"]
+                or orderbook_summary_hash(complete) != complete.get("hash")):
+            return False
+        if (commit.get("context") or {}).get("kind") == "target_frame_v1":
+            if not target_journal_context_valid(commit, candidate):
+                return False
+            context = commit["context"]["value"]
+            frame = json.loads(context["frame_text"], object_pairs_hook=unique_object)
+            events = frame if isinstance(frame, list) else [frame]
+            event = events[context["event_ordinal"]]
+            for field in ("asset_id", "market", "timestamp", "hash", "min_order_size", "tick_size", "neg_risk", "last_trade_price"):
+                if event.get(field) is not None and not strict_json_equal(event[field], complete.get(field)):
+                    return False
+            for field in ("bids", "asks"):
+                levels = [{"price": level["price"], "size": level["size"]} for level in event[field]]
+                if not strict_json_equal(levels, complete.get(field)):
+                    return False
+        if root_input.get("kind") == "main_raw":
+            return (set(root_input) == {"kind", "raw_record_id"} and closed_uint(root_input["raw_record_id"], 1)
+                    and root_input["raw_record_id"] == proof["root_raw_record_id"] == lineage["root_raw_record_id"]
+                    and commit["context"]["value"]["raw"]["raw_record_id"] == proof["root_raw_record_id"])
+        if root_input.get("kind") != "journal_commit" or set(root_input) != {"kind", "causal_seq"}:
+            return False
+        if (root_input["causal_seq"] != commit["causal_seq"] or proof["root_raw_record_id"] != 0
+                or lineage.get("root_raw_record_id") is not None or "raw" in commit.get("context", {}).get("value", {})):
+            return False
+        return (target_journal_context_valid(commit, candidate) if commit.get("context") else
+                commit["source"] == "ws_quiet_finalize" and commit.get("bootstrap_origin") is not None)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
+        return False
+
+
 def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     """Validate and independently bind the proof's G1/A1/A2/G2 evidence."""
     manifest = proof.get("evidence_manifest")
@@ -931,13 +1124,27 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     epoch_scoped = manifest.get("epoch_scoped")
     if type(epoch_scoped) is not bool:
         return False
+    if manifest.get("schema_version") != 5:
+        for asset in (manifest.get("asset_first"), manifest.get("asset_second")):
+            if not isinstance(asset, dict):
+                return False
+            lineage = asset.get("evidence", {}).get("lineage", {})
+            prefix = (asset.get("closed_prefix") or {}).get("prefix", {})
+            if any(value.get(field) is not None for value in (lineage, prefix) for field in ("replay_dependency", "root_input")):
+                return False
     source = manifest.get("source")
     source_valid = (
         isinstance(source, str)
         and 0 < len(source) <= 64
         and all(character.isascii() and (character.isalnum() or character in "-_") for character in source)
     )
-    if not source_valid or manifest.get("schema_version") != 3:
+    if manifest.get("schema_version") == 5 and not recovery_root_witness_valid(candidate, proof):
+        return False
+    if manifest.get("schema_version") != 5 and manifest.get("recovery_root") is not None:
+        return False
+    if type(manifest.get("schema_version")) is int and (manifest["schema_version"] == 4 or manifest["schema_version"] == 5 and manifest["asset_first"].get("closed_prefix")):
+        return closed_reference_evidence_manifest_valid(candidate, proof, decided_at_ms)
+    if not source_valid or type(manifest.get("schema_version")) is not int or manifest["schema_version"] not in (3, 5):
         return False
     verified_at_ms = manifest.get("verified_at_ms")
     gate_freshness_ms = manifest.get("gate_freshness_ms")
@@ -989,6 +1196,8 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     snapshot = asset_first.get("snapshot")
     evidence = asset_first.get("evidence")
     archive = asset_first.get("retired_archive")
+    if asset_first.get("closed_prefix") is not None:
+        return False
     if not all(
         isinstance(value, dict) for value in (archive, top, snapshot, evidence)
     ):
@@ -1070,6 +1279,10 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     ingress_fence = evidence.get("ingress_fence")
     recovery_token = evidence.get("recovery_token")
     lineage = evidence.get("lineage")
+    if manifest["schema_version"] == 5:
+        dependency_scan = journal_closure_range_valid(manifest, proof, candidate, lineage, None)
+        if dependency_scan is None or not closed_raw_partition_valid(manifest, proof, candidate, None, dependency_scan["contexts"]):
+            return False
     journal = evidence.get("journal")
     if not all(
         isinstance(value, dict)
@@ -1109,8 +1322,8 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
         and is_uint(lineage.get("connection_generation"))
         and lineage.get("root_causal_seq") == proof.get("root_causal_seq")
         and lineage.get("tail_causal_seq") == proof.get("evidence_tail_causal_seq")
-        and lineage.get("root_raw_record_id") == proof.get("root_raw_record_id")
-        and lineage.get("tail_raw_record_id") == proof.get("evidence_tail_raw_record_id")
+        and (lineage.get("root_raw_record_id") or 0) == proof.get("root_raw_record_id")
+        and (lineage.get("tail_raw_record_id") or 0) == proof.get("evidence_tail_raw_record_id")
         and lineage.get("max_raw_record_id") == proof.get("max_raw_record_id")
         and lineage.get("raw_gap_epoch") == proof.get("raw_gap_epoch")
         and reference_state_valid(
@@ -1147,6 +1360,542 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     ):
         return False
 
+    return (manifest.get("closed_prefix_anchor") is None
+            and evidence_manifest_ranges_valid(manifest, proof, journal, lineage.get("replay_dependency", {}).get("min_raw_record_id", proof.get("root_raw_record_id")))
+            and journal_closure_range_valid(manifest, proof, candidate, evidence["lineage"], None) is not None)
+
+
+def closed_uint(value, minimum=0, maximum=18446744073709551615):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def strict_json_equal(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(strict_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(strict_json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def closed_chain_valid(chain, timestamp, final_hash, published_at_ms):
+    if not isinstance(chain, list) or len(chain) > 64:
+        return False
+    previous = None
+    for entry in chain:
+        if not isinstance(entry, dict) or entry.get("timestamp") != timestamp or not valid_sha1_hex(entry.get("hash")) or entry["hash"] == previous:
+            return False
+        created, until = entry.get("proof_created_at_ms"), entry.get("valid_until_ms")
+        if (created, until) != (None, None) and not (
+            closed_uint(created) and closed_uint(until) and created <= published_at_ms and until - created == 5000
+        ):
+            return False
+        previous = entry["hash"]
+    return not chain or (chain[-1]["hash"] == final_hash and chain[-1].get("proof_created_at_ms") is None and chain[-1].get("valid_until_ms") is None)
+
+
+def witnessed_lines(path, witness):
+    """Re-read the declared range, checking its bytes and identity while decoding no full file."""
+    remaining = witness["range_end_exclusive"] - witness["range_start"]
+    digest = hashlib.sha256()
+    count = 0
+    if not isinstance(path, str) or not os.path.isabs(path) or not no_symlink_components(path):
+        raise OSError("unsafe evidence range path")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (witness["first_device"], witness["first_inode"])
+                or opened.st_size < max(witness["range_end_exclusive"], witness["first_file_len"], witness["second_file_len"])):
+            raise OSError("evidence range identity changed")
+        if witness["range_start"]:
+            stream.seek(witness["range_start"] - 1)
+            if stream.read(1) != b"\n":
+                raise OSError("evidence range starts inside a line")
+        stream.seek(witness["range_start"])
+        while remaining:
+            line = stream.readline(remaining)
+            if not line or not line.endswith(b"\n"):
+                raise OSError("evidence range is truncated")
+            digest.update(line)
+            remaining -= len(line)
+            count += 1
+            yield line
+    current = os.stat(path)
+    if ((current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+            or not no_symlink_components(path)
+            or current.st_size < witness["range_end_exclusive"]
+            or count != witness["range_records"]
+            or digest.hexdigest() != witness["first_range_sha256"]
+            or digest.hexdigest() != witness["second_range_sha256"]):
+        raise OSError("evidence range bytes changed")
+
+
+def journal_closure_range_valid(manifest, proof, candidate, lineage, closed):
+    try:
+        journal = closed["seal"]["journal"] if closed else manifest["asset_first"]["evidence"]["journal"]
+        expected = manifest["journal_scanned_from"]
+        producer = proof["producer_instance_id"]
+        root, tail = proof["root_causal_seq"], proof["evidence_tail_causal_seq"]
+        modern = manifest["schema_version"] == 5
+        origin = manifest["recovery_root"]["origin_record"]["causal_seq"] if modern else root
+        origin_seen, commit_seen = False, False
+        target_attempts = set()
+        found = False
+        target_count = 0
+        first_after = None
+        previous = None
+        contexts = []
+        anchor_seen = False
+        anchor = manifest["asset_first"]["evidence"]
+        for line in witnessed_lines(journal["path"], manifest["journal_range"]):
+            row = json.loads(line, object_pairs_hook=unique_object)
+            if (not isinstance(row, dict) or type(row.get("schema_version")) is not int
+                    or row["schema_version"] not in (1, 2, 3)
+                    or not closed_uint(row.get("causal_seq"), 1)
+                    or not isinstance(row.get("run_id"), str)):
+                return None
+            if row["schema_version"] == 3 and not recovery_action_record_valid(row):
+                return None
+            if row["schema_version"] < 3 and (row.get("replay_actions") is not None or row.get("bootstrap_origin") is not None):
+                return None
+            if row["schema_version"] == 2 and not closed_uint(row.get("mutation_started_at_ms"), 1):
+                return None
+            if row["schema_version"] == 1 and row.get("mutation_started_at_ms") is not None:
+                return None
+            if row["run_id"] != producer:
+                if found or manifest["epoch_scoped"]:
+                    return None
+                continue
+            found = True
+            if row["causal_seq"] != expected:
+                return None
+            expected += 1
+            if row.get("asset_id") != candidate["asset_id"] or row["causal_seq"] < origin:
+                continue
+            if row.get("condition_id") != candidate["condition_id"]:
+                return None
+            if not modern and row["causal_seq"] <= tail and row["schema_version"] == 3:
+                return None
+            if modern and not recovery_input_before_observations(row["causal_seq"], row.get("mutation_started_at_ms", 0) * 1000, candidate, proof):
+                return None
+            if row["causal_seq"] > tail and first_after is None:
+                first_after = row
+            if row["causal_seq"] <= tail or closed:
+                target_count += 1
+            if closed or modern:
+                for state in (row["before"], row["after"]):
+                    if not isinstance(state, dict) or not all(closed_uint(state.get(key)) for key in ("recovery_incarnation", "recovery_revision")):
+                        return None
+                context = row.get("context")
+                if context is not None:
+                    value = context["value"]
+                    if context.get("kind") == "target_frame_v1":
+                        if not target_journal_context_valid(row, candidate) or not recovery_input_before_observations(row["causal_seq"], value["recv_ts_us"], candidate, proof):
+                            return None
+                        attempt = (value["connection_generation"], value["attempt_id"])
+                        if attempt in target_attempts:
+                            return None
+                        target_attempts.add(attempt)
+                        contexts.append((row["causal_seq"], row["source"], context))
+                        value = None
+                    receipt = value["raw"] if value is not None else None
+                    if value is not None and (context.get("kind") not in ("ws", "rest")
+                            or receipt.get("run_id") != producer
+                            or not closed_uint(receipt.get("raw_record_id"), 1)
+                            or not closed_uint(receipt.get("gap_epoch"))
+                            or receipt["gap_epoch"] != proof["raw_gap_epoch"]
+                            or not closed_uint(value.get("connection_generation"))
+                            or (row.get("connection_generation") is not None and not closed_uint(row["connection_generation"]))
+                            or row.get("connection_generation") not in (None, value["connection_generation"])):
+                        return None
+                    if value is not None and context["kind"] == "ws" and not all(
+                        closed_uint(value.get(key), 0, maximum)
+                        for key, maximum in (("frame_ordinal", 2**64-1), ("event_ordinal", 2**32-1), ("asset_ordinal", 2**32-1))
+                    ):
+                        return None
+                    if value is not None and context["kind"] == "ws" and value["frame_ordinal"] == 0:
+                        return None
+                    if value is not None:
+                        contexts.append((row["causal_seq"], row["source"], context))
+                if modern:
+                    if row["causal_seq"] == origin:
+                        if not strict_json_equal(row, manifest["recovery_root"]["origin_record"]):
+                            return None
+                        origin_seen = True
+                    if row["causal_seq"] == root:
+                        if not strict_json_equal(row, manifest["recovery_root"]["commit_record"]):
+                            return None
+                        commit_seen = True
+                    if origin < row["causal_seq"] <= tail and not strict_json_equal(row.get("before"), previous):
+                        return None
+                    if row["causal_seq"] > origin and row.get("source") == "asset_genesis":
+                        return None
+                    if row["causal_seq"] < root:
+                        if (row["causal_seq"] != origin and (row["schema_version"] != 3 or not row["replay_actions"])
+                                or row.get("bootstrap_origin") not in (None, origin)):
+                            return None
+                        previous = row["after"]
+                        continue
+                    if row["causal_seq"] > origin and row.get("source") == "asset_genesis":
+                        return None
+                if modern and root < row["causal_seq"] <= tail and (len(row.get("replay_actions", [])) != 1 or row["replay_actions"][0]["kind"] not in {"apply_book", "price_change", "tick_size", "last_trade", "finalize"}):
+                    return None
+                if row["causal_seq"] <= tail:
+                    if row["causal_seq"] == root:
+                        if row.get("disposition") != "verified_root" or not strict_json_equal(row.get("after"), lineage["root_state"]):
+                            return None
+                    elif (row.get("disposition") in ("verified_root", "barrier")
+                          or row.get("barrier_reason") is not None or not strict_json_equal(row.get("before"), previous)):
+                        return None
+                    for state in (row["before"], row["after"]):
+                        if not all(closed_uint(state.get(key)) for key in ("recovery_incarnation", "recovery_revision")):
+                            return None
+                    if (row["after"]["recovery_incarnation"] != proof["recovery_incarnation"]
+                            or row["after"]["recovery_revision"] != proof["recovery_revision"]):
+                        return None
+                    previous = row["after"]
+                    if closed and row["causal_seq"] == anchor["lineage"]["tail_causal_seq"]:
+                        if not strict_json_equal(row["after"], anchor["lineage"]["tail_state"]):
+                            return None
+                        if not strict_json_equal(row, manifest["closed_prefix_anchor"]["journal_record"]):
+                            return None
+                        if row.get("bootstrap_origin") is None and (row.get("source") == "ws_book" and row.get("disposition") in ("verified_root", "verified_mutation")
+                                or row.get("source") == "rest_resync" and row.get("disposition") == "verified_root"):
+                            if manifest["closed_prefix_anchor"]["verified_ws_hash_chain"]:
+                                return None
+                        anchor_seen = True
+        if (not found or expected - 1 != manifest["journal_scanned_through"]
+                or target_count != manifest["journal_retained_target_records"]):
+            return None
+        if modern and (not origin_seen or not commit_seen):
+            return None
+        if closed:
+            if not strict_json_equal(first_after, closed["closure"]) or not strict_json_equal(previous, lineage["tail_state"]) or not anchor_seen:
+                return None
+        elif first_after is not None and not (
+            first_after.get("source") == "subscription_change"
+            and first_after.get("disposition") == "barrier"
+            and first_after.get("barrier_reason") == "asset_retired"
+            and strict_json_equal(first_after.get("before"), lineage["tail_state"])
+        ):
+            return None
+        return {"contexts": contexts}
+    except (OSError, UnicodeError, TypeError, ValueError, KeyError, OverflowError):
+        return None
+
+
+def closed_raw_partition_valid(manifest, proof, candidate, closed, contexts):
+    """Check the whole declared target stream, including C and the safely excluded suffix."""
+    try:
+        producer, asset, condition = proof["producer_instance_id"], candidate["asset_id"], candidate["condition_id"]
+        closure_seq = closed["closure"]["causal_seq"] if closed else None
+        raw_checkpoint = (closed["seal"]["journal"] if closed else manifest["asset_first"]["evidence"]["journal"])["raw"]
+        expected_ws, expected_rest, positions, frames, frame_ids = {}, {}, {}, {}, {}
+        evidence_lineage = closed["prefix"] if closed else manifest["asset_first"]["evidence"]["lineage"]
+        minimum = evidence_lineage.get("replay_dependency", {}).get("min_raw_record_id", proof["root_raw_record_id"])
+        for seq, source, context in contexts:
+            value, kind = context["value"], context["kind"]
+            if kind == "target_frame_v1":
+                if closure_seq is not None and closure_seq is not None and seq > closure_seq and value["recv_ts_us"] <= proof["convergence_checked_at_ms"] * 1000 + 999:
+                    return False
+                continue
+            raw_id = value["raw"]["raw_record_id"]
+            minimum = min(minimum, raw_id)
+            if kind == "rest":
+                if source != "rest_resync" or raw_id in expected_rest:
+                    return False
+                expected_rest[raw_id] = seq
+            else:
+                generation = value["connection_generation"]
+                position = (value["frame_ordinal"], value["event_ordinal"])
+                if position <= positions.get(generation, (-1, -1)):
+                    return False
+                positions[generation] = position
+                frame_key = (generation, raw_id)
+                frame_id = (generation, value["frame_ordinal"])
+                if frames.get(frame_key, value["frame_ordinal"]) != value["frame_ordinal"] or frame_ids.get(frame_id, raw_id) != raw_id:
+                    return False
+                frames[frame_key], frame_ids[frame_id] = value["frame_ordinal"], raw_id
+                key = (raw_id, value["event_ordinal"])
+                if key in expected_ws:
+                    return False
+                expected_ws[key] = (seq, source, value["asset_ordinal"])
+        if (not closed_uint(minimum, 1)
+                or (manifest["epoch_scoped"] and manifest["raw_index_scanned_from"] != minimum)):
+            return False
+        ranges = manifest["raw_segment_ranges"]
+        referenced_raw_ids = {key[0] for key in expected_ws} | set(expected_rest)
+        readers = {}
+        seen_ws, seen_rest, retained = set(), set(), set()
+        expected_id = manifest["raw_index_scanned_from"]
+        found = False
+        previous_location = None
+        cutoff = min(min(proof["convergence_checked_at_ms"] + 1, 2**64-1) * 1000, 2**64-1) - 1
+        for line in witnessed_lines(raw_checkpoint["index_path"], manifest["raw_index_range"]):
+            index = json.loads(line, object_pairs_hook=unique_object)
+            if (not isinstance(index, dict) or type(index.get("schema_version")) is not int or index["schema_version"] != 1
+                    or not isinstance(index.get("run_id"), str)
+                    or not all(closed_uint(index.get(key), low) for key, low in (("raw_record_id", 1), ("gap_epoch", 0), ("segment", 0), ("line", 1)))
+                    or not valid_sha1_hex(index.get("raw_sha1"))):
+                return False
+            if index["run_id"] != producer:
+                if found or manifest["epoch_scoped"]:
+                    return False
+                continue
+            found = True
+            raw_id = index["raw_record_id"]
+            if raw_id != expected_id or index["gap_epoch"] != proof["raw_gap_epoch"]:
+                return False
+            expected_id += 1
+            location = (index["segment"], index["line"])
+            if previous_location is not None and location <= previous_location:
+                return False
+            previous_location = location
+            if raw_id < minimum:
+                continue
+            segment = index["segment"]
+            if segment not in readers:
+                witness = ranges[str(segment)]
+                path = raw_checkpoint["base_path"] if segment == 0 else f'{raw_checkpoint["base_path"]}.{segment:06d}'
+                readers[segment] = enumerate(witnessed_lines(path, witness), start=witness["raw_start_line"])
+            for physical_line, payload_line in readers[segment]:
+                if physical_line >= index["line"]:
+                    break
+            else:
+                return False
+            exact_payload = payload_line.removesuffix(b"\n").removesuffix(b"\r")
+            if physical_line != index["line"] or hashlib.sha1(exact_payload).hexdigest() != index["raw_sha1"]:
+                return False
+            record = json.loads(payload_line, object_pairs_hook=unique_object)
+            if (type(record.get("v")) is not int or record["v"] != 1
+                    or not closed_uint(record.get("recv_ts_us")) or record.get("kind") not in ("ws_event", "rest_book")):
+                return False
+            if raw_id in expected_rest:
+                payload = record["payload"]
+                if (record["kind"] != "rest_book" or not isinstance(payload, dict)
+                        or payload.get("asset_id") != asset or payload.get("market") != condition
+                        or (closure_seq is not None and expected_rest[raw_id] > closure_seq and record["recv_ts_us"] <= cutoff)
+                        or not recovery_input_before_observations(expected_rest[raw_id], record["recv_ts_us"], candidate, proof)):
+                    return False
+                seen_rest.add(raw_id)
+            targeted = False
+            if record["kind"] == "ws_event":
+                payload = record["payload"]
+                events = payload if isinstance(payload, list) else [payload]
+                for ordinal, event in enumerate(events):
+                    if not isinstance(event, dict):
+                        return False
+                    kind = event.get("event_type")
+                    if kind not in ("book", "price_change", "tick_size_change", "last_trade_price", "market_resolved", "best_bid_ask", "new_market"):
+                        return False
+                    belongs = False
+                    expected_ordinal = None
+                    if kind in ("book", "tick_size_change"):
+                        belongs = event.get("asset_id") == asset and event.get("market") == condition
+                        expected_ordinal = 0
+                    elif kind == "price_change":
+                        assets = sorted(set(change["asset_id"] for change in event["price_changes"]))
+                        belongs = asset in assets and event.get("market") == condition
+                        if belongs:
+                            expected_ordinal = assets.index(asset)
+                    elif kind == "last_trade_price":
+                        belongs = event.get("market") == condition
+                    elif kind == "market_resolved":
+                        assets = sorted(set(event["assets_ids"]))
+                        belongs = asset in assets if assets else event.get("market") == condition
+                        if belongs and assets:
+                            expected_ordinal = assets.index(asset)
+                    if not belongs:
+                        continue
+                    targeted = True
+                    key = (raw_id, ordinal)
+                    if key not in expected_ws:
+                        return False
+                    seq, source, asset_ordinal = expected_ws[key]
+                    expected_source = {"book":"ws_book", "price_change":"ws_price_change", "tick_size_change":"ws_tick_size",
+                                       "last_trade_price":"ws_last_trade_price", "market_resolved":"ws_continuity_barrier"}[kind]
+                    if (source != expected_source or (expected_ordinal is not None and asset_ordinal != expected_ordinal)
+                            or (kind == "last_trade_price" and asset_ordinal > 1)
+                            or (closure_seq is not None and seq > closure_seq and record["recv_ts_us"] <= cutoff)
+                            or not recovery_input_before_observations(seq, record["recv_ts_us"], candidate, proof)):
+                        return False
+                    seen_ws.add(key)
+            if targeted or raw_id in referenced_raw_ids or raw_id in (minimum, proof["max_raw_record_id"]):
+                retained.add(raw_id)
+        if (not found or expected_id - 1 != manifest["raw_index_scanned_through"]
+                or seen_ws != set(expected_ws) or seen_rest != set(expected_rest)
+                or len(seen_ws) != manifest["raw_index_retained_target_records"]
+                or len(retained) != manifest["raw_index_retained_mapping_records"]
+                or set(readers) != {int(key) for key in ranges}):
+            return False
+        for reader in readers.values():
+            if next(reader, None) is not None:
+                return False
+        return True
+    except (OSError, UnicodeError, TypeError, ValueError, KeyError, OverflowError):
+        return False
+
+
+def closed_reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
+    try:
+        m = proof["evidence_manifest"]
+        a = m["asset_first"]
+        c = a["closed_prefix"]
+        seal, prefix, closure = c["seal"], c["prefix"], c["closure"]
+        top, snapshot, anchor = a["top"], a["snapshot"], a["evidence"]
+        witness = m["closed_prefix_anchor"]
+        anchor_book = witness["book"]
+        if witness.get("causal_seq") == proof.get("candidate_causal_seq"):
+            classification = proof["classification"]
+            chains = classification["witness"]
+            if classification["classification"] == "EXPIRED_AUTHORIZED_PREFIX":
+                chains = chains["chains"]
+            if not any(state.get("causal_seq") == witness["causal_seq"]
+                       and strict_json_equal(state.get("verified_ws_hash_chain"), witness.get("verified_ws_hash_chain"))
+                       for state in chains["replay_candidate_states"]):
+                return False
+        source, producer = m["source"], proof["producer_instance_id"]
+        asset, condition = candidate["asset_id"], candidate["condition_id"]
+        g1, g2 = m["gate_first"], m["gate_second"]
+        root, tail = proof["root_causal_seq"], proof["evidence_tail_causal_seq"]
+        if (type(m.get("schema_version")) is not int or m["schema_version"] not in (4, 5)
+                or type(c.get("schema_version")) is not int or c["schema_version"] != 1
+                or c.get("kind") != "closed_prefix_v1" or a.get("retired_archive") is not None
+                or not strict_json_equal(a, m["asset_second"]) or type(m.get("epoch_scoped")) is not bool
+                or not isinstance(source, str) or not 0 < len(source) <= 64
+                or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in source)):
+            return False
+        if not all(closed_uint(proof.get(key)) for key in (
+            "root_causal_seq", "candidate_causal_seq", "convergence_causal_seq", "evidence_tail_causal_seq",
+            "root_raw_record_id", "max_raw_record_id", "evidence_tail_raw_record_id", "raw_gap_epoch",
+            "global_invalidation_epoch", "recovery_incarnation", "recovery_revision", "convergence_checked_at_ms",
+            "candidate_view_version", "convergence_view_version", "evidence_view_version")):
+            return False
+        if not (closed_uint(root, 1) and root <= proof["candidate_causal_seq"] < proof["convergence_causal_seq"] <= tail
+                and candidate.get("reference_producer_instance_id") == producer
+                and candidate.get("reference_root_causal_seq") == root
+                and candidate.get("inspection", {}).get("view_reference_producer_instance_id") == producer
+                and candidate.get("inspection", {}).get("view_reference_root_causal_seq") == root
+                and c.get("source") == source and c.get("producer_instance_id") == producer
+                and c.get("asset_id") == asset and c.get("condition_id") == condition
+                and closed_uint(c.get("root_causal_seq"), 1) and c["root_causal_seq"] == root
+                and valid_sha256_hex(c.get("payload_sha256"))):
+            return False
+        for doc, schema in ((top, 2), (snapshot, 2), (anchor, 1)):
+            if (type(doc.get("schema_version")) is not int or doc["schema_version"] != schema
+                    or doc.get("asset_id") != asset or doc.get("condition_id") != condition
+                    or not closed_uint(doc.get("view_version"), 1) or not closed_uint(doc.get("published_at_ms"), 1)
+                    or doc["view_version"] != anchor["view_version"] or doc["published_at_ms"] != anchor["published_at_ms"]):
+                return False
+        anchor_hash = anchor["last_verified_hash"]
+        if not (top.get("sync_state") == snapshot.get("sync_state") == "Synced"
+                and top.get("timestamp") == snapshot.get("timestamp") == anchor["timestamp"]
+                and top.get("last_verified_hash") == snapshot.get("last_verified_hash") == anchor_hash
+                and valid_sha1_hex(anchor_hash) and anchor.get("producer_instance_id") == producer
+                and closed_uint(witness.get("causal_seq"), 1)
+                and witness["causal_seq"] == anchor["lineage"]["tail_causal_seq"]
+                and anchor_book.get("asset_id") == asset and anchor_book.get("market") == condition
+                and anchor_book.get("timestamp") == anchor["timestamp"] and anchor_book.get("hash") == anchor_hash
+                and orderbook_summary_hash(anchor_book) == anchor_hash
+                and snapshot.get("bids") == anchor_book.get("bids") and snapshot.get("asks") == anchor_book.get("asks")
+                and top.get("best_bid") == (anchor_book["bids"] or [None])[0]
+                and top.get("best_ask") == (anchor_book["asks"] or [None])[0]
+                and isinstance(witness.get("verified_ws_hash_chain"), list)
+                and strict_json_equal(snapshot.get("verified_ws_hash_chain"), witness["verified_ws_hash_chain"])
+                and closed_chain_valid(witness["verified_ws_hash_chain"], anchor["timestamp"], anchor_hash, anchor["published_at_ms"])):
+            return False
+        for lineage in (anchor["lineage"], prefix):
+            if (lineage.get("status") != {"kind": "complete"} or lineage.get("lineage_truncated") is not False
+                    or lineage.get("run_id") != producer
+                    or not all(closed_uint(lineage.get(key)) for key in ("connection_generation", "root_causal_seq",
+                        "tail_causal_seq", "max_raw_record_id", "raw_gap_epoch"))
+                    or lineage["root_causal_seq"] != root or (lineage.get("root_raw_record_id") or 0) != proof["root_raw_record_id"]
+                    or lineage["raw_gap_epoch"] != proof["raw_gap_epoch"]):
+                return False
+        if not (strict_json_equal(prefix["root_state"], anchor["lineage"]["root_state"])
+                and prefix["connection_generation"] == anchor["lineage"]["connection_generation"]
+                and root <= witness["causal_seq"] <= tail == prefix["tail_causal_seq"]
+                and (prefix.get("tail_raw_record_id") or 0) == proof["evidence_tail_raw_record_id"]
+                and prefix["max_raw_record_id"] == proof["max_raw_record_id"]
+                and reference_state_valid(prefix["root_state"], prefix["root_state"].get("timestamp"),
+                    prefix["root_state"].get("last_verified_hash"), proof["recovery_incarnation"], proof["recovery_revision"])
+                and reference_state_valid(prefix["tail_state"], proof["evidence_tail_timestamp"], proof["evidence_tail_hash"],
+                    proof["recovery_incarnation"], proof["recovery_revision"])
+                and reference_state_valid(anchor["lineage"]["tail_state"], anchor["timestamp"], anchor_hash,
+                    proof["recovery_incarnation"], proof["recovery_revision"])):
+            return False
+        if not (type(closure.get("schema_version")) is int and closure["schema_version"] in (2, 3)
+                and closure.get("run_id") == producer and closure.get("asset_id") == asset
+                and closure.get("condition_id") == condition and strict_json_equal(closure.get("before"), prefix["tail_state"])
+                and closed_uint(closure.get("causal_seq"), tail + 1)
+                and closed_uint(closure.get("mutation_started_at_ms"), proof["convergence_checked_at_ms"] + 1)
+                and (closure.get("disposition") in ("barrier", "verified_root") or closure.get("barrier_reason") is not None)
+                and closure.get("barrier_reason") != "asset_retired"):
+            return False
+        for evidence_fence, checkpoint in ((anchor["ingress_fence"], anchor["journal"]), (seal["ingress_fence"], seal["journal"])):
+            raw = checkpoint["raw"]
+            if (not closed_uint(evidence_fence.get("started_at_ms"), 1) or not closed_uint(evidence_fence.get("ingress_seq"))
+                    or checkpoint.get("run_id") != producer or raw.get("run_id") != producer
+                    or checkpoint.get("writer_alive") is not True or raw.get("writer_alive") is not True
+                    or not all(closed_uint(checkpoint.get(key)) for key in ("accepted_causal_seq", "persisted_causal_seq"))
+                    or not all(closed_uint(raw.get(key)) for key in ("accepted_record_id", "persisted_record_id", "ingress_started_seq", "ingress_completed_seq", "gap_epoch"))
+                    or checkpoint["accepted_causal_seq"] != checkpoint["persisted_causal_seq"]
+                    or raw["accepted_record_id"] != raw["persisted_record_id"]
+                    or raw["ingress_started_seq"] != raw["ingress_completed_seq"] or raw["ingress_started_seq"] != evidence_fence["ingress_seq"]
+                    or raw["gap_epoch"] != proof["raw_gap_epoch"]):
+                return False
+        journal, raw = seal["journal"], seal["journal"]["raw"]
+        if not (closed_uint(seal.get("archived_at_ms"), 1) and closed_uint(seal.get("archive_revision"), 1)
+                and closed_uint(seal.get("global_invalidation_epoch")) and closed_uint(anchor.get("global_invalidation_epoch"))
+                and anchor["global_invalidation_epoch"] <= seal["global_invalidation_epoch"] == proof["global_invalidation_epoch"]
+                and seal["archive_revision"] == proof["evidence_view_version"] > max(proof["convergence_view_version"], anchor["view_version"])
+                and anchor["ingress_fence"]["started_at_ms"] <= anchor["published_at_ms"] <= seal["archived_at_ms"]
+                and anchor["ingress_fence"]["started_at_ms"] <= closure["mutation_started_at_ms"] <= seal["ingress_fence"]["started_at_ms"] <= seal["archived_at_ms"]
+                and anchor["journal"]["path"] == journal["path"]
+                and anchor["journal"]["raw"]["base_path"] == raw["base_path"]
+                and anchor["journal"]["raw"]["index_path"] == raw["index_path"]
+                and anchor["journal"]["accepted_causal_seq"] <= journal["persisted_causal_seq"]
+                and anchor["journal"]["raw"]["accepted_record_id"] <= raw["persisted_record_id"]
+                and journal["persisted_causal_seq"] >= closure["causal_seq"] and raw["persisted_record_id"] >= proof["max_raw_record_id"]):
+            return False
+        if not all(closed_uint(m.get(key)) for key in ("verified_at_ms", "gate_freshness_ms", "gate_first_read_at_ms", "gate_second_read_at_ms")):
+            return False
+        if not (m["gate_freshness_ms"] > 0 and closed_uint(decided_at_ms)
+                and m["gate_first_read_at_ms"] <= m["gate_second_read_at_ms"] <= m["verified_at_ms"] <= decided_at_ms):
+            return False
+        for gate, read_at in ((g1, m["gate_first_read_at_ms"]), (g2, m["gate_second_read_at_ms"])):
+            if not (type(gate.get("schema_version")) is int and gate["schema_version"] == 1
+                    and gate.get("source") == source and gate.get("producer_instance_id") == producer
+                    and gate.get("state") == "ready" and gate.get("writers_healthy") is True
+                    and closed_uint(gate.get("global_invalidation_epoch")) and gate["global_invalidation_epoch"] == proof["global_invalidation_epoch"]
+                    and closed_uint(gate.get("raw_gap_epoch")) and gate["raw_gap_epoch"] == proof["raw_gap_epoch"]
+                    and closed_uint(gate.get("published_at_ms"), seal["archived_at_ms"])
+                    and gate["published_at_ms"] <= read_at and read_at - gate["published_at_ms"] <= m["gate_freshness_ms"]):
+                return False
+        if g2["published_at_ms"] < g1["published_at_ms"]:
+            return False
+        tail_book = proof["evidence_tail_book"]
+        if not (tail_book.get("asset_id") == asset and tail_book.get("market") == condition
+                and tail_book.get("timestamp") == proof["evidence_tail_timestamp"] and tail_book.get("hash") == proof["evidence_tail_hash"]
+                and orderbook_summary_hash(tail_book) == proof["evidence_tail_hash"]):
+            return False
+        if not evidence_manifest_ranges_valid(m, proof, journal, m.get("raw_index_scanned_from")):
+            return False
+        closure_range = journal_closure_range_valid(m, proof, candidate, prefix, c)
+        return closure_range is not None and closed_raw_partition_valid(m, proof, candidate, c, closure_range["contexts"])
+    except (OSError, UnicodeError, TypeError, ValueError, KeyError, OverflowError):
+        return False
+
+
+def evidence_manifest_ranges_valid(manifest, proof, journal, raw_root):
+    source = manifest.get("source")
+    producer_instance_id = proof.get("producer_instance_id")
+    epoch_scoped = manifest.get("epoch_scoped")
+    raw = journal.get("raw")
+    if not isinstance(raw, dict):
+        return False
     raw_base = raw.get("base_path")
     raw_index = raw.get("index_path")
     journal_path = journal.get("path")
@@ -1196,12 +1945,13 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
         and is_uint(retained_mapping_records, 1)
         and is_uint(retained_raw_records, 1)
         and is_uint(retained_journal_records, 1)
-        and retained_raw_records <= retained_mapping_records <= raw_scanned - raw_from + 1
+        and retained_mapping_records <= raw_scanned - raw_from + 1
+        and retained_raw_records <= retained_journal_records
         and retained_journal_records <= journal_scanned - journal_from + 1
         and prefix_witness_valid(raw_index_range)
         and prefix_witness_valid(journal_range)
-        and sequence_range_valid(raw_index_range, raw_from, raw_scanned, proof.get("root_raw_record_id"), epoch_scoped)
-        and sequence_range_valid(journal_range, journal_from, journal_scanned, proof.get("root_causal_seq"), epoch_scoped)
+        and sequence_range_valid(raw_index_range, raw_from, raw_scanned, raw_root, epoch_scoped)
+        and sequence_range_valid(journal_range, journal_from, journal_scanned, manifest.get("recovery_root", {}).get("origin_record", {}).get("causal_seq", proof.get("root_causal_seq")), epoch_scoped)
         and isinstance(segment_prefixes, dict)
         and bool(segment_prefixes)
         and stable_prefix_matches(raw_index, raw_index_range)
@@ -1240,21 +1990,46 @@ def reference_evidence_manifest_valid(candidate, proof, decided_at_ms):
     return True
 
 
-def stable_snapshot(snapshot_path):
+def snapshot_boundary(snapshot_path):
+    current = os.stat(snapshot_path)
+    if not stat.S_ISREG(current.st_mode):
+        raise OSError("JSONL snapshot is not a regular file")
+    return {
+        "identity": (current.st_dev, current.st_ino, current.st_size,
+                     current.st_mtime_ns, current.st_ctime_ns),
+        "size_bytes": current.st_size,
+        "sha256": None,
+    }
+
+
+def stable_snapshot(snapshot_path, boundary):
+    """Stream the same complete JSONL prefix twice without retaining its text."""
+    def identity(current):
+        return (current.st_dev, current.st_ino, current.st_size,
+                current.st_mtime_ns, current.st_ctime_ns)
+
+    digest = hashlib.sha256()
+    remaining = boundary["size_bytes"]
+    complete_line = remaining == 0
     with open(snapshot_path, "rb") as source:
-        opened_stat = os.fstat(source.fileno())
-        size_bytes = opened_stat.st_size
-        snapshot_bytes = source.read(size_bytes)
-    path_stat = os.stat(snapshot_path)
-    stable = (
-        len(snapshot_bytes) == size_bytes
-        and path_stat.st_dev == opened_stat.st_dev
-        and path_stat.st_ino == opened_stat.st_ino
-        and path_stat.st_size == size_bytes
-        and (not snapshot_bytes or snapshot_bytes.endswith(b"\n"))
-    )
-    text = snapshot_bytes.decode("utf-8")
-    return text.splitlines(), size_bytes, stable
+        if identity(os.fstat(source.fileno())) != boundary["identity"]:
+            raise OSError("JSONL snapshot changed before reading")
+        while remaining:
+            raw = source.readline(remaining)
+            if not raw:
+                raise OSError("JSONL snapshot was truncated")
+            remaining -= len(raw)
+            digest.update(raw)
+            complete_line = raw.endswith(b"\n")
+            yield raw.decode("utf-8")
+        if identity(os.fstat(source.fileno())) != boundary["identity"]:
+            raise OSError("JSONL snapshot changed during reading")
+    if not complete_line or identity(os.stat(snapshot_path)) != boundary["identity"]:
+        raise OSError("JSONL snapshot has an incomplete or changed boundary")
+    checksum = digest.hexdigest()
+    if boundary["sha256"] is not None and boundary["sha256"] != checksum:
+        raise OSError("JSONL snapshot bytes changed between passes")
+    boundary["sha256"] = checksum
 
 start_ms = None
 if start != "NOT_STARTED":
@@ -1264,12 +2039,70 @@ if start != "NOT_STARTED":
     except ValueError:
         pass
 
+# The first pass discovers only records needed by later proof/catalog checks. The second
+# pass still validates every input row, including rows not retained in memory.
+validation_boundary = None
+reference_boundary = None
+selected_coverage_round = None
+retirement_rounds = set()
+referenced_event_ids = set()
 try:
-    snapshot_lines, snapshot_size_bytes, validation_snapshot_stable = stable_snapshot(path)
-    record_count = str(sum(1 for raw in snapshot_lines if raw.strip()))
-    for index, raw in enumerate(snapshot_lines, start=1):
+    validation_boundary = snapshot_boundary(path)
+    snapshot_size_bytes = validation_boundary["size_bytes"]
+    for raw in stable_snapshot(path, validation_boundary):
+        try:
+            metadata = json.loads(raw, object_pairs_hook=unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        record_type = metadata.get("record_type")
+        timestamp_ms = metadata.get("generated_at_ms" if record_type == "summary" else "checked_at_ms")
+        if type(timestamp_ms) is not int or start_ms is None or timestamp_ms < start_ms:
+            continue
+        if record_type == "summary":
+            coverage = metadata.get("latest_round")
+            selected_coverage_round = coverage.get("round") if isinstance(coverage, dict) else None
+        elif record_type == "validation" and metadata.get("catalog_retirement") is not None:
+            if type(metadata.get("round")) is int:
+                retirement_rounds.add(metadata["round"])
+except (OSError, UnicodeError):
+    read_failed = True
+
+try:
+    reference_boundary = snapshot_boundary(reference_path)
+    reference_snapshot_size_bytes = reference_boundary["size_bytes"]
+    for raw in stable_snapshot(reference_path, reference_boundary):
+        try:
+            metadata = json.loads(raw, object_pairs_hook=unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        record_type = metadata.get("record_type")
+        timestamp_ms = metadata.get("created_at_ms" if record_type == "reference_fork_candidate" else "decided_at_ms")
+        if type(timestamp_ms) is not int or start_ms is None or timestamp_ms < start_ms:
+            continue
+        event_id = None
+        if record_type == "reference_fork_candidate":
+            event_id = metadata.get("original_event_id")
+        elif record_type == "reference_fork_reconciliation" and metadata.get("status") == "RECONCILED":
+            proof = metadata.get("proof")
+            if isinstance(proof, dict):
+                event_id = proof.get("convergence_event_id")
+        if isinstance(event_id, str) and event_id:
+            referenced_event_ids.add(event_id)
+except (OSError, UnicodeError):
+    reference_read_failed = True
+
+try:
+    if read_failed or validation_boundary is None:
+        raise OSError("validation discovery pass failed")
+    record_count = 0
+    for index, raw in enumerate(stable_snapshot(path, validation_boundary), start=1):
             if not raw.strip():
                 continue
+            record_count += 1
             try:
                 record = json.loads(raw, object_pairs_hook=unique_object)
             except (TypeError, ValueError):
@@ -1335,53 +2168,52 @@ try:
                     )
                 )
                 if validation_schema_valid:
-                    window_validations.append(
-                        {
-                            "asset_id": asset_id,
-                            "round": round_number,
-                            "sequence": sequence,
-                            "event_id": event_id,
-                            "checked_at_ms": timestamp_ms,
-                            "verdict": verdict,
-                            "content": content,
-                            "record": record,
-                        }
-                    )
-                    window_sequences.append(sequence)
+                    valid_validation_count += 1
+                    sequence_contiguous = sequence_contiguous and sequence == valid_validation_count
+                    max_validation_round = max(max_validation_round, round_number)
+                    validation = {
+                        "asset_id": asset_id,
+                        "round": round_number,
+                        "sequence": sequence,
+                        "event_id": event_id,
+                        "checked_at_ms": timestamp_ms,
+                        "verdict": verdict,
+                        "content": content,
+                    }
+                    if round_number == selected_coverage_round:
+                        latest_round_validations.append(validation)
+                    if event_id in referenced_event_ids:
+                        if event_id in validation_by_event_id:
+                            malformed_record_count += 1
+                        validation_by_event_id[event_id] = dict(validation, record=record)
+                    if record.get("catalog_retirement") is not None:
+                        retirement_validations.append(record)
                 else:
                     malformed_record_count += 1
             else:
                 coverage = record.get("latest_round")
-                if isinstance(coverage, dict) and type(coverage.get("round")) is int:
+                if (isinstance(coverage, dict) and type(coverage.get("round")) is int
+                        and coverage["round"] in retirement_rounds):
                     window_round_catalogs[coverage["round"]] = coverage.get("expected_asset_ids")
                 latest_summary = record
                 latest_summary_index = index
+    validation_snapshot_stable = True
 except (OSError, UnicodeError):
     read_failed = True
 
-for validation in window_validations:
-    record = validation["record"]
-    if record.get("catalog_retirement") is not None:
-        expected = window_round_catalogs.get(validation["round"])
-        if not isinstance(expected, list) or not valid_catalog_retirement(record, expected):
-            malformed_record_count += 1
-
-validation_by_event_id = {
-    validation["event_id"]: validation for validation in window_validations
-}
-if len(validation_by_event_id) != len(window_validations):
-    malformed_record_count += 1
+for record in retirement_validations:
+    expected = window_round_catalogs.get(record["round"])
+    if not isinstance(expected, list) or not valid_catalog_retirement(record, expected):
+        malformed_record_count += 1
 
 try:
-    reference_lines, reference_snapshot_size_bytes, reference_snapshot_stable = (
-        stable_snapshot(reference_path)
-    )
-    reference_record_count = str(
-        sum(1 for raw in reference_lines if raw.strip())
-    )
-    for index, raw in enumerate(reference_lines, start=1):
+    if reference_read_failed or reference_boundary is None:
+        raise OSError("reference discovery pass failed")
+    reference_record_count = 0
+    for index, raw in enumerate(stable_snapshot(reference_path, reference_boundary), start=1):
         if not raw.strip():
             continue
+        reference_record_count += 1
         try:
             record = json.loads(raw, object_pairs_hook=unique_object)
         except (TypeError, ValueError):
@@ -1779,6 +2611,7 @@ try:
                 continue
             latest_reference_summary = record
             latest_reference_summary_index = index
+    reference_snapshot_stable = True
 except (OSError, UnicodeError):
     reference_read_failed = True
 
@@ -2168,11 +3001,6 @@ else:
         and generated_at_ms <= now_ms
         and now_ms - round_completed_at_ms <= 120_000
     )
-    latest_round_validations = [
-        validation
-        for validation in window_validations
-        if validation["round"] == coverage_round
-    ]
     latest_round_raw_assets = [
         validation["asset_id"] for validation in latest_round_validations
     ]
@@ -2189,9 +3017,8 @@ else:
     raw_round_reconciled = (
         expected_asset_ids_valid
         and type(coverage_round) is int
-        and bool(window_validations)
-        and max(validation["round"] for validation in window_validations)
-        == coverage_round
+        and valid_validation_count > 0
+        and max_validation_round == coverage_round
         and collections.Counter(latest_round_raw_assets)
         == collections.Counter(expected_asset_ids)
         and all(
@@ -2222,8 +3049,8 @@ else:
         )
         and type(summary_total_checks) is int
         and summary_total_checks == window_validation_count
-        and len(window_validations) == window_validation_count
-        and window_sequences == list(range(1, window_validation_count + 1))
+        and valid_validation_count == window_validation_count
+        and sequence_contiguous
         and type(summary_rounds_completed) is int
         and summary_rounds_completed == coverage_round
     )
@@ -2422,8 +3249,7 @@ else:
         "raw reconciliation: round_events={events}  sequence_contiguous={sequence}  "
         "summary_counts_match={counts}".format(
             events=len(latest_round_validations),
-            sequence=window_sequences
-            == list(range(1, window_validation_count + 1)),
+            sequence=(sequence_contiguous and valid_validation_count == window_validation_count),
             counts=summary_counts_reconciled,
         )
     )

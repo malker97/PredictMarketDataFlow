@@ -9,13 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_validator::retirement::RetirementRoundContext;
 use pm_validator::{
-    prove_reference_fork, ClobBookReader, ClobBookReaderConfig, HistoryTracker, JsonlWriter,
-    MirrorValidator, ReconciliationFailureReason, RedisViewReaderClient, ReferenceForkCandidate,
-    ReferenceForkClassification, ReferenceForkConvergence, ReferenceForkObservation,
-    ReferenceForkProofAttempt, ReferenceForkProofRequest, ReferenceForkProofResult,
-    ReferenceForkRuntimeErrorCode, ReferenceForkStatus, ReferenceForkTracker,
-    ReferenceForkVerification, ReportKind, SummaryReport, ValidationEvent, ValidationInspection,
-    ValidatorConfig, DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
+    prove_reference_fork_cancellable, ClobBookReader, ClobBookReaderConfig, HistoryTracker,
+    JsonlWriter, MirrorValidator, ProofCancellation, ReconciliationFailureReason,
+    RedisViewReaderClient, ReferenceForkCandidate, ReferenceForkClassification,
+    ReferenceForkConvergence, ReferenceForkObservation, ReferenceForkProofAttempt,
+    ReferenceForkProofRequest, ReferenceForkProofResult, ReferenceForkRuntimeErrorCode,
+    ReferenceForkStatus, ReferenceForkTracker, ReferenceForkVerification, ReportKind,
+    SummaryReport, ValidationEvent, ValidationInspection, ValidatorConfig,
+    DEFAULT_EXCHANGE_FRESHNESS_MS, DEFAULT_PUBLICATION_FRESHNESS_MS,
 };
 #[cfg(test)]
 use pm_validator::{retirement::decode_catalog_observation, VIEW_SCHEMA_VERSION};
@@ -175,6 +176,7 @@ struct ReferenceProofCompletion {
 }
 
 struct ReferenceForkRuntime {
+    stop: ProofCancellation,
     writer: JsonlWriter<BufWriter<std::fs::File>>,
     tracker: ReferenceForkTracker,
     job_sender: Option<mpsc::Sender<ReferenceProofJob>>,
@@ -324,6 +326,7 @@ impl ReferenceForkRuntime {
         source: &str,
         run_id: &str,
         started_at_ms: u64,
+        stop: ProofCancellation,
     ) -> Result<Self, Box<dyn Error>> {
         let file = OpenOptions::new()
             .create(true)
@@ -337,6 +340,7 @@ impl ReferenceForkRuntime {
         let max_scan_bytes = config.max_scan_bytes;
         let gate_freshness_ms =
             u64::try_from(config.evidence_freshness.as_millis()).unwrap_or(u64::MAX);
+        let worker_stop = stop.clone();
         let worker = tokio::spawn(async move {
             while let Some(job) = job_receiver.recv().await {
                 let candidate_id = job.candidate.candidate_id.clone();
@@ -352,7 +356,7 @@ impl ReferenceForkRuntime {
                             observation,
                             convergence: job.convergence,
                         };
-                        Ok(prove_reference_fork(&redis, request).await)
+                        Ok(prove_reference_fork_cancellable(&redis, request, &worker_stop).await)
                     }
                     Err(error) => Err(error),
                 };
@@ -368,6 +372,7 @@ impl ReferenceForkRuntime {
             }
         });
         Ok(Self {
+            stop,
             writer: JsonlWriter::new(BufWriter::new(file)),
             tracker: ReferenceForkTracker::new(run_id, started_at_ms),
             job_sender: Some(job_sender),
@@ -392,6 +397,9 @@ impl ReferenceForkRuntime {
         event: &ValidationEvent,
         inspection: &ValidationInspection,
     ) -> Result<(), Box<dyn Error>> {
+        if self.stop.is_requested() {
+            return Ok(());
+        }
         let candidate =
             match self
                 .tracker
@@ -441,6 +449,9 @@ impl ReferenceForkRuntime {
         event: &ValidationEvent,
         inspection: &ValidationInspection,
     ) -> Result<(), Box<dyn Error>> {
+        if self.stop.is_requested() {
+            return Ok(());
+        }
         let candidates = self
             .tracker
             .pending_candidates_for_asset(&inspection.outcome.asset_id);
@@ -518,6 +529,9 @@ impl ReferenceForkRuntime {
     }
 
     fn queue_ready_retries(&mut self, now_ms: u64) -> Result<(), Box<dyn Error>> {
+        if self.stop.is_requested() {
+            return Ok(());
+        }
         self.expire_pending_candidates(now_ms)?;
         let candidate_ids = self
             .retained_candidates
@@ -711,7 +725,11 @@ impl ReferenceForkRuntime {
                         }
                     }
                     ReferenceForkProofResult::Unresolved(error) => {
-                        if error.code == ReferenceForkRuntimeErrorCode::ScanLimitExceeded {
+                        if matches!(
+                            error.code,
+                            ReferenceForkRuntimeErrorCode::ScanLimitExceeded
+                                | ReferenceForkRuntimeErrorCode::ShutdownRequested
+                        ) {
                             self.record_terminal(
                                 &completion.candidate_id,
                                 ReferenceForkStatus::Unresolved,
@@ -855,11 +873,16 @@ impl ReferenceForkRuntime {
 
     async fn stop_worker(&mut self) -> Result<(), Box<dyn Error>> {
         self.job_sender.take();
+        let first_drain = self.drain_results();
+        if first_drain.is_err() {
+            self.stop.request_stop();
+        }
         if let Some(worker) = self.worker.take() {
             if let Err(error) = worker.await {
                 eprintln!("pm-validator: reference-fork proof worker failed: {error}");
             }
         }
+        first_drain?;
         self.drain_results()?;
         for candidate_id in self.open_candidates.iter().cloned().collect::<Vec<_>>() {
             self.record_terminal(
@@ -1018,6 +1041,7 @@ fn proof_reason_is_irrecoverable(reason: ReconciliationFailureReason) -> bool {
             | ReconciliationFailureReason::PrefixClassificationMismatch
             | ReconciliationFailureReason::PrefixEvidenceMissing
             | ReconciliationFailureReason::PrefixEvidenceTruncated
+            | ReconciliationFailureReason::ShutdownRequested
     )
 }
 
@@ -1434,7 +1458,28 @@ fn record_validation<W: Write>(
     Ok(())
 }
 
-async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
+async fn run_with_cli(cli: Cli) -> Result<(), Box<dyn Error>> {
+    // Register before any catalog/network work; an async signal function registers too late.
+    let signal = shutdown_signal()?;
+    let stop = ProofCancellation::default();
+    let signal_stop = stop.clone();
+    let listener = tokio::spawn(async move {
+        let result = signal.await;
+        signal_stop.request_stop();
+        result
+    });
+    let result = run_with_cli_until_stopped(cli, stop).await;
+    listener.abort();
+    if let Ok(signal_result) = listener.await {
+        signal_result?;
+    }
+    result
+}
+
+async fn run_with_cli_until_stopped(
+    mut cli: Cli,
+    stop: ProofCancellation,
+) -> Result<(), Box<dyn Error>> {
     if cli.legacy_freshness_used {
         eprintln!(
             "pm-validator: --freshness-ms/PM_VALIDATOR_FRESHNESS_MS is deprecated; migrate to the exchange/publication-specific settings"
@@ -1448,9 +1493,10 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
                 cli.redis_timeout,
                 cli.publication_freshness,
             )?;
-            match reader.read_assets().await {
-                Ok(assets) => cli.assets = assets,
-                Err(error) => {
+            match stop.run(reader.read_assets()).await {
+                Some(Ok(assets)) => cli.assets = assets,
+                None => {}
+                Some(Err(error)) => {
                     eprintln!(
                         "pm-validator: initial catalog read failed; first round will remain fail-closed until refresh succeeds: {error}"
                     );
@@ -1502,6 +1548,7 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
                     .expect("reference-fork mode requires catalog source"),
                 &run_id,
                 started_at_ms,
+                stop.clone(),
             )
         })
         .transpose()?;
@@ -1513,107 +1560,117 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
     summary_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reference_retry_tick = interval(Duration::from_millis(REFERENCE_PROOF_RETRY_TICK_MS));
     reference_retry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     let mut draining = false;
 
-    loop {
-        if !draining && run_limit_reached(cli.max_run, run_started.elapsed()) {
-            draining = true;
-            eprintln!("pm-validator: soft run limit reached; recording raw validations while draining existing proof candidates");
-        }
-        // This loop boundary is never inside a partially written validation round.
-        if draining && rounds_completed > 0 && proofs_drained(reference_fork.as_ref()) {
-            break;
-        }
-        tokio::select! {
-            result = &mut shutdown => {
-                result?;
+    let loop_result: Result<(), Box<dyn Error>> = async {
+        loop {
+            if stop.is_requested() {
                 break;
             }
-            _ = validation_tick.tick() => {
-                let mut catalog_refresh_succeeded = catalog_reader.is_none();
-                let mut retirement_context = None;
-                if let Some(reader) = catalog_reader.as_mut() {
-                    match reader.read_round().await {
-                        Ok((assets, context)) => {
-                            retirement_context = context;
-                            cli.assets = assets;
-                            catalog_refresh_succeeded = true;
-                        }
-                        Err(error) => {
-                            eprintln!("pm-validator: catalog refresh failed; retaining last valid asset set: {error}");
+            if !draining && run_limit_reached(cli.max_run, run_started.elapsed()) {
+                draining = true;
+                eprintln!("pm-validator: soft run limit reached; recording raw validations while draining existing proof candidates");
+            }
+            // This loop boundary is never inside a partially written validation round.
+            if draining && rounds_completed > 0 && proofs_drained(reference_fork.as_ref()) {
+                break;
+            }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                _ = validation_tick.tick() => {
+                    if stop.is_requested() {
+                        break;
+                    }
+                    let mut catalog_refresh_succeeded = catalog_reader.is_none();
+                    let mut retirement_context = None;
+                    if let Some(reader) = catalog_reader.as_mut() {
+                        match stop.run(reader.read_round()).await {
+                            None => break,
+                            Some(Ok((assets, context))) => {
+                                retirement_context = context;
+                                cli.assets = assets;
+                                catalog_refresh_succeeded = true;
+                            }
+                            Some(Err(error)) => {
+                                eprintln!("pm-validator: catalog refresh failed; retaining last valid asset set: {error}");
+                            }
                         }
                     }
-                }
-                let round = rounds_completed.saturating_add(1);
-                let expected_assets = cli.assets.clone();
-                history.begin_round(
-                    round,
-                    unix_timestamp_ms(),
-                    expected_assets.clone(),
-                    catalog_refresh_succeeded,
-                );
-                for asset_id in &expected_assets {
-                    let mut inspection = validator.inspect_asset(asset_id).await;
-                    if let (Some(reader), Some(context)) = (&catalog_reader, &retirement_context) {
-                        if let Err(error) = reader.redis.inspect_catalog_retirement(context, &mut inspection).await {
-                            eprintln!("pm-validator: retirement evidence unavailable for {asset_id}: {error}");
-                        }
-                    }
-                    record_validation(
-                        &mut history,
-                        &mut jsonl,
-                        reference_fork.as_mut(),
+                    let round = rounds_completed.saturating_add(1);
+                    let expected_assets = cli.assets.clone();
+                    history.begin_round(
                         round,
-                        &inspection,
-                        || !run_limit_reached(cli.max_run, run_started.elapsed()),
-                    )?;
+                        unix_timestamp_ms(),
+                        expected_assets.clone(),
+                        catalog_refresh_succeeded,
+                    );
+                    for asset_id in &expected_assets {
+                        let Some(mut inspection) = stop.run(validator.inspect_asset(asset_id)).await else {
+                            break;
+                        };
+                        if let (Some(reader), Some(context)) = (&catalog_reader, &retirement_context) {
+                            if let Some(Err(error)) = stop.run(reader.redis.inspect_catalog_retirement(context, &mut inspection)).await {
+                                eprintln!("pm-validator: retirement evidence unavailable for {asset_id}: {error}");
+                            }
+                        }
+                        record_validation(
+                            &mut history,
+                            &mut jsonl,
+                            reference_fork.as_mut(),
+                            round,
+                            &inspection,
+                            || !stop.is_requested() && !run_limit_reached(cli.max_run, run_started.elapsed()),
+                        )?;
+                        if stop.is_requested() {
+                            break;
+                        }
+                    }
+                    // A cancelled round is finalized with its actual missing/non-comparable assets.
+                    // FINAL closes the output; it does not make partial coverage complete.
+                    let _ = history.complete_round(round, unix_timestamp_ms());
+                    rounds_completed = round;
+                    if cli.once || stop.is_requested() {
+                        break;
+                    }
+                    let report = history.summary(
+                        unix_timestamp_ms(),
+                        rounds_completed,
+                        ReportKind::Periodic,
+                    );
+                    jsonl.write_record(&report)?;
+                    if let Some(reference) = reference_fork.as_mut() {
+                        reference.drain_results()?;
+                        reference.write_summary(&report)?;
+                    }
+                    write_summary_stdout(&report)?;
                 }
-                let _ = history.complete_round(round, unix_timestamp_ms());
-                rounds_completed = round;
-                if cli.once {
-                    break;
+                _ = summary_tick.tick() => {
+                    let report = history.summary(
+                        unix_timestamp_ms(),
+                        rounds_completed,
+                        ReportKind::Periodic,
+                    );
+                    jsonl.write_record(&report)?;
+                    if let Some(reference) = reference_fork.as_mut() {
+                        reference.drain_results()?;
+                        reference.write_summary(&report)?;
+                    }
+                    write_summary_stdout(&report)?;
                 }
-                let report = history.summary(
-                    unix_timestamp_ms(),
-                    rounds_completed,
-                    ReportKind::Periodic,
-                );
-                jsonl.write_record(&report)?;
-                if let Some(reference) = reference_fork.as_mut() {
-                    reference.drain_results()?;
-                    reference.write_summary(&report)?;
-                }
-                write_summary_stdout(&report)?;
-            }
-            _ = summary_tick.tick() => {
-                let report = history.summary(
-                    unix_timestamp_ms(),
-                    rounds_completed,
-                    ReportKind::Periodic,
-                );
-                jsonl.write_record(&report)?;
-                if let Some(reference) = reference_fork.as_mut() {
-                    reference.drain_results()?;
-                    reference.write_summary(&report)?;
-                }
-                write_summary_stdout(&report)?;
-            }
-            _ = reference_retry_tick.tick(), if reference_fork.is_some() => {
-                if let Some(reference) = reference_fork.as_mut() {
-                    reference.drain_results()?;
-                    let now_ms = unix_timestamp_ms();
-                    reference.expire_pending_candidates(now_ms)?;
-                    reference.queue_ready_retries(now_ms)?;
+                _ = reference_retry_tick.tick(), if reference_fork.is_some() => {
+                    if let Some(reference) = reference_fork.as_mut() {
+                        reference.drain_results()?;
+                        let now_ms = unix_timestamp_ms();
+                        reference.expire_pending_candidates(now_ms)?;
+                        reference.queue_ready_retries(now_ms)?;
+                    }
                 }
             }
         }
-    }
 
-    if let Some(reference) = reference_fork.as_mut() {
-        reference.stop_worker().await?;
-    }
+        Ok(())
+    }.await;
+    finish_validation_loop(loop_result, reference_fork.as_mut(), &stop).await?;
     let final_report = history.summary(unix_timestamp_ms(), rounds_completed, ReportKind::Final);
     jsonl.write_record(&final_report)?;
     if let Some(reference) = reference_fork.as_mut() {
@@ -1621,6 +1678,24 @@ async fn run_with_cli(mut cli: Cli) -> Result<(), Box<dyn Error>> {
     }
     write_summary_stdout(&final_report)?;
     Ok(())
+}
+
+/// Every loop exit owns the proof worker until it has joined. Preserve the initiating error;
+/// a failed write must not detach a scanner or be followed by a misleading FINAL.
+async fn finish_validation_loop(
+    result: Result<(), Box<dyn Error>>,
+    reference: Option<&mut ReferenceForkRuntime>,
+    stop: &ProofCancellation,
+) -> Result<(), Box<dyn Error>> {
+    if result.is_err() {
+        stop.request_stop();
+    }
+    let cleanup = if let Some(reference) = reference {
+        reference.stop_worker().await
+    } else {
+        Ok(())
+    };
+    result.and(cleanup)
 }
 
 fn option_value<I>(
@@ -1748,17 +1823,20 @@ fn write_summary_stdout(report: &SummaryReport) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(unix)]
-async fn shutdown_signal() -> io::Result<()> {
+fn shutdown_signal() -> io::Result<impl std::future::Future<Output = io::Result<()>> + Send> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = terminate.recv() => Ok(()),
-    }
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => Ok(()),
+            _ = terminate.recv() => Ok(()),
+        }
+    })
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() -> io::Result<()> {
-    tokio::signal::ctrl_c().await
+fn shutdown_signal() -> io::Result<impl std::future::Future<Output = io::Result<()>> + Send> {
+    Ok(tokio::signal::ctrl_c())
 }
 
 #[cfg(test)]
@@ -1940,6 +2018,7 @@ mod tests {
         let (completions, result_receiver) = mpsc::unbounded_channel();
         let run_id = "soft-limit-test";
         let mut reference = ReferenceForkRuntime {
+            stop: ProofCancellation::default(),
             writer: JsonlWriter::new(BufWriter::new(
                 OpenOptions::new()
                     .write(true)
@@ -2158,6 +2237,288 @@ mod tests {
             == serde_json::json!(["validator_stopped_before_proof_completed"])));
         drop(reference);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_joins_worker_and_terminalizes_active_queued_and_waiting_candidates() {
+        for writer_error in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let path = env::temp_dir().join(format!(
+                "pm-validator-stop-worker-{}-{writer_error}.jsonl",
+                std::process::id()
+            ));
+            let cli = parse_cli(
+                &[
+                    "--catalog-source",
+                    "crypto-hourly",
+                    "--reference-fork-output",
+                    path.to_str().unwrap(),
+                    "--reference-evidence-dir",
+                    env::temp_dir().to_str().unwrap(),
+                ],
+                &[],
+            )
+            .unwrap();
+            let stop = ProofCancellation::default();
+            let mut reference = ReferenceForkRuntime::new(
+                cli.reference_fork.as_ref().unwrap(),
+                &format!("redis://{}/", listener.local_addr().unwrap()),
+                Duration::from_secs(15),
+                "crypto-hourly",
+                "explicit-stop",
+                unix_timestamp_ms(),
+                stop.clone(),
+            )
+            .unwrap();
+            let mut history = HistoryTracker::new("explicit-stop", unix_timestamp_ms());
+            let mut raw = JsonlWriter::new(Vec::new());
+            for round in 1..=3 {
+                let inspection = run_limit_inspection("100", true);
+                record_validation(
+                    &mut history,
+                    &mut raw,
+                    Some(&mut reference),
+                    round,
+                    &inspection,
+                    || true,
+                )
+                .unwrap();
+            }
+            assert_eq!(reference.open_candidates.len(), 3);
+            for candidate in reference
+                .tracker
+                .pending_candidates_for_asset("asset-a")
+                .into_iter()
+                .take(2)
+            {
+                reference.retained_convergences.insert(
+                    candidate.candidate_id.clone(),
+                    test_convergence("convergence", unix_timestamp_ms()),
+                );
+                reference
+                    .retained_candidates
+                    .insert(candidate.candidate_id.clone(), candidate);
+            }
+            reference.queue_ready_retries(unix_timestamp_ms()).unwrap();
+            assert_eq!(reference.queued_candidates.len(), 2);
+            let (mut connection, _) =
+                tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut bytes = [0; 1024];
+            assert!(connection.read(&mut bytes).await.unwrap() > 0);
+            // The first proof is blocked in Redis while the second is queued and the third awaits
+            // convergence. None may wait out the 15-second operation timeout after explicit stop.
+            let (loop_result, expected_error) = if writer_error {
+                struct FailedWriter;
+                impl Write for FailedWriter {
+                    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                        Err(io::Error::other("original raw output failure"))
+                    }
+                    fn flush(&mut self) -> io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut failed_raw = JsonlWriter::new(FailedWriter);
+                let inspection = run_limit_inspection("100", true);
+                let error = record_validation(
+                    &mut history,
+                    &mut failed_raw,
+                    Some(&mut reference),
+                    4,
+                    &inspection,
+                    || true,
+                )
+                .unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("original raw output failure"));
+                (Err(error), Some(message))
+            } else {
+                stop.request_stop();
+                reference.queue_ready_retries(unix_timestamp_ms()).unwrap();
+                let inspection = run_limit_inspection("100", true);
+                record_validation(
+                    &mut history,
+                    &mut raw,
+                    Some(&mut reference),
+                    4,
+                    &inspection,
+                    || true,
+                )
+                .unwrap();
+                (Ok(()), None)
+            };
+            assert_eq!(reference.open_candidates.len(), 3);
+            let cleanup = tokio::time::timeout(
+                Duration::from_secs(3),
+                finish_validation_loop(loop_result, Some(&mut reference), &stop),
+            )
+            .await
+            .unwrap();
+            if let Some(message) = expected_error {
+                assert_eq!(cleanup.unwrap_err().to_string(), message);
+            } else {
+                cleanup.unwrap();
+            }
+            assert!(stop.is_requested());
+            assert!(reference.worker.is_none());
+            assert!(proofs_drained(Some(&reference)));
+            assert!(reference.job_sender.is_none());
+            let records = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let terminal = records
+                .iter()
+                .filter(|r| {
+                    r["record_type"] == "reference_fork_reconciliation" && r["status"] != "PENDING"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(terminal.len(), 3);
+            assert!(terminal.iter().all(|r| r["status"] == "UNRESOLVED"
+                && r["reason_codes"]
+                    == serde_json::json!(["validator_stopped_before_proof_completed"])));
+            assert!(
+                !records
+                    .iter()
+                    .any(|r| r["reason_codes"]
+                        == serde_json::json!(["proof_scan_attempts_exhausted"]))
+            );
+            assert_eq!(
+                String::from_utf8(raw.into_inner()).unwrap().lines().count(),
+                if writer_error { 3 } else { 4 }
+            );
+            drop(reference);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_cancels_first_asset_and_finalizes_missing_coverage() {
+        let rest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = env::temp_dir().join(format!(
+            "pm-validator-explicit-stop-{}.jsonl",
+            std::process::id()
+        ));
+        let cli = parse_cli(
+            &[
+                "--assets",
+                "a,b,c,d",
+                "--redis-url",
+                &format!("redis://{}/", redis.local_addr().unwrap()),
+                "--clob-url",
+                &format!("http://{}", rest.local_addr().unwrap()),
+                "--output",
+                path.to_str().unwrap(),
+                "--rest-timeout-ms",
+                "15000",
+                "--redis-timeout-ms",
+                "15000",
+            ],
+            &[],
+        )
+        .unwrap();
+        let stop = ProofCancellation::default();
+        let trigger = stop.clone();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = rest.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(first.read(&mut request).await.unwrap() > 0);
+            trigger.request_stop();
+            // A later connection would mean the cancelled round continued scheduling assets.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), rest.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            run_with_cli_until_stopped(cli, stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        let records = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1);
+        let final_record = &records[0];
+        assert_eq!(final_record["report_kind"], "FINAL");
+        assert_eq!(final_record["latest_round"]["complete"], false);
+        assert_eq!(final_record["latest_round"]["checked_asset_count"], 0);
+        assert_eq!(
+            final_record["latest_round"]["missing_asset_ids"],
+            serde_json::json!(["a", "b", "c", "d"])
+        );
+        assert_eq!(final_record["soak"]["pass"], false);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_during_initial_catalog_emits_no_invented_round() {
+        let redis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = env::temp_dir().join(format!(
+            "pm-validator-stop-catalog-{}.jsonl",
+            std::process::id()
+        ));
+        let reference_path = path.with_extension("reference.jsonl");
+        let cli = parse_cli(
+            &[
+                "--catalog-source",
+                "crypto-hourly",
+                "--redis-url",
+                &format!("redis://{}/", redis.local_addr().unwrap()),
+                "--output",
+                path.to_str().unwrap(),
+                "--redis-timeout-ms",
+                "15000",
+                "--reference-fork-output",
+                reference_path.to_str().unwrap(),
+                "--reference-evidence-dir",
+                env::temp_dir().to_str().unwrap(),
+            ],
+            &[],
+        )
+        .unwrap();
+        let stop = ProofCancellation::default();
+        let trigger = stop.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = redis.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            trigger.request_stop();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            run_with_cli_until_stopped(cli, stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        for output in [&path, &reference_path] {
+            let records = std::fs::read_to_string(output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["report_kind"], "FINAL");
+            if output == &path {
+                assert_eq!(records[0]["rounds_completed"], 0);
+                assert!(records[0]["latest_round"].is_null());
+            } else {
+                assert_eq!(records[0]["counts"]["candidates"], 0);
+            }
+            std::fs::remove_file(output).unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]

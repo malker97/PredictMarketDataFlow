@@ -390,6 +390,8 @@ fn rejected_fresh_session_dump_requeues_only_that_asset_in_current_generation() 
     protocol.on_subscribe_success(Duration::from_secs(2));
     let current_generation = protocol.shared_connection_state().snapshot().generation;
     assert_eq!(current_generation, 3);
+    let reissued = protocol.drain_resync_requests(); // the driver flushes before receiving frames
+    assert_eq!(reissued.len(), 2);
 
     let rollback = signed_snapshot(
         MARKET_A,
@@ -430,7 +432,10 @@ fn rejected_fresh_session_dump_requeues_only_that_asset_in_current_generation() 
     let request = &request[0];
     assert_eq!(request.asset_id, ASSET_A_YES);
     assert_eq!(request.market, MARKET_A);
-    assert_eq!(request.trigger, ResyncTrigger::Disconnected);
+    assert!(matches!(
+        request.trigger,
+        ResyncTrigger::IntegrityFault(DirtyReason::SnapshotRollback { .. })
+    ));
     assert_eq!(request.connection_generation, current_generation);
 
     let books = protocol.books();
@@ -491,6 +496,7 @@ fn invalid_first_dump_preserves_authority_until_one_verified_recovery() {
         let _ = protocol.drain_resync_requests();
         protocol.on_connected(Duration::from_secs(2));
         protocol.on_subscribe_success(Duration::from_secs(2));
+        assert_eq!(protocol.drain_resync_requests().len(), 2);
 
         let mut invalid = signed_snapshot(
             MARKET_A,
@@ -1008,12 +1014,28 @@ impl WsTransport for InMemoryTransport {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
     {
-        if let Some(message) = self.incoming.pop_front() {
-            Box::pin(async move { Ok(Some(message)) })
-        } else {
-            Box::pin(pending())
-        }
+        Box::pin(async move {
+            if let Some(message) = self.incoming.pop_front() {
+                Ok(Some(message))
+            } else {
+                pending().await
+            }
+        })
     }
+}
+
+#[tokio::test]
+async fn unpolled_in_memory_receive_does_not_consume_a_message() {
+    let mut transport = InMemoryTransport {
+        incoming: VecDeque::from([InboundMessage::Text("exact-message".to_owned())]),
+        ..InMemoryTransport::default()
+    };
+    drop(transport.receive());
+    assert_eq!(
+        transport.receive().await.unwrap(),
+        Some(InboundMessage::Text("exact-message".to_owned()))
+    );
+    assert!(transport.incoming.is_empty());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1033,6 +1055,156 @@ struct ControlledTransport {
     stalled: Option<ControlledOperation>,
     operations: mpsc::UnboundedSender<ControlledOperation>,
     incoming: mpsc::UnboundedReceiver<InboundMessage>,
+}
+
+struct SubscribeFlushProbe {
+    inner: ControlledTransport,
+    connections: u32,
+    checked: bool,
+    resync: mpsc::UnboundedReceiver<pm_marketdata::ResyncRequest>,
+    observed: mpsc::UnboundedSender<Vec<pm_marketdata::ResyncRequest>>,
+}
+
+impl WsTransport for SubscribeFlushProbe {
+    fn connect<'a>(
+        &'a mut self,
+        endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        self.connections += 1;
+        self.inner.connect(endpoint)
+    }
+    fn send<'a>(
+        &'a mut self,
+        message: OutboundMessage,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        self.inner.send(message)
+    }
+    fn receive(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<InboundMessage>, TransportError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            if self.connections == 2 && !self.checked {
+                self.checked = true;
+                let requests =
+                    std::iter::from_fn(|| self.resync.try_recv().ok()).collect::<Vec<_>>();
+                assert_eq!(requests.iter().filter(|r| r.connection_generation == 3).count(), 2,
+                    "current subscription recovery must be delivered before this first receive poll");
+                self.observed.send(requests).unwrap();
+            }
+            self.inner.receive().await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_flushes_current_recovery_before_first_receive() {
+    let (inner, incoming, mut operations) = controlled_transport(None);
+    let (resync_sender, resync) = mpsc::unbounded_channel();
+    let (observed, mut checked) = mpsc::unbounded_channel();
+    let transport = SubscribeFlushProbe {
+        inner,
+        connections: 0,
+        checked: false,
+        resync,
+        observed,
+    };
+    let mut client = MarketWsClient::new(
+        transport,
+        synced_test_books(),
+        MarketWsConfig::default(),
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap()
+    .with_resync_sender(resync_sender);
+    let books = client.protocol().shared_books();
+    let connection = client.protocol().shared_connection_state();
+    let (commands, mut receiver) = mpsc::channel(1);
+    let run = tokio::spawn(async move { client.run(&mut receiver).await });
+    observe_operation(&mut operations, ControlledOperation::Subscribe).await;
+    incoming.send(InboundMessage::Close).unwrap();
+    let requests = checked
+        .recv()
+        .await
+        .expect("second connection must poll receive");
+    let old = requests
+        .iter()
+        .filter(|r| r.connection_generation == 2)
+        .collect::<Vec<_>>();
+    let current = requests
+        .iter()
+        .filter(|r| r.connection_generation == 3)
+        .collect::<Vec<_>>();
+    assert_eq!(old.len(), 2);
+    assert_eq!(connection.snapshot().generation, 3);
+    for request in current {
+        assert_eq!(
+            request.trigger,
+            ResyncTrigger::CurrentSubscribedTransportRecovery {
+                disconnected_generation: 2
+            }
+        );
+        assert_eq!(
+            request.recovery_token,
+            old.iter()
+                .find(|r| r.asset_id == request.asset_id)
+                .unwrap()
+                .recovery_token
+        );
+        assert_eq!(
+            request.recovery_token,
+            books
+                .read()
+                .get(&request.asset_id)
+                .unwrap()
+                .recovery_token()
+        );
+    }
+    // No market message was delivered on the new connection, and no timer is needed to flush.
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    run.await.unwrap().unwrap();
+}
+
+#[test]
+fn actual_fresh_snapshot_rollback_keeps_its_origin_when_dirty_or_resyncing() {
+    for already_resyncing in [false, true] {
+        let mut protocol = protocol_with_market();
+        protocol.on_connected(Duration::ZERO);
+        protocol.on_subscribe_success(Duration::ZERO);
+        install_initial_books(&mut protocol);
+        protocol.on_disconnected(Duration::from_secs(1));
+        protocol.drain_resync_requests();
+        protocol.on_connected(Duration::from_secs(2));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        protocol.drain_resync_requests();
+        if already_resyncing {
+            protocol
+                .shared_books()
+                .write()
+                .get_mut(ASSET_A_YES)
+                .unwrap()
+                .begin_resync("1000")
+                .unwrap();
+        }
+        let snapshot = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            "999",
+            vec![level("0.45", "80")],
+            vec![level("0.55", "90")],
+        );
+        protocol.handle_json_value(book_event_value(&snapshot));
+        let requests = protocol.drain_resync_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].trigger,
+            ResyncTrigger::IntegrityFault(DirtyReason::SnapshotRollback {
+                current_timestamp: "1000".to_owned(),
+                snapshot_timestamp: "999".to_owned(),
+            })
+        );
+    }
 }
 
 impl WsTransport for ControlledTransport {
@@ -1587,14 +1759,17 @@ async fn quiet_timer_finalizes_last_multi_event_batch_without_resync() {
         }],
         timestamp: "1001".to_owned(),
     });
-    let transport = InMemoryTransport {
-        incoming: VecDeque::from([
-            InboundMessage::Text(book_event_value(&initial).to_string()),
-            InboundMessage::Text(serde_json::to_string(&first).unwrap()),
-            InboundMessage::Text(serde_json::to_string(&second).unwrap()),
-        ]),
-        ..InMemoryTransport::default()
-    };
+    let (transport, incoming, _operations) = controlled_transport(None);
+    incoming
+        .send(InboundMessage::Text(book_event_value(&initial).to_string()))
+        .unwrap();
+    // Both mutations belong to this one wire batch. A quiet timer may legitimately run
+    // between separate frames; cancelling a receive must not consume an unhandled frame.
+    incoming
+        .send(InboundMessage::Text(
+            serde_json::to_string(&[first, second]).unwrap(),
+        ))
+        .unwrap();
     let config = MarketWsConfig {
         stable_connection_period: Duration::from_secs(30),
         ping_interval: Duration::from_secs(30),
@@ -1609,13 +1784,33 @@ async fn quiet_timer_finalizes_last_multi_event_batch_without_resync() {
         NoopLatencyObserver,
     )
     .unwrap();
+    let shared_books = client.protocol().shared_books();
     let (commands, mut receiver) = mpsc::channel(1);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let completion = tokio::spawn(async move {
+        let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sample = {
+                    let books = shared_books.read();
+                    let book = books.get(ASSET_A_YES).unwrap();
+                    (
+                        book.sync_state().kind(),
+                        book.counters().pending_batch_flushes,
+                    )
+                };
+                if sample.1 > 0 {
+                    break sample;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        // Always stop the client, including when the observation deadline fails.
         commands.send(WsCommand::Shutdown).await.unwrap();
+        observed.expect("the complete pending batch must reach the quiet finalizer")
     });
 
     client.run(&mut receiver).await.unwrap();
+    assert_eq!(completion.await.unwrap(), (SyncStateKind::Synced, 1));
     let (mut protocol, _, _, _) = client.into_parts();
     {
         let books = protocol.books();
@@ -1852,6 +2047,8 @@ async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order
     books.record_reference_ws_mutation(
         ASSET_A_YES,
         ReferenceTransition {
+            replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::ApplyBook],
+            mutation_started_at_ms: 1,
             source: ReferenceMutationSource::WsBook,
             disposition: ReferenceDisposition::VerifiedRoot,
             connection_generation: None,
@@ -1864,6 +2061,8 @@ async fn causal_lineage_tracks_max_raw_id_when_lock_order_differs_from_raw_order
     books.record_reference_ws_mutation(
         ASSET_A_YES,
         ReferenceTransition {
+            replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::PriceChange],
+            mutation_started_at_ms: 1,
             source: ReferenceMutationSource::WsPriceChange,
             disposition: ReferenceDisposition::VerifiedMutation,
             connection_generation: None,
@@ -2049,6 +2248,8 @@ async fn rest_root_before_fresh_dump_allows_normal_ws_mutation_but_not_a_new_gen
         books.record_reference_ws_mutation(
             ASSET_A_YES,
             ReferenceTransition {
+                replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::CompleteResync],
+                mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::RestResync,
                 disposition: ReferenceDisposition::VerifiedRoot,
                 connection_generation: Some(generation),
@@ -2637,4 +2838,284 @@ async fn same_session_resync_replay_cannot_replace_lineage_with_snapshot_only_ro
     tokio::fs::remove_file(raw_path).await.unwrap();
     tokio::fs::remove_file(index_path).await.unwrap();
     tokio::fs::remove_file(journal_path).await.unwrap();
+}
+
+struct ReplayJournalFixture {
+    root: std::path::PathBuf,
+    protocol: MarketWsProtocol,
+    recorder: pm_marketdata::AsyncJsonlRecorder,
+    journal: ReferenceJournalHandle,
+    raw_writer: tokio::task::JoinHandle<std::io::Result<pm_marketdata::RecordingWriterReport>>,
+    journal_writer: tokio::task::JoinHandle<std::io::Result<pm_marketdata::RecordingWriterReport>>,
+}
+
+impl ReplayJournalFixture {
+    async fn new(label: &str, capacity: usize) -> Self {
+        Self::with_protocol(label, capacity, protocol_with_market()).await
+    }
+
+    async fn with_protocol(label: &str, capacity: usize, mut protocol: MarketWsProtocol) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "pm-replay-journal-{label}-{}-{nonce}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let (recorder, raw_writer) =
+            pm_marketdata::AsyncJsonlRecorder::create_rotating_with_run_id(
+                root.join("raw.jsonl"),
+                capacity,
+                1024 * 1024,
+                "replay-journal-test",
+            )
+            .await
+            .unwrap();
+        let (journal, journal_writer) =
+            ReferenceJournalHandle::create(root.join("journal.jsonl"), capacity, recorder.status())
+                .await
+                .unwrap();
+        protocol.install_reference_journal(journal.clone());
+        protocol.on_connected(Duration::from_secs(1));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        Self {
+            root,
+            protocol,
+            recorder,
+            journal,
+            raw_writer,
+            journal_writer,
+        }
+    }
+
+    fn record(&mut self, payload: Value) {
+        let _ingress = self.recorder.begin_ingress();
+        let receipt = self
+            .recorder
+            .try_record_with_receipt(RecordingLine::new(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros() as u64,
+                RecordingKind::WsEvent,
+                payload.clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        self.protocol
+            .handle_recorded_json_value(payload, Some(receipt));
+    }
+
+    async fn finish(self) -> Vec<Value> {
+        drop(self.protocol);
+        self.journal.shutdown().await.unwrap();
+        self.journal_writer.await.unwrap().unwrap();
+        drop(self.recorder);
+        self.raw_writer.await.unwrap().unwrap();
+        let records = tokio::fs::read_to_string(self.root.join("journal.jsonl"))
+            .await
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        tokio::fs::remove_dir_all(self.root).await.unwrap();
+        records
+    }
+}
+
+#[tokio::test]
+async fn last_trade_false_overflow_still_records_the_actual_mutation() {
+    let mut f = ReplayJournalFixture::new("last-trade-overflow", 8192).await;
+    let root = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "10")],
+        vec![level("0.6", "10")],
+    );
+    let mut missing = book_event_value(&root);
+    for key in [
+        "min_order_size",
+        "tick_size",
+        "neg_risk",
+        "last_trade_price",
+    ] {
+        missing.as_object_mut().unwrap().remove(key);
+    }
+    f.record(missing);
+    let delta = json!({"event_type":"price_change","market":MARKET_A,"timestamp":"1001","price_changes":[{"asset_id":ASSET_A_YES,"price":"0.4","size":"11","side":"BUY","hash":"f".repeat(40)}]});
+    for _ in 0..pm_orderbook::RESYNC_DELTA_BUFFER_CAPACITY {
+        f.record(delta.clone());
+    }
+    let before = f
+        .protocol
+        .books()
+        .get(ASSET_A_YES)
+        .unwrap()
+        .recovery_token();
+    assert_eq!(
+        f.protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .resync_buffered_delta_count(),
+        pm_orderbook::RESYNC_DELTA_BUFFER_CAPACITY
+    );
+    f.record(json!({"event_type":"last_trade_price","market":MARKET_A,"asset_id":ASSET_A_NO,"price":"0.5","size":"1","side":"BUY","timestamp":"1002"}));
+    let after = f
+        .protocol
+        .books()
+        .get(ASSET_A_YES)
+        .unwrap()
+        .recovery_token();
+    assert_ne!(before, after);
+    assert_eq!(
+        f.protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .resync_buffered_delta_count(),
+        0
+    );
+    let rows = f.finish().await;
+    let event = rows
+        .iter()
+        .rev()
+        .find(|row| row["asset_id"] == ASSET_A_YES && row["source"] == "ws_last_trade_price")
+        .unwrap();
+    assert_eq!(event["schema_version"], 3);
+    assert_eq!(event["replay_actions"], json!([{"kind":"last_trade"}]));
+    assert_eq!(event["before"]["recovery_revision"], before.revision);
+    assert_eq!(event["after"]["recovery_revision"], after.revision);
+}
+
+#[tokio::test]
+async fn same_asset_condition_remap_retires_old_identity_and_creates_pristine_origin() {
+    for changed in [false, true] {
+        let mut f = ReplayJournalFixture::new("condition-remap", 64).await;
+        let old = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            "1000",
+            vec![level("0.4", "10")],
+            vec![level("0.6", "10")],
+        );
+        f.record(book_event_value(&old));
+        let old_root = f
+            .protocol
+            .books()
+            .reference_evidence(ASSET_A_YES)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        let previous = market(MARKET_A, ASSET_A_YES, ASSET_A_NO);
+        let current = market("replacement-market", ASSET_A_YES, ASSET_A_NO);
+        let diff = if changed {
+            pm_marketdata::SubscriptionDiff {
+                changed: vec![pm_marketdata::ChangedMarket {
+                    previous,
+                    current: current.clone(),
+                }],
+                ..Default::default()
+            }
+        } else {
+            pm_marketdata::SubscriptionDiff {
+                removed: vec![previous],
+                added: vec![current.clone()],
+                ..Default::default()
+            }
+        };
+        let update = f.protocol.apply_subscription_diff(&diff).unwrap();
+        assert!(update.removed_assets.iter().any(|id| id == ASSET_A_YES));
+        assert!(update.added_assets.iter().any(|id| id == ASSET_A_YES));
+        let evidence = f.protocol.books().reference_evidence(ASSET_A_YES).unwrap();
+        assert!(!evidence.lineage.is_complete());
+        assert_eq!(
+            *f.protocol.books().get(ASSET_A_YES).unwrap(),
+            OrderBook::new(ASSET_A_YES, "replacement-market")
+        );
+        let new = signed_snapshot(
+            "replacement-market",
+            ASSET_A_YES,
+            "1001",
+            vec![level("0.4", "12")],
+            vec![level("0.6", "10")],
+        );
+        f.record(book_event_value(&new));
+        let new_root = f
+            .protocol
+            .books()
+            .reference_evidence(ASSET_A_YES)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        assert!(new_root > old_root);
+        let rows = f.finish().await;
+        let genesis = rows
+            .iter()
+            .find(|row| {
+                row["asset_id"] == ASSET_A_YES
+                    && row["condition_id"] == "replacement-market"
+                    && row["disposition"] == "bootstrap_origin"
+            })
+            .unwrap();
+        assert!(genesis["causal_seq"].as_u64().unwrap() > old_root);
+        assert!(genesis["causal_seq"].as_u64().unwrap() < new_root);
+        assert!(rows.iter().any(|row| row["asset_id"] == ASSET_A_YES
+            && row["condition_id"] == MARKET_A
+            && row["barrier_reason"] == "asset_retired"));
+    }
+}
+
+#[tokio::test]
+async fn attaching_journal_after_a_mutation_cannot_invent_pristine_genesis() {
+    let mut protocol = protocol_with_market();
+    let seed = signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1000",
+        vec![level("0.4", "10")],
+        vec![level("0.6", "10")],
+    );
+    protocol.handle_json_value(book_event_value(&seed));
+    assert!(protocol
+        .books()
+        .get(ASSET_A_YES)
+        .unwrap()
+        .sync_state()
+        .is_synced());
+    let f = ReplayJournalFixture::with_protocol("late-attach", 64, protocol).await;
+    assert!(!f
+        .protocol
+        .books()
+        .reference_evidence(ASSET_A_YES)
+        .unwrap()
+        .lineage
+        .is_complete());
+    let records = f.finish().await;
+    assert!(!records
+        .iter()
+        .any(|r| r["asset_id"] == ASSET_A_YES && r["source"] == "asset_genesis"));
+    assert!(records
+        .iter()
+        .any(|r| r["asset_id"] == ASSET_A_NO && r["source"] == "asset_genesis"));
+}
+
+#[tokio::test]
+async fn partial_genesis_enqueue_failure_never_exposes_a_complete_origin() {
+    let f = ReplayJournalFixture::new("queue-full", 1).await;
+    for asset in [ASSET_A_YES, ASSET_A_NO] {
+        let evidence = f.protocol.books().reference_evidence(asset).unwrap();
+        assert!(!evidence.lineage.is_complete());
+        assert!(evidence.lineage.replay_dependency.is_none());
+        assert!(evidence.lineage.root_causal_seq.is_none());
+        assert!(evidence.global_invalidation_epoch > 0);
+    }
+    f.finish().await;
 }

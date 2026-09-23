@@ -26,7 +26,10 @@ use crate::reference_evidence::{
     ReferenceAssetEvidence, ReferenceBookState, ReferenceIngressFence, ReferenceJournalCheckpoint,
     ReferenceLineageDescriptor, REFERENCE_EVIDENCE_SCHEMA_VERSION,
 };
-use crate::ws::{RetiredReferenceAsset, SharedBookSet};
+use crate::reference_evidence::{
+    ReferenceClosedPrefixSeal, ReferenceClosedPrefixV1, ReferenceMaterializedAnchor,
+};
+use crate::ws::{ClosedReferencePrefix, RetiredReferenceAsset, SharedBookSet};
 
 /// Schema version embedded in every v2 JSON materialized view.
 pub const REDIS_VIEW_SCHEMA_VERSION: u8 = 2;
@@ -65,6 +68,16 @@ pub fn retired_reference_evidence_key(
     format!(
         "pm:v2:{{asset:{asset_id}}}:retired-reference-evidence:{producer_instance_id}:{root_causal_seq}"
     )
+}
+
+/// Immutable authority for a root that closed while the asset remained live.
+#[must_use]
+pub fn closed_reference_evidence_key(
+    asset_id: &str,
+    producer_instance_id: &str,
+    root_causal_seq: u64,
+) -> String {
+    format!("pm:v2:{{asset:{asset_id}}}:closed-reference-evidence:{producer_instance_id}:{root_causal_seq}")
 }
 
 /// Redis gate that every evidence consumer must read before and after per-asset proof material.
@@ -452,6 +465,16 @@ pub type RedisViewFuture<'a> =
 pub type RedisEpochFuture<'a> =
     Pin<Box<dyn Future<Output = Result<u64, RedisViewError>> + Send + 'a>>;
 
+/// A fenced-out command is not a successful materialized publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedisAssetWriteOutcome {
+    Applied,
+    Superseded,
+}
+
+pub type RedisAssetWriteFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<RedisAssetWriteOutcome, RedisViewError>> + Send + 'a>>;
+
 /// Injectable Redis boundary. Catalog writes default to a no-op for source-compatible fakes.
 pub trait RedisViewClient: Send + Sync {
     /// Claims a Redis-monotonic producer epoch before any per-asset mutation is issued.
@@ -462,7 +485,15 @@ pub trait RedisViewClient: Send + Sync {
     ) -> RedisEpochFuture<'a>;
 
     /// Atomically writes one top document and, when present, its verified snapshot.
-    fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a>;
+    fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisAssetWriteFuture<'a>;
+
+    /// Closed-prefix documents use their own key/schema but the same immutable Redis transport.
+    fn write_closed_reference_evidence<'a>(
+        &'a self,
+        write: &'a RedisRetiredReferenceEvidenceWrite,
+    ) -> RedisViewFuture<'a> {
+        self.write_retired_reference_evidence(write)
+    }
 
     /// Deletes every materialized key for one catalog-retired asset.
     fn delete_asset<'a>(&'a self, delete: &'a RedisAssetDelete) -> RedisViewFuture<'a> {
@@ -570,7 +601,7 @@ impl RedisViewClient for RedisMaterializedViewClient {
         })
     }
 
-    fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
+    fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisAssetWriteFuture<'a> {
         Box::pin(async move {
             const SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -636,10 +667,16 @@ return 1
                 .arg(evidence_ttl)
                 .invoke_async(&mut connection)
                 .await;
-            result.map(|_| ()).map_err(|error| {
-                self.invalidate();
-                RedisViewError::new(error.to_string())
-            })
+            result
+                .map_err(|error| {
+                    self.invalidate();
+                    RedisViewError::new(error.to_string())
+                })
+                .and_then(|applied| match applied {
+                    1 => Ok(RedisAssetWriteOutcome::Applied),
+                    0 => Ok(RedisAssetWriteOutcome::Superseded),
+                    _ => Err(RedisViewError::new("invalid Redis asset write result")),
+                })
         })
     }
 
@@ -1325,6 +1362,15 @@ struct WorkerState {
     asset_lifecycle_revisions: BTreeMap<String, (u64, bool)>,
     retired_assets: BTreeMap<String, AssetIntent>,
     pending_retired_archives: BTreeMap<String, PendingRetiredArchive>,
+    pending_closed_archives: BTreeMap<String, PendingClosedArchive>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingClosedArchive {
+    capture: ClosedReferencePrefix,
+    anchor: ReferenceMaterializedAnchor,
+    frozen_write: Option<RedisRetiredReferenceEvidenceWrite>,
+    not_before: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -1372,6 +1418,7 @@ impl WorkerState {
             asset_lifecycle_revisions: BTreeMap::new(),
             retired_assets: BTreeMap::new(),
             pending_retired_archives: BTreeMap::new(),
+            pending_closed_archives: BTreeMap::new(),
         }
     }
 }
@@ -1400,6 +1447,29 @@ where
         loop {
             self.drain_overflow(&mut state);
             self.drain_retirements(&mut state);
+            for (capture, anchor) in self.books.write().take_closed_reference_prefixes() {
+                let key = closed_reference_evidence_key(
+                    &capture.closure.asset_id,
+                    &self.config.producer_instance_id,
+                    capture.prefix.root_causal_seq.unwrap_or(0),
+                );
+                if state.pending_closed_archives.len() < 256 {
+                    state
+                        .pending_closed_archives
+                        .entry(key)
+                        .or_insert(PendingClosedArchive {
+                            capture,
+                            anchor,
+                            frozen_write: None,
+                            not_before: Instant::now(),
+                        });
+                } else {
+                    tracing::error!(
+                        event_type = "closed_prefix_publish_overflow",
+                        "closed prefix publisher queue is full; no proof authority was published"
+                    );
+                }
+            }
             if self.force_full_resync.swap(false, Ordering::AcqRel) {
                 state.needs_full_resync = true;
             }
@@ -1493,6 +1563,30 @@ where
                             }
                         }
                         Err(error) => self.record_failure(&mut state, error),
+                    }
+                    continue;
+                }
+
+                if let Some(key) = state
+                    .pending_closed_archives
+                    .iter()
+                    .find(|(_, pending)| pending.not_before <= Instant::now())
+                    .map(|(key, _)| key.clone())
+                {
+                    let mut pending = state
+                        .pending_closed_archives
+                        .remove(&key)
+                        .expect("selected closed prefix exists");
+                    match self.publish_closed_archive(&mut pending).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            pending.not_before = Instant::now() + Duration::from_millis(50);
+                            state.pending_closed_archives.insert(key, pending);
+                        }
+                        Err(error) => {
+                            state.pending_closed_archives.insert(key, pending);
+                            self.record_failure(&mut state, error);
+                        }
                     }
                     continue;
                 }
@@ -1591,6 +1685,7 @@ where
                 if !state.needs_full_resync
                     && state.pending_assets.is_empty()
                     && state.pending_retired_archives.is_empty()
+                    && state.pending_closed_archives.is_empty()
                     && !state.health_due
                 {
                     break;
@@ -1612,7 +1707,7 @@ where
                         state.needs_full_resync = true;
                         state.heartbeat_republish_due = true;
                     }
-                    _ = evidence_checkpoint_retry.tick(), if !state.evidence_checkpoint_retry_assets.is_empty() || !state.pending_retired_archives.is_empty() => {
+                    _ = evidence_checkpoint_retry.tick() => {
                         self.schedule_evidence_checkpoint_retries(&mut state);
                     }
                     _ = reference_evidence_failure_tick(&self.reference_evidence_failure_notify) => {
@@ -1637,7 +1732,7 @@ where
                         state.needs_full_resync = true;
                         state.heartbeat_republish_due = true;
                     }
-                    _ = evidence_checkpoint_retry.tick(), if !state.evidence_checkpoint_retry_assets.is_empty() || !state.pending_retired_archives.is_empty() => {
+                    _ = evidence_checkpoint_retry.tick() => {
                         self.schedule_evidence_checkpoint_retries(&mut state);
                     }
                     _ = reference_evidence_failure_tick(&self.reference_evidence_failure_notify) => {
@@ -1655,7 +1750,10 @@ where
             .pending_assets
             .len()
             .saturating_add(state.retired_assets.len());
-        let pending_retired_archives = state.pending_retired_archives.len();
+        let pending_retired_archives = state
+            .pending_retired_archives
+            .len()
+            .saturating_add(state.pending_closed_archives.len());
         let drain_incomplete = pending_asset_intents != 0
             || pending_retired_archives != 0
             || state.retry_at.is_some()
@@ -2132,6 +2230,95 @@ where
         }
     }
 
+    async fn publish_closed_archive(
+        &self,
+        pending: &mut PendingClosedArchive,
+    ) -> Result<bool, RedisViewError> {
+        if pending.frozen_write.is_none() {
+            let fence_started_at_ms = unix_timestamp_ms();
+            let first = pending.capture.journal.ingress_sequences();
+            let checkpoint = pending.capture.journal.checkpoint();
+            let second = pending.capture.journal.ingress_sequences();
+            if checkpoint.run_id != self.config.producer_instance_id
+                || checkpoint.raw.run_id != self.config.producer_instance_id
+                || Some(checkpoint.raw.gap_epoch) != pending.capture.prefix.raw_gap_epoch
+                || !checkpoint.writer_alive
+                || !checkpoint.raw.writer_alive
+            {
+                tracing::warn!(event_type = "closed_prefix_seal_invalid", asset_id = %pending.capture.closure.asset_id,
+                        "closed prefix lost its writer/gap authority before sealing");
+                return Ok(true);
+            }
+            let ready = first == second
+                && first.0 == first.1
+                && checkpoint.raw.ingress_started_seq == first.0
+                && checkpoint.raw.ingress_completed_seq == first.1
+                && checkpoint.accepted_causal_seq == checkpoint.persisted_causal_seq
+                && checkpoint.persisted_causal_seq >= pending.capture.closure.causal_seq
+                && checkpoint.raw.accepted_record_id == checkpoint.raw.persisted_record_id
+                && pending.capture.prefix.max_raw_record_id.map_or_else(
+                    || pending.capture.prefix.is_journal_only(),
+                    |id| checkpoint.raw.persisted_record_id >= id,
+                );
+            if ready {
+                let archived_at_ms = self.next_published_at_ms();
+                let archive_revision = self.next_revision();
+                let global_invalidation_epoch =
+                    self.books.read().reference_global_invalidation_epoch();
+                let closure = pending.capture.closure.clone();
+                let root = pending.capture.prefix.root_causal_seq.unwrap_or(0);
+                let document = ReferenceClosedPrefixV1 {
+                    schema_version: 1,
+                    kind: "closed_prefix_v1".to_owned(),
+                    source: self.config.source.clone(),
+                    producer_instance_id: self.config.producer_instance_id.clone(),
+                    asset_id: closure.asset_id.clone(),
+                    condition_id: closure.condition_id.clone(),
+                    root_causal_seq: root,
+                    anchor: pending.anchor.clone(),
+                    prefix: pending.capture.prefix.clone(),
+                    closure,
+                    seal: ReferenceClosedPrefixSeal {
+                        archived_at_ms,
+                        archive_revision,
+                        global_invalidation_epoch,
+                        ingress_fence: crate::reference_evidence::ReferenceIngressFence {
+                            started_at_ms: fence_started_at_ms,
+                            ingress_seq: first.0,
+                        },
+                        journal: checkpoint,
+                    },
+                };
+                pending.frozen_write = Some(RedisRetiredReferenceEvidenceWrite {
+                    key: closed_reference_evidence_key(
+                        &document.asset_id,
+                        &document.producer_instance_id,
+                        root,
+                    ),
+                    json: serde_json::to_string(&document)
+                        .map_err(|error| RedisViewError::new(error.to_string()))?,
+                    expires_at_ms: archived_at_ms
+                        .saturating_add(duration_ms(self.config.retired_reference_evidence_ttl)),
+                });
+            } else {
+                // Writer/ingress settling is not a Redis outage and must not block live views.
+                return Ok(false);
+            }
+        }
+        timeout(
+            self.config.operation_timeout,
+            self.client.write_closed_reference_evidence(
+                pending
+                    .frozen_write
+                    .as_ref()
+                    .expect("closed prefix bytes are frozen"),
+            ),
+        )
+        .await
+        .map_err(|_| RedisViewError::new("closed prefix archive write timed out"))??;
+        Ok(true)
+    }
+
     async fn materialize_retired_reference_evidence(
         &self,
         intent: &AssetIntent,
@@ -2208,7 +2395,7 @@ where
         )
         .await
         {
-            Ok(Ok(())) => {
+            Ok(Ok(RedisAssetWriteOutcome::Applied)) => {
                 self.counters
                     .asset_writes_succeeded
                     .fetch_add(1, Ordering::Relaxed);
@@ -2217,8 +2404,33 @@ where
                         .snapshots_written
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                if let (Some(snapshot), RedisReferenceEvidenceWrite::Set { json, .. }) =
+                    (&write.snapshot, &write.reference_evidence)
+                {
+                    if let Ok(evidence) =
+                        serde_json::from_str::<RedisReferenceEvidenceDocument>(json)
+                    {
+                        if let Some(root) = evidence.lineage.root_causal_seq.filter(|root| {
+                            *root > 0
+                                && evidence.lineage.is_complete()
+                                && evidence.producer_instance_id == self.config.producer_instance_id
+                                && write.top_key == asset_top_key(&evidence.asset_id)
+                        }) {
+                            self.books.write().remember_reference_anchor(
+                                &evidence.asset_id,
+                                root,
+                                ReferenceMaterializedAnchor {
+                                    top_json: write.top_json.clone(),
+                                    snapshot_json: snapshot.json.clone(),
+                                    reference_evidence_json: json.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
                 Ok(())
             }
+            Ok(Ok(RedisAssetWriteOutcome::Superseded)) => Ok(()),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(RedisViewError::new(format!(
                 "asset write timed out after {} ms",
@@ -2639,9 +2851,10 @@ fn reference_evidence_readiness(
     let Some(tail_seq) = evidence.lineage.tail_causal_seq else {
         return ReferenceEvidenceReadiness::Unavailable;
     };
-    let Some(max_raw_id) = evidence.lineage.max_raw_record_id else {
+    let max_raw_id = evidence.lineage.max_raw_record_id;
+    if max_raw_id.is_none() && !evidence.lineage.is_journal_only() {
         return ReferenceEvidenceReadiness::Unavailable;
-    };
+    }
     let proof_is_current = evidence.lineage.is_complete()
         && evidence.lineage.run_id == producer_instance_id
         && evidence.journal.run_id == producer_instance_id
@@ -2662,7 +2875,7 @@ fn reference_evidence_readiness(
         || evidence.journal.accepted_causal_seq != evidence.journal.persisted_causal_seq
         || evidence.journal.raw.accepted_record_id != evidence.journal.raw.persisted_record_id
         || evidence.journal.persisted_causal_seq < tail_seq
-        || evidence.journal.raw.persisted_record_id < max_raw_id
+        || max_raw_id.is_some_and(|id| evidence.journal.raw.persisted_record_id < id)
     {
         ReferenceEvidenceReadiness::AwaitingPersistence
     } else {
@@ -2881,10 +3094,10 @@ mod tests {
             Box::pin(async { Ok(1) })
         }
 
-        fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
+        fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisAssetWriteFuture<'a> {
             Box::pin(async move {
                 lock_recover(&self.state).asset_writes.push(write.clone());
-                Ok(())
+                Ok(RedisAssetWriteOutcome::Applied)
             })
         }
 
@@ -3020,6 +3233,8 @@ mod tests {
         book_set.record_reference_ws_mutation(
             ASSET_A,
             ReferenceTransition {
+                replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::ApplyBook],
+                mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::WsBook,
                 disposition: ReferenceDisposition::VerifiedRoot,
                 connection_generation: Some(1),
@@ -3042,7 +3257,16 @@ mod tests {
                 barrier_reason: None,
             },
         );
-        yield_until(|| journal.checkpoint().persisted_causal_seq == 1).await;
+        // Installing the journal writes pristine origins before this verified root. Wait for
+        // the captured root itself, not the transient checkpoint of the first genesis record.
+        let root_seq = book_set
+            .reference_evidence(ASSET_A)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        assert_eq!(journal.checkpoint().accepted_causal_seq, root_seq);
+        yield_until(|| journal.checkpoint().persisted_causal_seq == root_seq).await;
         let (_, mut retired) = book_set
             .apply_subscription_diff_with_retired_evidence(&SubscriptionDiff {
                 removed: vec![retry_market()],
@@ -3121,6 +3345,8 @@ mod tests {
         book_set.record_reference_ws_mutation(
             ASSET_A,
             ReferenceTransition {
+                replay_actions: vec![pm_orderbook::recorded::RecordedBookAction::ApplyBook],
+                mutation_started_at_ms: 1,
                 source: ReferenceMutationSource::WsBook,
                 disposition: ReferenceDisposition::VerifiedRoot,
                 connection_generation: Some(1),
@@ -3143,7 +3369,16 @@ mod tests {
                 barrier_reason: None,
             },
         );
-        yield_until(|| journal.checkpoint().persisted_causal_seq == 1).await;
+        // Installing the journal writes pristine origins before this verified root. Wait for
+        // the captured root itself, not the transient checkpoint of the first genesis record.
+        let root_seq = book_set
+            .reference_evidence(ASSET_A)
+            .unwrap()
+            .lineage
+            .root_causal_seq
+            .unwrap();
+        assert_eq!(journal.checkpoint().accepted_causal_seq, root_seq);
+        yield_until(|| journal.checkpoint().persisted_causal_seq == root_seq).await;
         assert_eq!(raw.checkpoint().persisted_record_id, 0);
 
         let books = SharedBookSet::new(book_set);

@@ -1,5 +1,6 @@
 //! Low-rate REST comparison that proves divergence without entering the WS hot path.
 
+use pm_orderbook::recorded::RecordedBookAction as Action;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -417,6 +418,7 @@ where
             return;
         }
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let (recovery_token, state_before, state_after) = {
             let Some(book) = books.get_mut(&capture.asset_id) else {
                 self.record_obsolete(report, &capture, "asset_removed");
@@ -440,12 +442,21 @@ where
                 ReferenceBookState::capture(book),
             )
         };
-        books.record_reference_barrier(
+        books.record_reference_barrier_actions(
             &capture.asset_id,
             ReferenceMutationSource::RestAuditRecovery,
             state_before,
             state_after,
             "persistent_rest_mismatch",
+            _mutation_started_at_ms,
+            vec![Action::MarkDirtyPreservingFloor {
+                reason: pm_orderbook::DirtyReason::PersistentRestMismatch {
+                    local_timestamp: capture.local_timestamp.clone(),
+                    local_hash: capture.local_hash.clone(),
+                    rest_timestamp: reference.timestamp.clone(),
+                    rest_hash: reference.hash.clone(),
+                },
+            }],
         );
         drop(books);
         drop(connection);

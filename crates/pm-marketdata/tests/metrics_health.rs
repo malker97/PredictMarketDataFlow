@@ -449,8 +449,8 @@ impl RedisViewClient for AlwaysOkRedis {
     fn write_asset<'a>(
         &'a self,
         _write: &'a pm_marketdata::RedisAssetWrite,
-    ) -> RedisViewFuture<'a> {
-        Box::pin(async { Ok(()) })
+    ) -> pm_marketdata::RedisAssetWriteFuture<'a> {
+        Box::pin(async { Ok(pm_marketdata::RedisAssetWriteOutcome::Applied) })
     }
 
     fn write_health<'a>(

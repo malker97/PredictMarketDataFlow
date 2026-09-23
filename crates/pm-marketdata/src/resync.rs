@@ -1,5 +1,6 @@
 //! Bounded REST order-book recovery for T2.2 resync requests.
 
+use pm_orderbook::recorded::RecordedBookAction as Action;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -26,8 +27,8 @@ use crate::reference_evidence::{
 };
 use crate::target_refresh::DEFAULT_TARGET_REFRESH_ASSET_COOLDOWN;
 use crate::ws::{
-    NoopRecordingHook, RecordingHook, ResyncRequest, SharedBookSet, SharedConnectionState,
-    TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
+    NoopRecordingHook, RecordingHook, ResyncRequest, ResyncTrigger, SharedBookSet,
+    SharedConnectionState, TargetRefreshCause, TargetRefreshFloor, TargetRefreshRequest,
     SNAPSHOT_ROLLBACK_STALL_MIN_ELAPSED_MS, SNAPSHOT_ROLLBACK_STALL_MIN_ROUNDS,
 };
 
@@ -390,6 +391,7 @@ struct RequestVersion {
     market: String,
     connection_generation: u64,
     recovery_token: RecoveryToken,
+    trigger: ResyncTrigger,
 }
 
 impl RequestVersion {
@@ -398,6 +400,7 @@ impl RequestVersion {
             market: request.market.clone(),
             connection_generation: request.connection_generation,
             recovery_token: request.recovery_token,
+            trigger: request.trigger.clone(),
         }
     }
 
@@ -1396,6 +1399,8 @@ where
         }
         let connection_generation = connection.generation;
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
+        let mut actions = vec![Action::Noop];
         let (result, state_before, state_after) = {
             let Some(book) = books.get_mut(&request.asset_id) else {
                 return BeginAttempt::MissingAsset;
@@ -1419,7 +1424,13 @@ where
                     .or_else(|| book.timestamp())
                     .unwrap_or_default()
                     .to_owned();
+                actions = vec![Action::BeginResync {
+                    epoch: epoch.clone(),
+                }];
                 if let Err(error) = book.begin_resync(epoch) {
+                    actions.push(Action::MarkDirty {
+                        reason: DirtyReason::ExternalMark,
+                    });
                     book.mark_dirty(DirtyReason::ExternalMark);
                     tracing::warn!(
                         component = "resync",
@@ -1442,12 +1453,14 @@ where
             };
             (result, state_before, ReferenceBookState::capture(book))
         };
-        books.record_reference_barrier(
+        books.record_reference_barrier_actions(
             &request.asset_id,
             ReferenceMutationSource::RestResync,
             state_before,
             state_after,
             "rest_resync_begin",
+            _mutation_started_at_ms,
+            actions,
         );
         if matches!(result, BeginAttempt::Ready { .. }) {
             self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
@@ -1503,6 +1516,7 @@ where
             };
         }
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         // Raw recording can fail during REST I/O before another WS frame observes its gap epoch.
         // Revoke only the finite-gap exception before the unchanged recovery-token CAS below.
         books.validate_transport_replay_stream(connection_generation);
@@ -1543,6 +1557,7 @@ where
         }
         let state_before = ReferenceBookState::capture(book);
         let counters_before = book.counters().clone();
+        let mut replay_actions = vec![Action::CompleteResync];
         let result = match book.complete_resync(snapshot) {
             Ok(ApplyOutcome::Applied { verified: true, .. })
                 if matches!(book.sync_state(), SyncState::Synced { .. }) =>
@@ -1636,7 +1651,7 @@ where
                     {
                         request
                             .trigger
-                            .same_generation_live_integrity_fault()
+                            .rollback_stall_origin(connection_generation)
                             .cloned()
                             .zip(observed_watermark)
                             .map(
@@ -1667,6 +1682,9 @@ where
                 }
             }
             Err(error) => {
+                replay_actions.push(Action::MarkDirty {
+                    reason: DirtyReason::ExternalMark,
+                });
                 book.mark_dirty(DirtyReason::ExternalMark);
                 CompleteAttempt::Failed {
                     error: format!("complete_resync transition failed: {error}"),
@@ -1688,6 +1706,8 @@ where
         books.record_reference_ws_mutation(
             &request.asset_id,
             ReferenceTransition {
+                replay_actions,
+                mutation_started_at_ms: _mutation_started_at_ms,
                 source: ReferenceMutationSource::RestResync,
                 disposition: if verified_root {
                     ReferenceDisposition::VerifiedRoot
@@ -1776,6 +1796,7 @@ where
             });
         }
         let mut books = self.books.write();
+        let _mutation_started_at_ms = crate::reference_evidence::mutation_started_at_ms();
         let Some(book) = books.get_mut(&request.asset_id) else {
             return Err(ResyncAssetOutcome::MissingAsset {
                 asset_id: request.asset_id.clone(),
@@ -1810,12 +1831,16 @@ where
         book.mark_dirty(DirtyReason::ExternalMark);
         let recovery_token = book.recovery_token();
         let after = ReferenceBookState::capture(book);
-        books.record_reference_barrier(
+        books.record_reference_barrier_actions(
             &request.asset_id,
             ReferenceMutationSource::RestResync,
             before,
             after,
             barrier_reason,
+            _mutation_started_at_ms,
+            vec![Action::MarkDirty {
+                reason: DirtyReason::ExternalMark,
+            }],
         );
         drop(books);
         self.notify_asset(&request.asset_id, RedisPublishChange::StateChanged);
@@ -2225,7 +2250,7 @@ mod tests {
             cause: ExhaustionReconnectCause::SnapshotRollbackStall,
             generation: 1,
             refresh_cause: TargetRefreshCause::SnapshotRollbackStall {
-                original_trigger: original_trigger.clone(),
+                original_trigger: ResyncTrigger::IntegrityFault(original_trigger.clone()),
                 observed_watermark: "1023".to_owned(),
                 rest_timestamp: "1022".to_owned(),
                 rest_hash: "rest-hash".to_owned(),
@@ -2426,8 +2451,7 @@ mod tests {
             first_seen: Instant::now(),
             homogeneous_rounds: 3,
         });
-        let mut duplicate = tracked.request.clone();
-        duplicate.trigger = ResyncTrigger::UnknownEvent("duplicate-producer".to_owned());
+        let duplicate = tracked.request.clone();
         let ready_at = Instant::now() + Duration::from_secs(300);
         let mut delayed = BTreeMap::from([(
             "asset".to_owned(),
@@ -2464,6 +2488,128 @@ mod tests {
             retained.pending.request.trigger,
             ResyncTrigger::IntegrityFault(DirtyReason::HashMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn same_token_new_fault_supersedes_active_or_delayed_transport_authority() {
+        for trigger in [
+            ResyncTrigger::UnknownEvent("new".into()),
+            ResyncTrigger::MalformedEvent(None),
+        ] {
+            let (mut tracked, candidate) = rollback_pending();
+            tracked.request.trigger = ResyncTrigger::CurrentSubscribedTransportRecovery {
+                disconnected_generation: 0,
+            };
+            tracked.rollback_stall = Some(RollbackStallEvidence {
+                candidate,
+                first_seen: Instant::now(),
+                homogeneous_rounds: 3,
+            });
+            let mut incoming = tracked.request.clone();
+            incoming.trigger = trigger.clone();
+            let (signal, watcher) = watch::channel(None);
+            let mut active = BTreeMap::from([(
+                "asset".to_owned(),
+                ActiveRequest {
+                    pending: tracked.clone(),
+                    replacement: None,
+                    supersession: signal,
+                },
+            )]);
+            assert_eq!(
+                coalesce_request(
+                    incoming.clone(),
+                    true,
+                    &mut VecDeque::new(),
+                    &mut active,
+                    &mut BTreeMap::new()
+                ),
+                RequestDisposition::CoalescedNewer
+            );
+            let replacement = active["asset"].replacement.as_ref().unwrap();
+            assert_eq!(replacement.request.trigger, trigger);
+            assert!(replacement.rollback_stall.is_none());
+            assert!(watcher.has_changed().unwrap());
+            let mut delayed = BTreeMap::from([(
+                "asset".to_owned(),
+                DelayedRequest {
+                    pending: tracked,
+                    ready_at: Instant::now() + Duration::from_secs(60),
+                },
+            )]);
+            let mut pending = VecDeque::new();
+            assert_eq!(
+                coalesce_request(
+                    incoming,
+                    true,
+                    &mut pending,
+                    &mut BTreeMap::new(),
+                    &mut delayed
+                ),
+                RequestDisposition::CoalescedNewer
+            );
+            assert!(delayed.is_empty());
+            assert_eq!(pending[0].request.trigger, trigger);
+            assert!(pending[0].rollback_stall.is_none());
+        }
+    }
+
+    #[test]
+    fn rollback_stall_changes_restart_the_homogeneous_window() {
+        for change in ["generation", "floor", "hash", "origin"] {
+            let (mut pending, candidate) = rollback_pending();
+            let start = Instant::now();
+            assert!(pending
+                .eligible_target_refresh(Some(candidate.clone()), start)
+                .is_none());
+            assert!(pending
+                .eligible_target_refresh(Some(candidate.clone()), start + Duration::from_secs(7))
+                .is_none());
+            assert!(pending
+                .eligible_target_refresh(Some(candidate.clone()), start + Duration::from_secs(15))
+                .is_some());
+            let mut changed = candidate;
+            if change == "generation" {
+                changed.generation += 1;
+            }
+            if let TargetRefreshCause::SnapshotRollbackStall {
+                observed_watermark,
+                rest_hash,
+                original_trigger,
+                ..
+            } = &mut changed.refresh_cause
+            {
+                match change {
+                    "floor" => {
+                        *observed_watermark = "1024".into();
+                        changed.floor = TargetRefreshFloor::ObservedWatermark {
+                            timestamp: "1024".into(),
+                        };
+                    }
+                    "hash" => *rest_hash = "different-rest-hash".into(),
+                    "origin" => {
+                        *original_trigger = ResyncTrigger::CurrentSubscribedTransportRecovery {
+                            disconnected_generation: 0,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                pending
+                    .eligible_target_refresh(Some(changed), start + Duration::from_secs(30))
+                    .is_none(),
+                "{change}"
+            );
+            assert_eq!(
+                pending.rollback_stall.as_ref().unwrap().homogeneous_rounds,
+                1
+            );
+            assert_eq!(
+                pending.rollback_stall.as_ref().unwrap().first_seen,
+                start + Duration::from_secs(30)
+            );
+        }
     }
 
     #[test]
