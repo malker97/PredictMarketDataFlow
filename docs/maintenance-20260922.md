@@ -25,3 +25,9 @@
 代码及发布工具修复已完成，最终release `94f4990` 已在VM发布；537项Rust、42项工具、完整外围/native与真实Redis1项通过，最终push/PR CI均success。进程、四ELF、归档/PIN、pre-window metrics及真实continuity已绑定。
 
 VM完整4h已从21:44:58Z起跑，固定run `1790113498083-1358257`；VM单次任务最早01:47:36.898Z取证（美东今晚21:47），同线程heartbeat每15分钟只读跟进。旧历史保留、Redis未重启，原75%清理与native监控已恢复。当前只是运行中，不能宣称通过；细节见T3.5q/T3.5r。
+
+## 四小时终验完成（2026-09-23 UTC）
+
+以上起跑记录保留。固定窗口现已完成真实单调14401.935秒、486轮/11664次检查，**严格验收失败**。native REVIEW；既有raw auditor在round11连续Dirty达到3轮时失败，完整历史最大4轮、DRIFT/MISMATCH各1、3个资产最后Dirty后没有后续内容确认。reference为1 UNRESOLVED/0 reconciled，缺原始producer locator且扫描0。冻结末轮内容解决15/24；仅一次已发布check_catalog覆盖24项，comparison/readiness门禁PASS，但严格内容16/24。终点health两组同步计数仍出现差异。
+
+原进程/Redis/controls/continuity、冻结副本与远端SHA、实际时钟和资源已核验；data61%/root37%，75%清理策略保持，本窗口未触发压力清理。原生任务结果和完整证据保留，Codex heartbeat已删除，数据服务继续运行；没有替换run、重开窗口或AWS发布。下一步先定位缺locator真实raw/journal链、持续Dirty/退市交接及health一致性，再验证全catalog和真实proof。完整结果及证据索引见[T3.5r](tasks/T3.5r-vm-four-hour-final-assessment.md)。

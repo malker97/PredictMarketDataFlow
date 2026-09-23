@@ -1,12 +1,14 @@
-# 当前交接 — 2026-09-22 VM 四小时 canary
+# 当前交接 — 2026-09-23 UTC VM四小时终验
 
-**代码已修复并部署，固定4h窗口运行中，尚未通过。** 最终source/release `94f499060e7de7a8d3260a689282c3078d394a5d`；GitHub私有PR #1（draft）已附当前任务，push/PR CI均success，537 Rust/42工具与真实Redis1项通过。VM current为 `/home/zhengmao/releases/polymarket-20260922T213604Z-94f4990`。
+**四小时观察已完成，严格数据验收失败。** source/release仍为 `94f499060e7de7a8d3260a689282c3078d394a5d`；六项代码修复及发布工具已部署，537 Rust/42工具/真实Redis和源提交CI通过，但不能替代实盘验收。私有PR #1保持draft。
 
-固定run `1790113498083-1358257`，START `2026-09-22T21:44:58Z`。MD1355789/inv5e39ee81cdde460b85f111c25129d89a，VD1358257/inv6744f94c992f42c59f07c7372ae67117，dashboard1355794，Redis324772始终未变。严禁跟随替换run或清除失败后重开以求PASS。
+固定run `1790113498083-1358257`：真实单调14401.935秒，冻结round486覆盖14552.175秒、11664次检查。原生单次任务01:47:38–01:47:41执行完毕，native REVIEW；原raw auditor在round11的连续Dirty3轮退出1。全历史DRIFT/MISMATCH各1、VIEW_DIRTY238、最大连续Dirty4轮，3个资产最后Dirty后在冻结历史无后续内容确认。reference只有1 UNRESOLVED、0 reconciled、0扫描：原始producer/root locator缺失，原因尚须查真实raw/journal。
 
-VM单次 `pm-vm-canary4h-1790113498083-1358257.timer/.service` 最早2026-09-23 01:47:36.898Z取证；产物在 `/data/polymarket/deployments/maintenance-20260922-94f4990/four-hour-final/`。ARM/SCHEDULE已保存，Codex heartbeat `polymarket-vm` 每15分钟同线程只读跟进。完整终验必须另合并历史raw、最新catalog、metrics/资源与真实proof覆盖，不能将NATIVE_WINDOW_PASS/零candidate当整体验收。详见T3.5q、T3.5r与 `data/maintenance-20260922/execution-state.json`。
+冻结末轮严格内容解决15/24；01:48:50–01:48:56仅一次已发布check_catalog全量24项，允许已知stale/race的comparison/readiness门禁PASS，严格内容16/24。终点health同时返回22 Synced/2 Pending和24 Synced/0 Pending，原响应保留。不得以当前健康或部署门禁覆盖历史失败，不宣称24h/M1或真实proof已验收。
 
-预热同一完整历史40轮/960检查raw gate PASS，最大连续Dirty2，所有Dirty后续内容解决；完整后续tail/partial FINAL已归档PIN。旧长run4UNRESOLVED/0proof和9月失败归档全部保留。原75% apply策略和storage/native监控timers恢复，独立retention timer未开启；无APT/reboot/交易/daily-temperature/AWS发布。原stop误拒绝源于systemd计数清零，已修复并从原receipt续接，没有重启旧validator来适配脚本。
+原MD1355789/inv5e39ee81cdde460b85f111c25129d89a、VD1358257/inv6744f94c992f42c59f07c7372ae67117、dashboard1355794和Redis324772未变，boot/二进制/controls/source inode/continuity及冻结副本SHA通过。data61%/root37%，75% apply配置保持但本窗口未触发压力清理；NTP同步、未见OOM。metrics对照与限制已保存，零recording/publish失败不抵消内容失败。
+
+原生冻结结果在 `/data/polymarket/deployments/maintenance-20260922-94f4990/four-hour-final/`；本地证据 `data/maintenance-20260922/T3.5r/final/`。Codex heartbeat `polymarket-vm` 已删除，数据服务和既有storage/native监控继续运行；未重启、清空Redis、删除历史或另开窗口，未推广AWS。下一步依次定位缺locator、3–4轮Dirty与退市后缺后续确认、health计数一致性，再验证最新全catalog和真实独立proof路径。详见[T3.5r](tasks/T3.5r-vm-four-hour-final-assessment.md)。
 
 # 历史交接 — 2026-09-10 02:38 UTC
 

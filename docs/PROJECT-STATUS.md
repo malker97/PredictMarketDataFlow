@@ -1,6 +1,6 @@
 # Polymarket 重做 — 项目状态总账
 
-> 活文档。当前更新：2026-09-22。审查六项修复及发布入口修复已完成，VM发布94f4990，完整四小时canary运行中；尚未通过终验，不是24h/M1 PASS。537项Rust/42项工具、真实Redis及最终CI通过。固定run1790113498083-1358257，最早2026-09-23 01:47:36.898Z完成原生取证。见[当前交接](HANDOFF.md)、[T3.5q](tasks/T3.5q-vm-four-hour-canary.md)、[T3.5r](tasks/T3.5r-vm-four-hour-final-assessment.md)。以下旧日期结论保留为历史。
+> 活文档。当前更新：2026-09-23 UTC。六项审查修复及发布工具已部署VM94f4990；537项Rust/42项工具、真实Redis及源提交CI通过。固定run1790113498083-1358257完成14401.935秒单调四小时观察，但严格终验失败：486轮/11664次检查，1 DRIFT/1 UNRESOLVED、最大连续Dirty4轮，冻结末轮15/24、单次实时catalog16/24内容解决。身份/连续性/SHA与资源检查正常，真实reconciliation为0；heartbeat已删除，不自动重开或部署AWS，不是24h/M1 PASS。见[当前交接](HANDOFF.md)、[T3.5q](tasks/T3.5q-vm-four-hour-canary.md)、[T3.5r](tasks/T3.5r-vm-four-hour-final-assessment.md)。以下旧日期结论保留为历史。
 
 ## 0. 历史维护状态（2026-09-08）
 
