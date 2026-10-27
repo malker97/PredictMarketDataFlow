@@ -169,6 +169,7 @@ struct FakeRedisState {
     available: bool,
     fail_retired_reference_evidence: bool,
     asset_attempts: u64,
+    asset_write_delay: Duration,
     health_attempts: u64,
     catalog_attempts: u64,
     reference_evidence_health_attempts: u64,
@@ -217,6 +218,7 @@ impl FakeRedisClient {
                 available,
                 fail_retired_reference_evidence: false,
                 asset_attempts: 0,
+                asset_write_delay: Duration::ZERO,
                 health_attempts: 0,
                 catalog_attempts: 0,
                 reference_evidence_health_attempts: 0,
@@ -322,6 +324,10 @@ impl RedisViewClient for FakeRedisClient {
 
     fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
         Box::pin(async move {
+            let delay = self.lock().asset_write_delay;
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
             let result = {
                 let mut state = self.lock();
                 state.asset_attempts = state.asset_attempts.saturating_add(1);
@@ -663,6 +669,118 @@ impl RedisViewClient for BlockingRedisClient {
     fn invalidate(&self) {
         self.inner.invalidate();
     }
+}
+
+// Enter overflow during an in-flight write, then keep ingress hot without another burst.
+async fn start_overflow_noise(
+    client: &BlockingRedisClient,
+    handle: &RedisPublisherHandle,
+    busy_asset: &'static str,
+    queued_asset: Option<&str>,
+) -> JoinHandle<()> {
+    client.inner.lock().asset_write_delay = Duration::from_millis(20);
+    client.block_next_asset_write();
+    handle.notify_asset(busy_asset, RedisPublishChange::BookChanged);
+    client.wait_until_asset_write_is_blocked().await;
+    if let Some(asset) = queued_asset {
+        assert_eq!(
+            handle.notify_asset(asset, RedisPublishChange::StateChanged),
+            RedisEnqueueResult::Enqueued
+        );
+    }
+    for _ in 0..=RedisPublisherConfig::default().channel_capacity {
+        handle.notify_asset(busy_asset, RedisPublishChange::BookChanged);
+    }
+    assert!(handle.metrics().channel_full > 0);
+    let noisy = handle.clone();
+    let noise = tokio::spawn(async move {
+        loop {
+            noisy.notify_asset(busy_asset, RedisPublishChange::BookChanged);
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+    client.release_asset_write();
+    noise
+}
+
+#[tokio::test]
+async fn sustained_overflow_does_not_starve_heartbeats_or_quiet_assets() {
+    let client = BlockingRedisClient::new();
+    let fake = client.inner.clone();
+    let config = RedisPublisherConfig {
+        coalesce_window: Duration::ZERO,
+        top_ttl: Duration::from_secs(1),
+        health_ttl: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_millis(100),
+        republish_interval: Duration::from_millis(200),
+        ..RedisPublisherConfig::default()
+    };
+    let (handle, task) = RedisPublisher::spawn(client.clone(), shared_books(), config).unwrap();
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed == 1).await;
+    let before_quiet = fake.asset_writes_for(&asset_top_key(NO_ASSET)).len();
+    let before_health = fake.health_batches().len();
+    let noise = start_overflow_noise(&client, &handle, YES_ASSET, None).await;
+    sleep(Duration::from_millis(1250)).await;
+    let quiet = fake.asset_writes_for(&asset_top_key(NO_ASSET)).len();
+    let health = fake.health_batches().len();
+    let metrics = handle.metrics();
+    // Capture progress while noise is still running, not after the queue finally empties.
+    noise.abort();
+    let _ = noise.await;
+    shutdown(handle, task).await;
+    assert!(
+        metrics.asset_writes_succeeded > 20,
+        "busy writes must keep succeeding"
+    );
+    assert_eq!(metrics.publish_failures, 0);
+    assert!(
+        quiet > before_quiet,
+        "quiet asset must renew under sustained overflow"
+    );
+    assert!(
+        health > before_health,
+        "health must renew under sustained overflow"
+    );
+    assert!(metrics.heartbeat_republish_rounds > 0);
+}
+
+#[tokio::test]
+async fn sustained_overflow_services_another_asset_in_the_normal_channel() {
+    let client = BlockingRedisClient::new();
+    let fake = client.inner.clone();
+    let config = RedisPublisherConfig {
+        channel_capacity: RedisPublisherConfig::default().channel_capacity,
+        coalesce_window: Duration::ZERO,
+        heartbeat_interval: Duration::from_millis(100),
+        ..test_config()
+    };
+    let books = shared_books();
+    install_both_books(&books);
+    let (handle, task) = RedisPublisher::spawn(client.clone(), books.clone(), config).unwrap();
+    wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed == 1).await;
+    install_verified_snapshot(&books, NO_ASSET, "200", "0.35");
+    let noise = start_overflow_noise(&client, &handle, YES_ASSET, Some(NO_ASSET)).await;
+    sleep(Duration::from_millis(500)).await;
+    let queued_asset_writes = fake.asset_writes_for(&asset_top_key(NO_ASSET));
+    let metrics = handle.metrics();
+    noise.abort();
+    let _ = noise.await;
+    shutdown(handle, task).await;
+    assert_eq!(
+        metrics.full_resyncs_completed, 1,
+        "no sweep may mask channel starvation"
+    );
+    assert_eq!(metrics.publish_failures, 0);
+    assert!(
+        metrics.health_writes_succeeded > 1,
+        "health timer must run without republish sweeps"
+    );
+    assert!(
+        queued_asset_writes
+            .iter()
+            .any(|write| parse_top(write)["timestamp"] == "200"),
+        "normal channel must publish the other asset's update while overflow stays hot"
+    );
 }
 
 async fn wait_for_metric(
@@ -1213,12 +1331,21 @@ async fn continuous_ws_book_proof(pending_successor: bool) {
 
 #[tokio::test]
 async fn retirement_archive_waits_for_settle_and_raw_drain_then_retries_exact_frozen_bytes() {
+    check_settled_archive_retry(false).await;
+}
+
+#[tokio::test]
+async fn sustained_overflow_does_not_starve_settled_archive_or_frozen_retry() {
+    check_settled_archive_retry(true).await;
+}
+
+async fn check_settled_archive_retry(sustained_overflow: bool) {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let base = std::env::temp_dir().join(format!(
-        "pm-redis-retired-archive-{}-{unique}",
+        "pm-redis-retired-archive-{sustained_overflow}-{}-{unique}",
         std::process::id()
     ));
     let raw_path = base.with_extension("jsonl");
@@ -1267,6 +1394,19 @@ async fn retirement_archive_waits_for_settle_and_raw_drain_then_retries_exact_fr
     config.coalesce_window = Duration::ZERO;
     config.retired_reference_evidence_settle_delay = Duration::from_millis(80);
     config.operation_timeout = Duration::from_millis(60);
+    if sustained_overflow {
+        config.channel_capacity = RedisPublisherConfig::default().channel_capacity;
+        let mut noisy_market = market();
+        noisy_market.condition_id = "noise-condition".to_owned();
+        noisy_market.yes_asset_id = "noise-yes".to_owned();
+        noisy_market.no_asset_id = "noise-no".to_owned();
+        protocol
+            .apply_subscription_diff(&SubscriptionDiff {
+                added: vec![noisy_market],
+                ..SubscriptionDiff::default()
+            })
+            .unwrap();
+    }
     let (handle, task) =
         RedisPublisher::spawn(blocking.clone(), books, config).expect("publisher starts");
     protocol.set_redis_publisher(handle.clone());
@@ -1296,6 +1436,12 @@ async fn retirement_archive_waits_for_settle_and_raw_drain_then_retries_exact_fr
             .any(|delete| delete.top_key == asset_top_key(YES_ASSET))
     })
     .await;
+    let noise = if sustained_overflow {
+        wait_for_metric(&handle, |metrics| metrics.full_resyncs_completed >= 2).await;
+        Some(start_overflow_noise(&blocking, &handle, "noise-yes", None).await)
+    } else {
+        None
+    };
     sleep(Duration::from_millis(100)).await;
     assert!(
         fake.lock().retired_reference_evidence.is_empty(),
@@ -1369,6 +1515,10 @@ async fn retirement_archive_waits_for_settle_and_raw_drain_then_retries_exact_fr
     .await
     .expect("retirement barrier must eventually persist after the frozen boundary");
 
+    if let Some(noise) = noise {
+        noise.abort();
+        let _ = noise.await;
+    }
     drop(protocol);
     shutdown(handle, task).await;
     journal.shutdown().await.unwrap();

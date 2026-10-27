@@ -6,10 +6,11 @@
 
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fmt;
-use std::future::{pending, Future};
+use std::future::{pending, poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pm_core::types::{BookLevel, Price};
@@ -1398,8 +1399,28 @@ where
         evidence_checkpoint_retry.tick().await;
 
         loop {
+            // Every finite publication round services both ingress paths and every due timer;
+            // continuous overflow must not require an idle publisher to run maintenance.
+            self.drain_channel(&mut state);
             self.drain_overflow(&mut state);
             self.drain_retirements(&mut state);
+            poll_fn(|cx| {
+                if health_heartbeat.poll_tick(cx).is_ready() {
+                    state.health_due = true;
+                }
+                if republish_heartbeat
+                    .as_mut()
+                    .is_some_and(|heartbeat| heartbeat.poll_tick(cx).is_ready())
+                {
+                    state.needs_full_resync = true;
+                    state.heartbeat_republish_due = true;
+                }
+                if evidence_checkpoint_retry.poll_tick(cx).is_ready() {
+                    self.schedule_evidence_checkpoint_retries(&mut state);
+                }
+                Poll::Ready(())
+            })
+            .await;
             if self.force_full_resync.swap(false, Ordering::AcqRel) {
                 state.needs_full_resync = true;
             }
@@ -1492,9 +1513,11 @@ where
                                 }
                             }
                         }
-                        Err(error) => self.record_failure(&mut state, error),
+                        Err(error) => {
+                            self.record_failure(&mut state, error);
+                            continue;
+                        }
                     }
-                    continue;
                 }
 
                 if !state.pending_assets.is_empty() {
@@ -1509,9 +1532,11 @@ where
                                 .evidence_checkpoint_retry_assets
                                 .extend(evidence_pending);
                         }
-                        Err(error) => self.record_failure(&mut state, error),
+                        Err(error) => {
+                            self.record_failure(&mut state, error);
+                            continue;
+                        }
                     }
-                    continue;
                 }
 
                 let ready_archive = state
@@ -1527,8 +1552,8 @@ where
                     if let Err(error) = self.publish_retired_archive(&mut pending).await {
                         state.pending_retired_archives.insert(asset_id, pending);
                         self.record_failure(&mut state, error);
+                        continue;
                     }
-                    continue;
                 }
 
                 if state.health_due {
@@ -1595,6 +1620,10 @@ where
                 {
                     break;
                 }
+            }
+
+            if state.retry_at.is_none() && state.needs_full_resync {
+                continue;
             }
 
             if let Some(deadline) = state.retry_at {
@@ -1762,9 +1791,7 @@ where
         if !self.config.coalesce_window.is_zero() {
             sleep(self.config.coalesce_window).await;
         }
-        while let Ok(intent) = self.receiver.try_recv() {
-            self.merge_intent(intent, state);
-        }
+        self.drain_channel(state);
         self.drain_retirements(state);
     }
 
@@ -1824,12 +1851,24 @@ where
         }
     }
 
+    fn drain_channel(&mut self, state: &mut WorkerState) {
+        // Do not chase concurrent producers indefinitely, including during a resync drain.
+        for _ in 0..self.config.channel_capacity {
+            match self.receiver.try_recv() {
+                Ok(intent) => self.merge_intent(intent, state),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    state.channel_open = false;
+                    break;
+                }
+            }
+        }
+    }
+
     fn drain_ready_intents(&mut self, state: &mut WorkerState) {
         self.drain_overflow(state);
         self.drain_retirements(state);
-        while let Ok(intent) = self.receiver.try_recv() {
-            self.merge_intent(intent, state);
-        }
+        self.drain_channel(state);
         if self.force_full_resync.swap(false, Ordering::AcqRel) {
             state.needs_full_resync = true;
         }
@@ -2857,11 +2896,13 @@ mod tests {
     #[derive(Clone, Debug, Default)]
     struct RetryRedisClient {
         state: Arc<Mutex<RetryRedisState>>,
+        asset_write_delay: Duration,
     }
 
     #[derive(Debug, Default)]
     struct RetryRedisState {
         catalog_writes: usize,
+        asset_attempts: usize,
         asset_writes: Vec<RedisAssetWrite>,
     }
 
@@ -2883,6 +2924,8 @@ mod tests {
 
         fn write_asset<'a>(&'a self, write: &'a RedisAssetWrite) -> RedisViewFuture<'a> {
             Box::pin(async move {
+                lock_recover(&self.state).asset_attempts += 1;
+                sleep(self.asset_write_delay).await;
                 lock_recover(&self.state).asset_writes.push(write.clone());
                 Ok(())
             })
@@ -3147,9 +3190,16 @@ mod tests {
         assert_eq!(raw.checkpoint().persisted_record_id, 0);
 
         let books = SharedBookSet::new(book_set);
-        let redis = RetryRedisClient::default();
+        let redis = RetryRedisClient {
+            asset_write_delay: Duration::from_millis(20),
+            ..RetryRedisClient::default()
+        };
+        let config = RedisPublisherConfig {
+            channel_capacity: RedisPublisherConfig::default().channel_capacity,
+            ..test_config()
+        };
         let (handle, publisher) =
-            RedisPublisher::spawn(redis.clone(), books, test_config()).expect("publisher starts");
+            RedisPublisher::spawn(redis.clone(), books, config).expect("publisher starts");
         yield_until(|| handle.metrics().full_resyncs_completed == 1).await;
 
         let (startup_catalog_writes, startup_writes) = redis.snapshot();
@@ -3159,8 +3209,13 @@ mod tests {
             .count();
         assert_eq!(startup_catalog_writes, 1);
         assert_eq!(startup_a_writes, 1);
-        // Finish real file I/O and startup ticks before simulating retry time.
-        tokio::time::pause();
+        handle.notify_asset(ASSET_B, RedisPublishChange::BookChanged);
+        yield_until(|| lock_recover(&redis.state).asset_attempts > startup_writes.len()).await;
+        // Burst into the default-sized channel while a successful write is in flight.
+        for _ in 0..=RedisPublisherConfig::default().channel_capacity {
+            handle.notify_asset(ASSET_B, RedisPublishChange::BookChanged);
+        }
+        assert!(handle.metrics().channel_full > 0);
 
         let noisy_handle = handle.clone();
         let noisy_b = tokio::spawn(async move {
@@ -3170,10 +3225,6 @@ mod tests {
             }
         });
 
-        for _ in 0..20 {
-            tokio::time::advance(Duration::from_millis(5)).await;
-            tokio::task::yield_now().await;
-        }
         yield_until(|| {
             redis
                 .snapshot()
@@ -3197,26 +3248,16 @@ mod tests {
             )));
 
         raw.record_persisted(1);
-        for _ in 0..20 {
-            tokio::time::advance(Duration::from_millis(5)).await;
-            tokio::task::yield_now().await;
-            if redis.snapshot().1.iter().any(|write| {
+        yield_until(|| {
+            redis.snapshot().1.iter().any(|write| {
                 write.top_key == asset_top_key(ASSET_A)
                     && matches!(
                         write.reference_evidence,
                         RedisReferenceEvidenceWrite::Set { .. }
                     )
-            }) {
-                break;
-            }
-        }
-        assert!(redis.snapshot().1.iter().any(|write| {
-            write.top_key == asset_top_key(ASSET_A)
-                && matches!(
-                    write.reference_evidence,
-                    RedisReferenceEvidenceWrite::Set { .. }
-                )
-        }));
+            })
+        })
+        .await;
         assert_eq!(handle.metrics().full_resyncs_completed, 1);
         assert_eq!(redis.snapshot().0, startup_catalog_writes);
 
