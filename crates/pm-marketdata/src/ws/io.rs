@@ -1316,7 +1316,6 @@ where
 
         let (report, exchange_ts_us) = match parsed {
             Ok(payload) => {
-                self.last_valid_inbound = Some(tokio::time::Instant::now());
                 let exchange_ts_us = first_exchange_timestamp_us(&payload);
                 let line = RecordingLine::new(recv_ts_us, RecordingKind::WsEvent, payload.clone());
                 let receipt = match self.recording.try_record_with_receipt(line) {
@@ -1336,10 +1335,13 @@ where
                         None
                     }
                 };
-                (
-                    self.protocol.handle_recorded_json_value(payload, receipt),
-                    exchange_ts_us,
-                )
+                let (report, valid_inbound) = self
+                    .protocol
+                    .handle_recorded_json_value_with_validity(payload, receipt);
+                if valid_inbound {
+                    self.last_valid_inbound = Some(tokio::time::Instant::now());
+                }
+                (report, exchange_ts_us)
             }
             Err(_) => (self.protocol.handle_json_parse_failure(raw), None),
         };

@@ -1132,7 +1132,8 @@ impl MarketWsProtocol {
 
     /// Routes one parsed JSON event object or array and accounts for every element.
     pub fn handle_json_value(&mut self, payload: Value) -> FrameReport {
-        self.handle_json_value_with_receipt(payload, None)
+        self.handle_recorded_json_value_with_validity(payload, None)
+            .0
     }
 
     /// Routes a parsed frame bound to one writer-assigned raw-record receipt.
@@ -1141,14 +1142,17 @@ impl MarketWsProtocol {
         payload: Value,
         receipt: Option<RawRecordingReceipt>,
     ) -> FrameReport {
-        self.handle_json_value_with_receipt(payload, receipt)
+        self.handle_recorded_json_value_with_validity(payload, receipt)
+            .0
     }
 
-    fn handle_json_value_with_receipt(
+    /// Returns whether any event decoded successfully (or the frame was an empty batch).
+    /// Application rejection and mapping misses do not negate transport activity.
+    pub(crate) fn handle_recorded_json_value_with_validity(
         &mut self,
         payload: Value,
         receipt: Option<RawRecordingReceipt>,
-    ) -> FrameReport {
+    ) -> (FrameReport, bool) {
         self.increment_counter(Counter::WsJsonFrames);
         let session = self.connection_state.snapshot();
         self.books.write().validate_transport_replay_frame(
@@ -1165,7 +1169,7 @@ impl MarketWsProtocol {
         let events = match payload {
             Value::Array(events) if events.is_empty() => {
                 self.active_reference_frame = None;
-                return self.handle_control(ControlMessage::EmptyBatch);
+                return (self.handle_control(ControlMessage::EmptyBatch), true);
             }
             Value::Array(events) => events,
             event => vec![event],
@@ -1173,16 +1177,18 @@ impl MarketWsProtocol {
 
         self.begin_frame_publications();
         let mut report = FrameReport::default();
+        let mut valid_inbound = false;
         for (event_ordinal, event) in events.into_iter().enumerate() {
             if let Some(active) = &mut self.active_reference_frame {
                 active.event_ordinal = u32::try_from(event_ordinal).unwrap_or(u32::MAX);
             }
             self.increment_counter(Counter::WsEventsSeen);
-            self.handle_event_value(event, &mut report.dispositions);
+            // Do not short-circuit: every member still needs routing and fault handling.
+            valid_inbound |= self.handle_event_value(event, &mut report.dispositions);
         }
         report.apply_to_publish_intent_us = self.finish_frame_publications();
         self.active_reference_frame = None;
-        report
+        (report, valid_inbound)
     }
 
     fn reference_context(&self, asset_ordinal: u32) -> Option<WsCausalContext> {
@@ -1251,14 +1257,18 @@ impl MarketWsProtocol {
         requests
     }
 
-    fn handle_event_value(&mut self, value: Value, dispositions: &mut Vec<EventDisposition>) {
+    fn handle_event_value(
+        &mut self,
+        value: Value,
+        dispositions: &mut Vec<EventDisposition>,
+    ) -> bool {
         let event_type = value
             .get("event_type")
             .and_then(Value::as_str)
             .map(str::to_owned);
         let Some(event_type_name) = event_type.as_deref() else {
             self.handle_unknown_or_malformed(value, None, dispositions);
-            return;
+            return false;
         };
 
         if !matches!(
@@ -1272,7 +1282,7 @@ impl MarketWsProtocol {
                 | "market_resolved"
         ) {
             self.handle_unknown_or_malformed(value, event_type, dispositions);
-            return;
+            return false;
         }
 
         let parsed = serde_json::from_value::<MarketEvent>(value.clone());
@@ -1302,7 +1312,7 @@ impl MarketWsProtocol {
                     event_type: Some(event_type_name.to_owned()),
                     affected_assets: affected,
                 });
-                return;
+                return false;
             }
         };
 
@@ -1314,7 +1324,7 @@ impl MarketWsProtocol {
                 let asset_id = event.asset_id.clone();
                 if !self.mapping_matches("tick_size_change", &asset_id, &event.market, dispositions)
                 {
-                    return;
+                    return true;
                 }
 
                 let connection_generation = self.resync_connection_generation();
@@ -1442,6 +1452,7 @@ impl MarketWsProtocol {
                 });
             }
         }
+        true
     }
 
     fn handle_book(
@@ -1946,20 +1957,35 @@ impl MarketWsProtocol {
         trigger: ResyncTrigger,
     ) -> (Vec<String>, Vec<ResyncRequest>) {
         let connection_generation = self.resync_connection_generation();
-        let mut targets = target_assets(value);
-        if targets.is_empty() {
-            if let Some(market) = value.get("market").and_then(Value::as_str) {
-                targets.extend(self.books.read().assets_for_market(market));
+        let mut targets = if matches!(trigger, ResyncTrigger::MalformedEvent(_)) {
+            malformed_target_assets(value)
+        } else {
+            Some(target_assets(value))
+        };
+        if targets.as_ref().is_none_or(BTreeSet::is_empty) {
+            if let Some(market) = value.get("market").and_then(nonempty_identifier) {
+                let mut scoped = target_assets(value);
+                scoped.extend(self.books.read().assets_for_market(market));
+                targets = Some(scoped);
             }
         }
         let (affected, resync_requests) = {
             let mut books = self.books.write();
-            let affected = books.mark_assets_dirty_after_continuity_gap_with_reference(
-                targets,
-                reason,
-                ReferenceMutationSource::WsContinuityBarrier,
-                "unknown_or_malformed_event",
-            );
+            // None means unknown scope, not an explicitly unsubscribed asset/market.
+            let affected = if let Some(targets) = targets {
+                books.mark_assets_dirty_after_continuity_gap_with_reference(
+                    targets,
+                    reason,
+                    ReferenceMutationSource::WsContinuityBarrier,
+                    "unknown_or_malformed_event",
+                )
+            } else {
+                books.mark_all_dirty_after_continuity_gap_with_reference(
+                    reason,
+                    ReferenceMutationSource::WsContinuityBarrier,
+                    "unaddressable_malformed_event",
+                )
+            };
             let requests =
                 capture_resync_requests(&books, &affected, trigger, connection_generation);
             (affected, requests)
@@ -2173,6 +2199,34 @@ fn live_integrity_fault(reason: &DirtyReason) -> bool {
     )
 }
 
+fn nonempty_identifier(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.trim().is_empty())
+}
+
+/// Only complete event-specific asset lists bound the scope of a failed typed decode.
+fn malformed_target_assets(value: &Value) -> Option<BTreeSet<String>> {
+    let event_type = value.get("event_type")?.as_str()?;
+    let targets = match event_type {
+        "book" | "tick_size_change" | "best_bid_ask" | "last_trade_price" => {
+            BTreeSet::from([nonempty_identifier(value.get("asset_id")?)?.to_owned()])
+        }
+        "price_change" => value
+            .get("price_changes")?
+            .as_array()?
+            .iter()
+            .map(|change| Some(nonempty_identifier(change.get("asset_id")?)?.to_owned()))
+            .collect::<Option<BTreeSet<_>>>()?,
+        "new_market" | "market_resolved" => value
+            .get("assets_ids")?
+            .as_array()?
+            .iter()
+            .map(|asset| nonempty_identifier(asset).map(str::to_owned))
+            .collect::<Option<BTreeSet<_>>>()?,
+        _ => return None,
+    };
+    (!targets.is_empty()).then_some(targets)
+}
+
 fn target_assets(value: &Value) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
     if let Some(asset_id) = value.get("asset_id").and_then(Value::as_str) {
@@ -2213,6 +2267,71 @@ fn sample_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbound_validity_comes_from_decode_not_disposition_or_mapping() {
+        use serde_json::json;
+
+        let mut protocol = MarketWsProtocol::new(
+            BookSet::new(),
+            BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(64)),
+            Duration::from_secs(30),
+        );
+        let valid = json!({
+            "event_type":"book", "asset_id":"unsubscribed", "market":"other",
+            "bids":[], "asks":[], "timestamp":"1"
+        });
+        let malformed = json!({"event_type":"book"});
+        let unknown = json!({"event_type":"future_event", "asset_id":"unsubscribed"});
+        let (report, activity) =
+            protocol.handle_recorded_json_value_with_validity(valid.clone(), None);
+        assert!(activity);
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::MappingMissing { .. }]
+        ));
+        for payload in [
+            json!(null),
+            json!({}),
+            json!([[]]),
+            malformed.clone(),
+            unknown.clone(),
+            json!([null, malformed, unknown]),
+        ] {
+            let (_, activity) =
+                protocol.handle_recorded_json_value_with_validity(payload.clone(), None);
+            assert!(!activity, "{payload}");
+        }
+        for payload in [json!([]), json!([null, valid]), json!([valid, null])] {
+            let (report, activity) =
+                protocol.handle_recorded_json_value_with_validity(payload.clone(), None);
+            assert!(activity, "{payload}");
+            if payload.as_array().unwrap().len() == 2 {
+                assert_eq!(
+                    report.dispositions.len(),
+                    2,
+                    "mixed batch must not short-circuit"
+                );
+                assert!(report
+                    .dispositions
+                    .iter()
+                    .any(|event| matches!(event, EventDisposition::Unknown { .. })));
+                assert!(report
+                    .dispositions
+                    .iter()
+                    .any(|event| matches!(event, EventDisposition::MappingMissing { .. })));
+            }
+        }
+        // Typed decoding succeeds even though the protocol rejects an empty change set.
+        let (report, activity) = protocol.handle_recorded_json_value_with_validity(
+            json!({"event_type":"price_change", "market":"other", "timestamp":"1", "price_changes":[]}), None,
+        );
+        assert!(activity);
+        assert!(matches!(
+            report.dispositions.as_slice(),
+            [EventDisposition::ParseFailed { .. }]
+        ));
+    }
 
     #[test]
     fn rollback_stall_accepts_only_live_ingest_integrity_faults() {

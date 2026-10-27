@@ -889,6 +889,122 @@ fn unknown_parse_failure_and_mapping_miss_are_counted_and_never_silent() {
 }
 
 #[test]
+fn unaddressable_malformed_book_invalidates_all_books_and_requests_recovery() {
+    let mut protocol = protocol_with_market();
+    install_initial_books(&mut protocol);
+    let report = protocol.handle_json_value(json!({
+        "event_type": "book", "timestamp": "1001", "bids": [], "asks": []
+    }));
+    assert!(matches!(
+        report.dispositions.as_slice(),
+        [EventDisposition::ParseFailed { affected_assets, .. }]
+            if affected_assets == &[ASSET_A_YES.to_owned(), ASSET_A_NO.to_owned()]
+    ));
+    assert!(protocol
+        .books()
+        .iter()
+        .all(|(_, book)| book.verified_view().is_err()));
+    let requests = protocol.drain_resync_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| matches!(
+        &request.trigger, ResyncTrigger::MalformedEvent(Some(event_type)) if event_type == "book"
+    )));
+}
+
+#[test]
+fn malformed_event_scope_is_complete_target_then_market_then_all() {
+    let all = vec![ASSET_A_YES, ASSET_A_NO, "200", "201"];
+    let market_a = vec![ASSET_A_YES, ASSET_A_NO];
+    let mut cases = vec![];
+    for event_type in [
+        "book",
+        "price_change",
+        "tick_size_change",
+        "best_bid_ask",
+        "last_trade_price",
+        "new_market",
+        "market_resolved",
+    ] {
+        cases.push((json!({"event_type": event_type}), all.clone()));
+    }
+    cases.extend([
+        (json!({"event_type":"book", "asset_id":ASSET_A_YES}), vec![ASSET_A_YES]),
+        (json!({"event_type":"book", "asset_id":"unsubscribed", "market":MARKET_A}), vec![]),
+        (json!({"event_type":"book", "market":MARKET_A}), market_a.clone()),
+        (json!({"event_type":"book", "asset_id":"", "market":MARKET_A}), market_a.clone()),
+        (json!({"event_type":"book", "asset_id":42}), all.clone()),
+        (json!({"event_type":"book", "market":"unsubscribed"}), vec![]),
+        (json!({"event_type":"book", "market":" "}), all.clone()),
+        (json!({"event_type":"price_change", "price_changes":[{"asset_id":ASSET_A_YES}]}), vec![ASSET_A_YES]),
+        (json!({"event_type":"price_change", "price_changes":[{"asset_id":"unsubscribed"}]}), vec![]),
+        (json!({"event_type":"price_change", "price_changes":[{"asset_id":ASSET_A_YES}, {}]}), all.clone()),
+        (json!({"event_type":"price_change", "market":MARKET_A, "price_changes":[{"asset_id":ASSET_A_YES}, {}]}), market_a.clone()),
+        (json!({"event_type":"price_change", "asset_id":ASSET_A_YES, "price_changes":"broken"}), all.clone()),
+        (json!({"event_type":"market_resolved", "assets_ids":[ASSET_A_YES, null]}), all.clone()),
+        (json!({"event_type":"market_resolved", "assets_ids":[ASSET_A_YES]}), vec![ASSET_A_YES]),
+        (json!({"event_type":"new_market", "market":MARKET_A, "assets_ids":[ASSET_A_YES, null]}), market_a),
+        (json!({"event_type":"future_event"}), vec![]),
+        (json!({"event_type":"future_event", "asset_id":"unsubscribed"}), vec![]),
+        (json!({"event_type":"future_event", "asset_id":ASSET_A_YES}), vec![ASSET_A_YES]),
+    ]);
+    for (payload, expected) in cases {
+        let books = BookSet::from_markets([
+            market(MARKET_A, ASSET_A_YES, ASSET_A_NO),
+            market("market-b", "200", "201"),
+        ])
+        .unwrap();
+        let mut protocol = MarketWsProtocol::new(
+            books,
+            BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(64)),
+            Duration::from_secs(30),
+        );
+        install_initial_books(&mut protocol);
+        for asset_id in ["200", "201"] {
+            protocol.handle_json_value(book_event_value(&signed_snapshot(
+                "market-b",
+                asset_id,
+                "1000",
+                vec![level("0.4", "100")],
+                vec![level("0.6", "100")],
+            )));
+        }
+        let tokens = protocol
+            .books()
+            .iter()
+            .map(|(asset, book)| (asset.to_owned(), book.recovery_token()))
+            .collect::<Vec<_>>();
+        protocol.handle_json_value(payload.clone());
+        let requests = protocol.drain_resync_requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.asset_id.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{payload}"
+        );
+        for (asset, before) in tokens {
+            let books = protocol.books();
+            let book = books.get(&asset).unwrap();
+            let affected = expected.contains(&asset.as_str());
+            assert_eq!(
+                book.verified_view().is_err(),
+                affected,
+                "{payload}: {asset}"
+            );
+            assert_eq!(
+                book.recovery_token() != before,
+                affected,
+                "{payload}: {asset}"
+            );
+            if let Some(request) = requests.iter().find(|request| request.asset_id == asset) {
+                assert_eq!(request.recovery_token, book.recovery_token());
+            }
+        }
+    }
+}
+
+#[test]
 fn targeted_unknown_event_invalidates_buffered_rollback_proof() {
     let baseline = signed_snapshot(
         MARKET_A,
@@ -1200,7 +1316,9 @@ async fn quiet_pongs_and_old_valid_market_payloads_keep_the_connection_alive() {
         InboundMessage::Pong(vec![]),
         InboundMessage::Text("PING".to_owned()),
         InboundMessage::Ping(vec![]),
+        InboundMessage::Text("[]".to_owned()),
         InboundMessage::Text(json!({"event_type":"best_bid_ask","asset_id":ASSET_A_YES,"market":MARKET_A,"best_bid":"0.4","best_ask":"0.6","spread":"0.2","timestamp":"1"}).to_string()),
+        InboundMessage::Text(json!({"event_type":"best_bid_ask","asset_id":"unsubscribed","market":"other","best_bid":"0.4","best_ask":"0.6","spread":"0.2","timestamp":"1"}).to_string()),
     ] {
         tokio::time::advance(Duration::from_secs(29)).await;
         incoming.send(message).unwrap();
@@ -1241,6 +1359,113 @@ async fn malformed_inbound_traffic_does_not_reset_liveness() {
     }
     next_disconnect(&mut resync).await;
     assert_eq!(started.elapsed(), Duration::from_secs(30));
+    commands.send(WsCommand::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_invalid_inbound_does_not_reset_liveness() {
+    for payload in [
+        json!(null),
+        json!({}),
+        json!(42),
+        json!(false),
+        json!("PONG"),
+        json!([[]]),
+        json!({"event_type":42}),
+        json!({"event_type":"book"}),
+        json!({"event_type":"book", "asset_id":"unsubscribed"}),
+        json!({"event_type":"future_event", "asset_id":"unsubscribed"}),
+        json!([null, {"event_type":"book"}, {"event_type":"future_event"}]),
+    ] {
+        let (transport, incoming, mut observed) = controlled_transport(None);
+        let mut client = MarketWsClient::new(
+            transport,
+            synced_test_books(),
+            MarketWsConfig::default(),
+            NoopRecordingHook,
+            NoopLatencyObserver,
+        )
+        .unwrap();
+        let (resync_sender, mut resync) = mpsc::unbounded_channel();
+        client = client.with_resync_sender(resync_sender);
+        let (commands, mut receiver) = mpsc::channel(1);
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move { client.run(&mut receiver).await });
+        observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        incoming
+            .send(InboundMessage::Text(payload.to_string()))
+            .unwrap();
+        observe_operation(&mut observed, ControlledOperation::Receive).await;
+        next_disconnect(&mut resync).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(30), "{payload}");
+        commands.send(WsCommand::Shutdown).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn decoded_rejections_and_mixed_batches_keep_liveness_without_hiding_faults() {
+    let (transport, incoming, mut observed) = controlled_transport(None);
+    let mut client = MarketWsClient::new(
+        transport,
+        synced_test_books(),
+        MarketWsConfig::default(),
+        NoopRecordingHook,
+        NoopLatencyObserver,
+    )
+    .unwrap();
+    let books = client.protocol().shared_books();
+    let connection = client.protocol().shared_connection_state();
+    let (resync_sender, mut resync) = mpsc::unbounded_channel();
+    client = client.with_resync_sender(resync_sender);
+    let (commands, mut receiver) = mpsc::channel(1);
+    let task = tokio::spawn(async move { client.run(&mut receiver).await });
+    observe_operation(&mut observed, ControlledOperation::Subscribe).await;
+    let generation = connection.snapshot().generation;
+    let valid = json!({"event_type":"best_bid_ask", "asset_id":ASSET_A_YES, "market":MARKET_A,
+        "best_bid":"0.4", "best_ask":"0.6", "spread":"0.2", "timestamp":"1"});
+    let malformed = json!({"event_type":"book"});
+    let mut rejected = book_event_value(&signed_snapshot(
+        MARKET_A,
+        ASSET_A_YES,
+        "1001",
+        vec![level("0.4", "100")],
+        vec![level("0.6", "100")],
+    ));
+    rejected["hash"] = json!("invalid-hash");
+    for payload in [
+        rejected,
+        json!({"event_type":"price_change", "market":MARKET_A, "timestamp":"1", "price_changes":[]}),
+        json!([valid, malformed]),
+        json!([malformed, valid]),
+    ] {
+        tokio::time::advance(Duration::from_secs(29)).await;
+        incoming
+            .send(InboundMessage::Binary(payload.to_string().into_bytes()))
+            .unwrap();
+        observe_operation(&mut observed, ControlledOperation::Receive).await;
+        assert!(connection.snapshot().permits_recovery(), "{payload}");
+        assert_eq!(connection.snapshot().generation, generation);
+        assert!(books
+            .read()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .verified_view()
+            .is_err());
+        let mut recovery_count = 0;
+        while let Ok(request) = resync.try_recv() {
+            assert_ne!(request.trigger, ResyncTrigger::Disconnected);
+            recovery_count += 1;
+        }
+        assert!(
+            recovery_count > 0,
+            "faults must still request recovery: {payload}"
+        );
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(connection.snapshot().permits_recovery());
     commands.send(WsCommand::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
