@@ -813,8 +813,9 @@ impl OrderBook {
 
     /// Applies a live snapshot only while Synced, rejecting older or unordered timestamps.
     ///
-    /// Dirty and Resyncing books require begin_resync followed by complete_resync. A successfully
-    /// installed snapshot must still pass the official hash before the state remains Synced.
+    /// Dirty and Resyncing books require begin_resync followed by complete_resync. Rejected
+    /// matching, ordered snapshots still constrain recovery by their timestamp and advertised hash.
+    /// A successfully installed snapshot must pass the official hash before the state remains Synced.
     #[must_use]
     pub fn apply_book_snapshot_checked(
         &mut self,
@@ -824,6 +825,7 @@ impl OrderBook {
             self.sync_state,
             SyncState::Dirty { .. } | SyncState::Resyncing { .. }
         ) {
+            self.observe_rejected_snapshot(snapshot);
             return self.reject_not_synced();
         }
 
@@ -843,6 +845,7 @@ impl OrderBook {
         if matches!(self.sync_state, SyncState::Pending { .. }) {
             let _ = self.finalize_pending_batch();
             if !self.sync_state.is_synced() {
+                self.observe_rejected_snapshot(snapshot);
                 return self.reject_not_synced();
             }
         }
@@ -2060,28 +2063,51 @@ impl OrderBook {
             };
         }
 
-        if let Some((target_timestamp, target_hash)) = &rollback_replay_target {
-            let proof_matches = self.timestamp.as_deref() == Some(target_timestamp.as_str())
-                && matches!(
-                    &self.sync_state,
-                    SyncState::Synced { last_verified_hash }
-                        if last_verified_hash == target_hash
-                );
-            if !proof_matches {
-                self.counters.unverified_events += 1;
-                self.mark_dirty(DirtyReason::AmbiguousResyncCutoff {
-                    snapshot_timestamp,
-                    snapshot_hash: snapshot_hash.to_owned(),
+        let rollback_proof_matches =
+            rollback_replay_target
+                .as_ref()
+                .is_none_or(|(target_timestamp, target_hash)| {
+                    self.timestamp.as_deref() == Some(target_timestamp.as_str())
+                        && matches!(
+                            &self.sync_state,
+                            SyncState::Synced { last_verified_hash }
+                                if last_verified_hash == target_hash
+                        )
                 });
-                if self.resync_events != buffered {
-                    self.resync_events = buffered;
-                    self.bump_recovery_revision();
-                }
-                return ApplyOutcome::Applied {
-                    levels: snapshot_levels,
-                    verified: false,
-                };
+        // A rejected full book is not in the delta queue: even a valid cutoff/replay must
+        // reach its observed floor, including when it arrived after begin_resync.
+        let observed_floor_is_covered = !self.resync_floor_requires_proof
+            || self.resync_observed_watermark.as_deref().is_none_or(
+                |floor| match compare_timestamps(
+                    self.timestamp.as_deref().unwrap_or_default(),
+                    floor,
+                ) {
+                    Some(Ordering::Greater) => true,
+                    Some(Ordering::Equal) => {
+                        let final_hash = match &self.sync_state {
+                            SyncState::Synced { last_verified_hash } => Some(last_verified_hash),
+                            SyncState::Pending { expected_hash, .. } => Some(expected_hash),
+                            _ => None,
+                        };
+                        final_hash.is_some() && final_hash == self.resync_observed_hash.as_ref()
+                    }
+                    Some(Ordering::Less) | None => false,
+                },
+            );
+        if !rollback_proof_matches || !observed_floor_is_covered {
+            self.counters.unverified_events += 1;
+            self.mark_dirty(DirtyReason::AmbiguousResyncCutoff {
+                snapshot_timestamp,
+                snapshot_hash: snapshot_hash.to_owned(),
+            });
+            if self.resync_events != buffered {
+                self.resync_events = buffered;
+                self.bump_recovery_revision();
             }
+            return ApplyOutcome::Applied {
+                levels: snapshot_levels,
+                verified: false,
+            };
         }
 
         self.clear_completed_recovery_evidence();
@@ -2096,14 +2122,13 @@ impl OrderBook {
             || !self.resync_events.is_empty()
             || self.resync_observed_hash.is_some()
             || self.resync_floor_requires_proof
-            || self.resync_replay_proof_invalidated
-            || self.resync_tick_size_fence.is_some();
+            || self.resync_replay_proof_invalidated;
         self.transport_gap_floor = None;
         self.resync_events.clear();
         self.resync_observed_hash = None;
         self.resync_floor_requires_proof = false;
         self.resync_replay_proof_invalidated = false;
-        self.resync_tick_size_fence = None;
+        // A fresh depth root still has to cover every observed metadata announcement.
         if changed {
             self.bump_recovery_revision();
         }
@@ -2536,6 +2561,29 @@ impl OrderBook {
             self.bump_recovery_revision();
         }
         applied
+    }
+
+    fn observe_rejected_snapshot(&mut self, snapshot: &(impl BookSnapshot + ?Sized)) {
+        let epoch = match &self.sync_state {
+            SyncState::Resyncing { epoch } if !epoch.is_empty() => Some(epoch.as_str()),
+            _ => None,
+        };
+        if snapshot.asset_id() != self.asset_id
+            || snapshot.market() != self.market
+            || compare_timestamps(snapshot.timestamp(), snapshot.timestamp()).is_none()
+            || self
+                .timestamp
+                .iter()
+                .chain(self.resync_observed_watermark.iter())
+                .map(String::as_str)
+                .chain(epoch)
+                .any(|floor| {
+                    self.timestamp_is_before_or_unordered(snapshot.timestamp(), Some(floor))
+                })
+        {
+            return;
+        }
+        self.observe_resync_depth_fence(snapshot.timestamp(), non_empty_hash(snapshot.hash()));
     }
 
     fn observe_resync_depth_event(&mut self, event: &PriceChangeEvent) {
@@ -4274,6 +4322,154 @@ mod tests {
         assert!(book.sync_state().is_synced());
         assert_eq!(book.counters().hash_verifications_failed, 0);
         assert_eq!(book.counters().rejected_events, 0);
+    }
+
+    #[test]
+    fn rejected_live_snapshot_retains_recovery_floor_in_every_unsafe_state() {
+        let initial = signed_snapshot("300", vec![level("0.3", "10")], vec![level("0.7", "20")]);
+        let pending = signed_snapshot("310", vec![level("0.3", "11")], vec![level("0.7", "30")]);
+        let newer = signed_snapshot("400", vec![level("0.3", "12")], vec![level("0.7", "40")]);
+        for state in [
+            SyncStateKind::Pending,
+            SyncStateKind::Dirty,
+            SyncStateKind::Resyncing,
+        ] {
+            let mut book = OrderBook::from_book_snapshot(&initial);
+            let _ = book.apply_price_change_checked(&change(
+                "310",
+                "0.3",
+                "11",
+                Side::Buy,
+                Some(&pending.hash),
+            ));
+            assert_eq!(book.sync_state().kind(), SyncStateKind::Pending);
+            if state != SyncStateKind::Pending {
+                assert!(matches!(
+                    book.finalize_pending_batch(),
+                    BatchFinalizeOutcome::Failed { .. }
+                ));
+            }
+            if state == SyncStateKind::Resyncing {
+                book.begin_resync("310").unwrap();
+            }
+            let before_hash = book.calculate_hash().unwrap();
+            let before_token = book.recovery_token();
+            assert!(matches!(
+                book.apply_book_snapshot_checked(&newer),
+                ApplyOutcome::Rejected { .. }
+            ));
+            assert_eq!(book.resync_observed_watermark(), Some("400"), "{state:?}");
+            assert_ne!(book.recovery_token(), before_token);
+            assert_eq!(book.calculate_hash().unwrap(), before_hash);
+            if book.sync_state().kind() == SyncStateKind::Dirty {
+                book.begin_resync("310").unwrap();
+            }
+            let _ = book.complete_resync(&pending).unwrap();
+            assert!(book.verified_view().is_err(), "{state:?}");
+            assert_eq!(book.timestamp(), Some("310"));
+            assert_eq!(book.calculate_hash().unwrap(), before_hash);
+            assert_eq!(book.resync_observed_watermark(), Some("400"));
+            book.begin_resync("310").unwrap();
+            // The observed full-book hash, not just its timestamp, is the floor.
+            let conflicting = signed_snapshot("400", pending.bids.clone(), pending.asks.clone());
+            let _ = book.complete_resync(&conflicting).unwrap();
+            assert!(book.verified_view().is_err());
+            assert_eq!(book.calculate_hash().unwrap(), before_hash);
+            book.begin_resync("310").unwrap();
+            assert!(matches!(
+                book.complete_resync(&newer).unwrap(),
+                ApplyOutcome::Applied { verified: true, .. }
+            ));
+            assert_eq!(book.calculate_hash().unwrap(), newer.hash);
+        }
+    }
+
+    #[test]
+    fn rejected_snapshot_observations_preserve_provable_buffer_and_ignore_unordered_inputs() {
+        let initial = signed_snapshot("300", vec![level("0.3", "10")], vec![level("0.7", "20")]);
+        let final_book = signed_snapshot("400", vec![level("0.3", "11")], vec![level("0.7", "30")]);
+        for resyncing in [false, true] {
+            for invalid in ["none", "asset", "market", "older", "opaque", "mixed-clock"] {
+                let mut book = OrderBook::from_book_snapshot(&initial);
+                book.mark_dirty(DirtyReason::ExternalMark);
+                let _ = book.apply_price_change_checked(&change(
+                    "400",
+                    "0.3",
+                    "11",
+                    Side::Buy,
+                    Some(&final_book.hash),
+                ));
+                let _ = book.apply_price_change_checked(&change(
+                    "400",
+                    "0.7",
+                    "30",
+                    Side::Sell,
+                    Some(&final_book.hash),
+                ));
+                if resyncing {
+                    book.begin_resync("300").unwrap();
+                }
+                let mut observed = final_book.clone();
+                match invalid {
+                    "none" => {}
+                    "asset" => observed.asset_id = "foreign-asset".into(),
+                    "market" => observed.market = "foreign-market".into(),
+                    "older" => observed.timestamp = "350".into(),
+                    "opaque" => observed.timestamp = "unknown".into(),
+                    "mixed-clock" => observed.timestamp = "2026-10-27T00:00:00Z".into(),
+                    _ => unreachable!(),
+                }
+                observed.hash = generate_orderbook_summary_hash(&observed).unwrap();
+                let before = book.recovery_token();
+                let _ = book.apply_book_snapshot_checked(&observed);
+                assert_eq!(book.recovery_token(), before, "{invalid}");
+                assert_eq!(book.resync_observed_watermark(), Some("400"));
+                assert_eq!(book.resync_buffered_delta_count(), 2);
+                if !resyncing {
+                    book.begin_resync("300").unwrap();
+                }
+                assert!(
+                    matches!(
+                        book.complete_resync(&initial).unwrap(),
+                        ApplyOutcome::Applied { verified: true, .. }
+                    ),
+                    "{invalid}"
+                );
+                assert_eq!(book.calculate_hash().unwrap(), final_book.hash);
+                assert_eq!(book.resync_buffered_delta_count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_snapshot_hash_cannot_be_bypassed_by_an_earlier_buffer_cutoff() {
+        let initial = signed_snapshot("300", vec![level("0.3", "10")], vec![level("0.7", "20")]);
+        let prior = signed_snapshot("400", vec![level("0.3", "11")], vec![level("0.7", "20")]);
+        let latest = signed_snapshot("400", vec![level("0.3", "12")], vec![level("0.7", "40")]);
+        let mut book = OrderBook::from_book_snapshot(&initial);
+        book.mark_dirty(DirtyReason::ExternalMark);
+        book.begin_resync("300").unwrap();
+        let _ = book.apply_price_change_checked(&change(
+            "400",
+            "0.3",
+            "11",
+            Side::Buy,
+            Some(&prior.hash),
+        ));
+        let before = book.recovery_token();
+        let _ = book.apply_book_snapshot_checked(&latest);
+        assert_ne!(book.recovery_token(), before);
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        let _ = book.complete_resync(&prior).unwrap();
+        assert!(book.verified_view().is_err());
+        assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+        assert_eq!(book.resync_buffered_delta_count(), 1);
+        book.begin_resync("300").unwrap();
+        assert!(matches!(
+            book.complete_resync(&latest).unwrap(),
+            ApplyOutcome::Applied { verified: true, .. }
+        ));
+        assert_eq!(book.calculate_hash().unwrap(), latest.hash);
     }
 
     #[test]
@@ -6339,6 +6535,78 @@ mod tests {
             }
         ));
         assert_eq!(book.calculate_hash().unwrap(), initial.hash);
+    }
+
+    #[test]
+    fn fresh_ws_session_snapshot_preserves_tick_fence() {
+        let initial = signed_snapshot("100", vec![level("0.3", "10")], vec![level("0.7", "30")]);
+        let tick = TickSizeChangeEvent {
+            asset_id: initial.asset_id.clone(),
+            market: initial.market.clone(),
+            old_tick_size: price("0.01"),
+            new_tick_size: price("0.001"),
+            timestamp: "200".to_owned(),
+        };
+        for (tick_before_disconnect, resyncing) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            for (timestamp, tick_size, accepted) in [
+                ("150", "0.01", false),
+                ("150", "0.001", false),
+                ("200", "0.01", false),
+                ("200", "0.0010", false),
+                ("200", "0.001", true),
+                ("201", "0.01", true),
+            ] {
+                let mut book = OrderBook::from_book_snapshot(&initial);
+                if tick_before_disconnect {
+                    assert!(book.apply_tick_size_change(&tick));
+                }
+                book.mark_transport_disconnected();
+                if !tick_before_disconnect {
+                    assert!(!book.apply_tick_size_change(&tick));
+                }
+                if resyncing {
+                    book.begin_resync("100").unwrap();
+                }
+                let before_hash = book.calculate_hash().unwrap();
+                let mut snapshot = signed_snapshot(
+                    timestamp,
+                    vec![level("0.4", "40")],
+                    vec![level("0.6", "60")],
+                );
+                snapshot.tick_size = price(tick_size);
+                snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+                let outcome = book.complete_ws_session_snapshot(&snapshot).unwrap();
+                assert_eq!(
+                    book.verified_view().is_ok(),
+                    accepted,
+                    "{timestamp}/{tick_size}"
+                );
+                assert_eq!(
+                    matches!(outcome, ApplyOutcome::Applied { verified: true, .. }),
+                    accepted
+                );
+                if accepted {
+                    assert_eq!(book.calculate_hash().unwrap(), snapshot.hash);
+                    // Successful recovery clears the old fence, not future announcements.
+                    let mut later_tick = tick.clone();
+                    later_tick.timestamp = "300".to_owned();
+                    assert!(book.apply_tick_size_change(&later_tick));
+                    assert!(book.verified_view().is_err());
+                } else {
+                    assert_eq!(book.timestamp(), Some("100"));
+                    assert_eq!(book.calculate_hash().unwrap(), before_hash);
+                    snapshot.timestamp = "200".to_owned();
+                    snapshot.tick_size = tick.new_tick_size;
+                    snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+                    assert!(matches!(
+                        book.complete_ws_session_snapshot(&snapshot).unwrap(),
+                        ApplyOutcome::Applied { verified: true, .. }
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
