@@ -447,6 +447,68 @@ fn rejected_fresh_session_dump_requeues_only_that_asset_in_current_generation() 
 }
 
 #[test]
+fn audit_recovery_fresh_dump_must_cover_current_session_tick_fence() {
+    for (timestamp, tick_size) in [("1500", "0.01"), ("2000", "0.01"), ("2000", "0.0010")] {
+        let mut protocol = protocol_with_market();
+        protocol.on_connected(Duration::ZERO);
+        protocol.on_subscribe_success(Duration::ZERO);
+        install_initial_books(&mut protocol);
+        protocol.on_disconnected(Duration::from_secs(1));
+        let _ = protocol.drain_resync_requests();
+        protocol.on_connected(Duration::from_secs(2));
+        protocol.on_subscribe_success(Duration::from_secs(2));
+        let generation = protocol.shared_connection_state().snapshot().generation;
+        protocol.handle_json_value(json!({
+            "event_type":"tick_size_change", "asset_id":ASSET_A_YES, "market":MARKET_A,
+            "old_tick_size":"0.01", "new_tick_size":"0.001", "timestamp":"2000"
+        }));
+        let _ = protocol.drain_resync_requests();
+        let before_hash = protocol
+            .books()
+            .get(ASSET_A_YES)
+            .unwrap()
+            .calculate_hash()
+            .unwrap();
+        let mut snapshot = signed_snapshot(
+            MARKET_A,
+            ASSET_A_YES,
+            timestamp,
+            vec![level("0.4", "100")],
+            vec![level("0.6", "100")],
+        );
+        snapshot.tick_size = price(tick_size);
+        snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+        protocol.handle_json_value(book_event_value(&snapshot));
+        {
+            let books = protocol.books();
+            let book = books.get(ASSET_A_YES).unwrap();
+            assert!(book.verified_view().is_err(), "{timestamp}/{tick_size}");
+            assert_eq!(book.calculate_hash().unwrap(), before_hash);
+        }
+        let requests = protocol.drain_resync_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].asset_id, ASSET_A_YES);
+        assert_eq!(requests[0].connection_generation, generation);
+        assert_eq!(
+            requests[0].recovery_token,
+            protocol.books().get(ASSET_A_YES).unwrap().recovery_token()
+        );
+
+        // Rejection must retain the fresh-dump authority for the first valid replacement.
+        snapshot.timestamp = "2000".to_owned();
+        snapshot.tick_size = price("0.001");
+        snapshot.hash = generate_orderbook_summary_hash(&snapshot).unwrap();
+        protocol.handle_json_value(book_event_value(&snapshot));
+        let books = protocol.books();
+        let book = books.get(ASSET_A_YES).unwrap();
+        assert!(book.verified_view().is_ok());
+        assert_eq!(book.calculate_hash().unwrap(), snapshot.hash);
+        drop(books);
+        assert!(protocol.drain_resync_requests().is_empty());
+    }
+}
+
+#[test]
 fn fresh_session_failure_preserves_a_new_specific_integrity_fault() {
     let mut protocol = protocol_with_market();
     protocol.on_connected(Duration::ZERO);

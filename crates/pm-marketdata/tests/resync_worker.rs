@@ -938,6 +938,98 @@ async fn failed_higher_snapshot_raises_the_retry_floor() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn audit_recovery_pending_ws_book_floor_survives_rest_worker_retry() {
+    let discovered = market(0);
+    let asset_id = discovered.yes_asset_id.clone();
+    let sibling_id = discovered.no_asset_id.clone();
+    let condition_id = discovered.condition_id.clone();
+    let mut protocol = MarketWsProtocol::new(
+        BookSet::from_markets([discovered]).unwrap(),
+        BackoffPolicy::default(),
+        Duration::from_secs(30),
+    );
+    protocol.on_connected(Duration::ZERO);
+    protocol.on_subscribe_success(Duration::ZERO);
+    for asset in [&asset_id, &sibling_id] {
+        let initial = signed_snapshot(&condition_id, asset, "300", "0.3");
+        protocol.handle_json_value(serde_json::to_value(websocket_snapshot(&initial)).unwrap());
+    }
+    let books = protocol.shared_books();
+    let mut pending = signed_snapshot(&condition_id, &asset_id, "310", "0.3");
+    pending.bids[0].size = size("110");
+    pending.asks[0].size = size("130");
+    pending.hash = generate_orderbook_summary_hash(&pending).unwrap();
+    protocol.handle_json_value(
+        serde_json::to_value(MarketEvent::PriceChange(PriceChangeEvent {
+            market: condition_id.clone(),
+            timestamp: "310".to_owned(),
+            price_changes: vec![PriceChange {
+                asset_id: asset_id.clone(),
+                price: price("0.3"),
+                size: size("110"),
+                side: Side::Buy,
+                hash: Some(pending.hash.clone()),
+                best_bid: None,
+                best_ask: None,
+            }],
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        books.read().get(&asset_id).unwrap().sync_state().kind(),
+        SyncStateKind::Pending
+    );
+    let newer = signed_snapshot(&condition_id, &asset_id, "400", "0.4");
+    protocol.handle_json_value(serde_json::to_value(websocket_snapshot(&newer)).unwrap());
+    assert!(books
+        .read()
+        .get(&asset_id)
+        .unwrap()
+        .verified_view()
+        .is_err());
+    let requests = protocol.drain_resync_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].asset_id, asset_id);
+    assert_eq!(
+        requests[0].recovery_token,
+        books.read().get(&asset_id).unwrap().recovery_token()
+    );
+
+    // REST 310 is independently hash-valid but no longer covers the live full book at 400.
+    let client = MockRestClient::new(BTreeMap::from([(
+        asset_id.clone(),
+        response_queue([
+            RestBookPayload::from_snapshot(pending),
+            RestBookPayload::from_snapshot(newer.clone()),
+        ]),
+    )]));
+    let worker = ResyncWorker::new(
+        client,
+        books.clone(),
+        protocol.shared_connection_state(),
+        MemoryRecorder::default(),
+        worker_config(1, 2),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    sender.send(requests.into_iter().next().unwrap()).unwrap();
+    drop(sender);
+    let report = worker.run(receiver).await;
+    assert_eq!(report.verification_failures, 1);
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [ResyncAssetOutcome::Synced { attempts: 2, .. }]
+    ));
+    let books = books.read();
+    let book = books.get(&asset_id).unwrap();
+    assert!(book.verified_view().is_ok());
+    assert_eq!(book.timestamp(), Some("400"));
+    assert_eq!(book.calculate_hash().unwrap(), newer.hash);
+    assert!(books.get(&sibling_id).unwrap().verified_view().is_ok());
+    assert_eq!(books.get(&sibling_id).unwrap().timestamp(), Some("300"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn equal_timestamp_old_snapshot_retries_until_hash_matches() {
     let (books, mappings) = shared_books(1);
     let (asset_id, market) = &mappings[0];

@@ -22,6 +22,16 @@ materialized views.
 | `docs/tasks/` | Task cards and their execution records. |
 | `reference/` | Read-only legacy reference material for local use; its contents must not be committed. |
 
+## Validation and deployment
+
+[GitHub Actions Validation](.github/workflows/validation.yml) runs on pushes and pull requests:
+Rust build/test/clippy/fmt, frontend and operational regressions, and an explicitly enabled
+integration test against a disposable Redis 7 service (including read-only ACL checks).
+
+CI does not deploy or restart production services. Deployment remains an explicit operator action;
+installing the systemd units does not enable them automatically. A green workflow is not evidence
+of production health or a completed 24-hour soak.
+
 ## Security constraints
 
 Never commit secrets, Terraform state (`*.tfstate*`), Terraform variable files
