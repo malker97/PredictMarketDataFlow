@@ -4,6 +4,11 @@ This repository is a millisecond-level Polymarket arbitrage rewrite. Rust owns
 the hot-path mirror orderbook, while Redis is used only to distribute
 materialized views.
 
+## 中文源码阅读指南
+
+[项目结构与文件级文档](docs/file-guide/README.md)按原目录逐文件解释源码、测试、配置和脚本，并说明每个具名函数的职责、输入输出与边界。
+另见[全文件索引](docs/file-guide/file-index.md)及[覆盖与验证结果](docs/file-guide/coverage.md)。
+
 ## Directory conventions
 
 | Path | Role |
